@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,6 +25,8 @@ from music_assistant.providers.hass_players.constants import CONF_PLAYERS
 from music_assistant.providers.hass_players.provider import HomeAssistantPlayerProvider
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
     from music_assistant.providers.hass_players.player import HomeAssistantPlayer
@@ -100,6 +103,47 @@ async def _load(scenario: Scenario, instance_id: str) -> HomeAssistantPlayerProv
     await scenario.mass.run_provider_discovery(instance_id)
     await scenario.settle()
     return provider
+
+
+@asynccontextmanager
+async def _bedroom_awaits_diagnostics(
+    scenario: Scenario, hass_prov: HomeAssistantProvider
+) -> AsyncGenerator[HomeAssistantPlayerProvider]:
+    """
+    Hold the discovery of both entities at the ESPHome diagnostics of the bedroom.
+
+    The discovery runs to its end when the context is left.
+
+    :param scenario: The running server.
+    :param hass_prov: The Home Assistant provider that holds the entities.
+    """
+    fake = await scenario.add_provider("hass_players")
+    scenario.mass.config.set_raw_provider_config_value(
+        fake.instance_id, CONF_PLAYERS, [BEDROOM, KITCHEN]
+    )
+    registry = hass_prov.get_entity_registry_entries.return_value  # type: ignore[attr-defined]
+    registry[BEDROOM] |= {"platform": "esphome", "config_entry_id": "esphome_entry"}
+    provider = _register(scenario, fake.instance_id, hass_prov)
+    await provider.loaded_in_mass()
+    requested = asyncio.Event()
+    answered = asyncio.Event()
+
+    async def _get_formats(*_args: Any) -> list[Any]:
+        requested.set()
+        await answered.wait()
+        return []
+
+    with patch(
+        "music_assistant.providers.hass_players.provider.get_esphome_supported_audio_formats",
+        _get_formats,
+    ):
+        discovery = asyncio.create_task(scenario.mass.run_provider_discovery(fake.instance_id))
+        await requested.wait()
+        yield provider
+        await scenario.settle()
+        answered.set()
+        await discovery
+        await scenario.settle()
 
 
 @pytest.fixture
@@ -240,39 +284,17 @@ async def test_state_changes_during_the_setup_of_an_entity_reach_its_player(
     scenario: Scenario,
 ) -> None:
     """A player is as its entity was last reported, also when that came in during its setup."""
-    fake = await scenario.add_provider("hass_players")
-    scenario.mass.config.set_raw_provider_config_value(fake.instance_id, CONF_PLAYERS, [BEDROOM])
     hass_prov = _hass_prov()
-    registry = hass_prov.get_entity_registry_entries.return_value  # type: ignore[attr-defined]
-    registry[BEDROOM] |= {"platform": "esphome", "config_entry_id": "esphome_entry"}
     state = hass_prov.get_states.return_value[0]  # type: ignore[attr-defined]
     state["state"] = "unavailable"
     state["attributes"]["supported_features"] = PLAY_MEDIA | VOLUME_SET
-    provider = _register(scenario, fake.instance_id, hass_prov)
-    await provider.loaded_in_mass()
-    diagnostics_requested = asyncio.Event()
-    diagnostics_answered = asyncio.Event()
 
-    async def _get_formats(*_args: Any) -> list[Any]:
-        diagnostics_requested.set()
-        await diagnostics_answered.wait()
-        return []
-
-    with patch(
-        "music_assistant.providers.hass_players.provider.get_esphome_supported_audio_formats",
-        _get_formats,
-    ):
-        discovery = asyncio.create_task(scenario.mass.run_provider_discovery(fake.instance_id))
-        await diagnostics_requested.wait()
+    async with _bedroom_awaits_diagnostics(scenario, hass_prov) as provider:
         for diff in (
             {"+": {"s": "playing", "a": {"volume_level": 0.2, "media_position": 150}}},
             {"+": {"s": "idle", "a": {"volume_level": 0.4}}, "-": {"a": ["media_position"]}},
         ):
             provider._on_entity_state_update({"c": {BEDROOM: cast("Any", diff)}})
-        await scenario.settle()
-        diagnostics_answered.set()
-        await discovery
-        await scenario.settle()
 
     bedroom = _player(provider, BEDROOM)
     assert bedroom.state.available
@@ -282,6 +304,25 @@ async def test_state_changes_during_the_setup_of_an_entity_reach_its_player(
     provider._on_entity_state_update({"c": {BEDROOM: {"+": {"s": "unavailable"}}}})
     await scenario.settle()
     assert not bedroom.state.available
+
+
+async def test_an_entity_added_during_the_setup_of_another_one_gets_its_player(
+    scenario: Scenario,
+) -> None:
+    """An entity Home Assistant first reports while another one is set up gets a player too."""
+    hass_prov = _hass_prov()
+    states = hass_prov.get_states.return_value  # type: ignore[attr-defined]
+    kitchen_state = states.pop()
+    # every read is a snapshot of the states at that moment
+    hass_prov.get_states = AsyncMock(side_effect=lambda **_: list(states))  # type: ignore[method-assign]
+
+    async with _bedroom_awaits_diagnostics(scenario, hass_prov) as provider:
+        states.append(kitchen_state)
+        provider._on_entity_state_update({"a": {KITCHEN: _first_event()["a"][KITCHEN]}})
+
+    assert provider.get_protocol(KITCHEN) is not None
+    assert _player(provider, KITCHEN).state.available
+    assert hass_prov.get_states.await_count == 2
 
 
 async def test_discovery_offers_only_the_entities_without_an_attached_player(

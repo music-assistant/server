@@ -134,6 +134,7 @@ class HomeAssistantPlayerProvider(PlayerProvider):
         :param entity_id: The entity id of the media player.
         """
         self._entity_players.pop(entity_id, None)
+        self._updates_in_setup.pop(entity_id, None)
         player_ids = cast("list[str]", self.config.get_value(CONF_PLAYERS))
         if entity_id in player_ids:
             player_ids.remove(entity_id)
@@ -272,8 +273,12 @@ class HomeAssistantPlayerProvider(PlayerProvider):
                     await self._setup_player(state, entity_registry, device_registry)
         finally:
             self._entities_in_setup -= todo
-            for entity_id in todo:
-                self._updates_in_setup.pop(entity_id, None)
+            # the entities without a usable state when the states were read, reported since
+            reported_since = [
+                entity_id for entity_id in todo if self._updates_in_setup.pop(entity_id, None)
+            ]
+        if reported_since:
+            self.mass.create_task(self._setup_players(reported_since))
 
     def _selected_players(self) -> set[str]:
         """Return the entity ids currently selected as players (stored config)."""
