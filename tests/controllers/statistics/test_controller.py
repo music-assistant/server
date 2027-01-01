@@ -2399,9 +2399,7 @@ async def test_hidden_tracks_merge_keeps_target_when_both_were_hidden(
     rows = await mass.music.database.get_rows(
         DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}, limit=0
     )
-    # The merge keeps the target's library entry and all service entries; the source's
-    # library entry is gone. INSERT OR IGNORE prevents a duplicate library entry for
-    # the target when both were hidden.
+    # The merge leaves one library entry for the target; the source's library entry is gone.
     library_rows = [r for r in rows if r["provider"] == "library"]
     assert len(library_rows) == 1
     assert library_rows[0]["item_id"] == str(track_a.item_id)

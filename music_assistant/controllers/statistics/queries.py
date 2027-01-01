@@ -12,66 +12,45 @@ from music_assistant.constants import (
     DB_TABLE_TRACKS,
 )
 
-# CTE that expands the hidden-tracks table to all matching
-# (user_id, media_type, provider, item_id) quads once per query, covering direct,
-# library-keyed and service-keyed hidden entries. Provider-domain plays (e.g. those
-# recorded under "apple_music" rather than a specific instance) are covered by the
-# additional UNION branches that select pm.provider_domain / pm2.provider_domain.
-# Always include this via PLAY_HISTORY_EXCLUDED_CTE in the query's WITH clause before
-# using PLAY_HISTORY_HIDDEN_FILTER.
-_PLAY_HISTORY_EXCLUDED_PAIRS_SQL = f"""
-    SELECT user_id, media_type, provider, item_id
-    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS}
-    UNION
-    SELECT h.user_id, h.media_type, pm.provider_instance AS provider, pm.provider_item_id AS item_id
-    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
-    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
-        ON pm.media_type = h.media_type
-        AND pm.item_id = CAST(h.item_id AS INTEGER)
-    WHERE h.provider = 'library'
-    UNION
-    SELECT h.user_id, h.media_type, pm.provider_domain AS provider, pm.provider_item_id AS item_id
-    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
-    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
-        ON pm.media_type = h.media_type
-        AND pm.item_id = CAST(h.item_id AS INTEGER)
-    WHERE h.provider = 'library'
-    UNION
-    SELECT h.user_id, h.media_type, 'library' AS provider, CAST(pm.item_id AS TEXT) AS item_id
-    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
-    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
-        ON pm.media_type = h.media_type
-        AND (pm.provider_instance = h.provider OR pm.provider_domain = h.provider)
-        AND pm.provider_item_id = h.item_id
-    WHERE h.provider != 'library'
-    UNION
-    SELECT h.user_id, h.media_type, pm2.provider_instance AS provider, pm2.provider_item_id AS item_id
-    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
-    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
-        ON pm.media_type = h.media_type
-        AND (pm.provider_instance = h.provider OR pm.provider_domain = h.provider)
-        AND pm.provider_item_id = h.item_id
-    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm2
-        ON pm2.media_type = h.media_type
-        AND pm2.item_id = pm.item_id
-    WHERE h.provider != 'library'
-    UNION
-    SELECT h.user_id, h.media_type, pm2.provider_domain AS provider, pm2.provider_item_id AS item_id
-    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
-    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
-        ON pm.media_type = h.media_type
-        AND (pm.provider_instance = h.provider OR pm.provider_domain = h.provider)
-        AND pm.provider_item_id = h.item_id
-    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm2
-        ON pm2.media_type = h.media_type
-        AND pm2.item_id = pm.item_id
-    WHERE h.provider != 'library'
+# The plays each user hid, for the WITH clause of every query that uses PLAY_HISTORY_HIDDEN_FILTER.
+# A play is stored under the library id of its track or under the id on a provider instance or
+# domain, so a hidden track that is in the library covers all of those, whichever one it was
+# hidden under. CROSS JOIN makes SQLite look up the mappings of the few hidden tracks instead of
+# scanning every mapping of the library.
+PLAY_HISTORY_EXCLUDED_CTE = f"""
+    hidden_library_tracks AS (
+        SELECT user_id, media_type, CAST(item_id AS INTEGER) AS item_id
+        FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS}
+        WHERE provider = 'library'
+        UNION
+        SELECT hidden.user_id, hidden.media_type, mappings.item_id
+        FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} AS hidden
+        INNER JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS mappings
+            ON mappings.media_type = hidden.media_type
+            AND mappings.provider_item_id = hidden.item_id
+            AND (
+                mappings.provider_instance = hidden.provider
+                OR mappings.provider_domain = hidden.provider
+            )
+    ), excluded_plays AS MATERIALIZED (
+        SELECT user_id, media_type, provider, item_id
+        FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS}
+        UNION
+        SELECT user_id, media_type, 'library', CAST(item_id AS TEXT)
+        FROM hidden_library_tracks
+        UNION
+        SELECT hidden.user_id, hidden.media_type, mappings.provider_instance,
+            mappings.provider_item_id
+        FROM hidden_library_tracks AS hidden
+        CROSS JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS mappings USING (media_type, item_id)
+        UNION
+        SELECT hidden.user_id, hidden.media_type, mappings.provider_domain,
+            mappings.provider_item_id
+        FROM hidden_library_tracks AS hidden
+        CROSS JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS mappings USING (media_type, item_id)
+    )
 """
-# Named CTE fragment — prepend to any WITH clause that uses PLAY_HISTORY_HIDDEN_FILTER.
-PLAY_HISTORY_EXCLUDED_CTE = f"excluded_plays AS MATERIALIZED ({_PLAY_HISTORY_EXCLUDED_PAIRS_SQL})"
-# Simple lookup against the pre-materialized excluded_plays set.
-# Usable in any WHERE clause whose outer FROM is play_history, provided
-# PLAY_HISTORY_EXCLUDED_CTE appears earlier in the same WITH clause.
+# Leaves out the hidden plays of a query that reads play_history under its own name.
 PLAY_HISTORY_HIDDEN_FILTER = f"""
     NOT EXISTS (
         SELECT 1 FROM excluded_plays
@@ -196,7 +175,7 @@ LISTENING_EVENTS_QUERY = f"""
 # Seconds of listening: the length of each completed track, plus the recorded listening time of
 # what has no track length. A track counts where it ended.
 LISTENING_ACTIVITY_QUERY = f"""
-    WITH played_pairs AS (
+    WITH {PLAY_HISTORY_EXCLUDED_CTE}, played_pairs AS (
         SELECT provider, item_id, media_type, MAX(duration) AS duration
         FROM {DB_TABLE_PLAY_HISTORY}
         WHERE userid IN :user_ids
@@ -222,16 +201,17 @@ LISTENING_ACTIVITY_QUERY = f"""
             ON played_items.provider = 'library'
             AND tracks.item_id = CAST(played_items.item_id AS INTEGER)
     )
-    SELECT plays.timestamp, track_seconds.seconds AS value
-    FROM {DB_TABLE_PLAY_HISTORY} AS plays
+    SELECT timestamp, track_seconds.seconds AS value
+    FROM {DB_TABLE_PLAY_HISTORY}
     INNER JOIN track_seconds
-        ON track_seconds.played_provider = plays.provider
-        AND track_seconds.played_item_id = plays.item_id
-    WHERE plays.userid IN :user_ids
-        AND plays.media_type = '{MediaType.TRACK.value}'
-        AND plays.timestamp >= :cutoff_timestamp
-        AND plays.timestamp < :end_timestamp
+        ON track_seconds.played_provider = provider
+        AND track_seconds.played_item_id = item_id
+    WHERE userid IN :user_ids
+        AND media_type = '{MediaType.TRACK.value}'
+        AND timestamp >= :cutoff_timestamp
+        AND timestamp < :end_timestamp
         AND track_seconds.seconds > 0
+        AND {PLAY_HISTORY_HIDDEN_FILTER}
     UNION ALL
     {LISTENING_EVENTS_QUERY}
 """

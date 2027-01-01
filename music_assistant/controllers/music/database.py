@@ -388,7 +388,7 @@ class MusicDatabaseSetupMixin:
                 [item_id] TEXT NOT NULL,
                 [name] TEXT NOT NULL,
                 [image] json,
-                [hidden_at] DATETIME DEFAULT CURRENT_TIMESTAMP,
+                [hidden_at] INTEGER NOT NULL,
                 UNIQUE(user_id, media_type, provider, item_id));"""
         )
         await self.database.execute(
@@ -812,10 +812,6 @@ class MusicDatabaseSetupMixin:
         await self.database.execute(
             f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAY_HISTORY}_user_timestamp_cov_idx "
             f"on {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id,duration);"
-        )
-        await self.database.execute(
-            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_STATISTICS_HIDDEN_TRACKS}_user_idx "
-            f"on {DB_TABLE_STATISTICS_HIDDEN_TRACKS}(user_id,media_type);"
         )
         await self.database.execute(
             f"CREATE INDEX IF NOT EXISTS {DB_TABLE_LISTENING_SESSIONS}_user_timestamp_idx "

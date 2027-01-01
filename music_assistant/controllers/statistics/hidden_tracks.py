@@ -8,6 +8,7 @@ from mashumaro.mixins.orjson import DataClassORJSONMixin
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AuthenticationRequired
+from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import ItemMapping
 from music_assistant_models.media_items.metadata import MediaItemImage
 
@@ -19,6 +20,7 @@ from music_assistant.controllers.cache import forget_cached
 from music_assistant.controllers.statistics.base import _StatisticsBase
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.datetime import utc_timestamp
 from music_assistant.helpers.json import json_dumps, json_loads
 
 
@@ -27,7 +29,7 @@ class HiddenTrack(DataClassORJSONMixin):
     """A hidden-tracks list entry."""
 
     item: ItemMapping
-    hidden_at: str  # ISO 8601 datetime string from the database
+    hidden_at: int  # UTC epoch seconds
 
 
 class HiddenTracksMixin(_StatisticsBase):
@@ -49,7 +51,6 @@ class HiddenTracksMixin(_StatisticsBase):
         :param name: Display name of the track, stored so the hidden list can show it later.
         :param image: Optional image for the track.
         :raises AuthenticationRequired: If no user is authenticated.
-        :raises InvalidDataError: If the media type is not supported.
         """
         current_user = get_current_user()
         if current_user is None:
@@ -67,6 +68,7 @@ class HiddenTracksMixin(_StatisticsBase):
                 "item_id": resolved_item_id,
                 "name": name,
                 "image": image_json,
+                "hidden_at": int(utc_timestamp()),
             },
         )
         await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]
@@ -99,20 +101,6 @@ class HiddenTracksMixin(_StatisticsBase):
                 "item_id": resolved_item_id,
             },
         )
-        # The track may have been hidden under a different identity than it was resolved to
-        # (e.g. hidden via service ID before being added to the library, then shown via
-        # library ID after the add). Delete the original identity too so the track is
-        # always un-hideable regardless of which reference the caller passes in.
-        if (resolved_provider, resolved_item_id) != (provider, item_id):
-            await self.mass.music.database.delete(
-                DB_TABLE_STATISTICS_HIDDEN_TRACKS,
-                {
-                    "user_id": current_user.user_id,
-                    "media_type": MediaType.TRACK.value,
-                    "provider": provider,
-                    "item_id": item_id,
-                },
-            )
         # Purge any service-identity entries stored before the track was added to the library.
         # Runs whenever the caller's reference resolves to a library item, so showing via
         # service-B also clears a service-A entry hidden before the library mapping existed.
@@ -156,8 +144,8 @@ class HiddenTracksMixin(_StatisticsBase):
             },
             limit=0,
         )
-        items: list[ItemMapping] = []
-        hidden_at_map: dict[tuple[str, str], str] = {}
+        available_providers = ("library", *get_global_cache_value("available_providers", []))
+        result: list[HiddenTrack] = []
         for row in rows:
             image = None
             if row["image"] and (image_dict := json_loads(row["image"])):
@@ -168,14 +156,11 @@ class HiddenTracksMixin(_StatisticsBase):
                 media_type=MediaType.TRACK,
                 name=row["name"],
                 image=image,
+                available=row["provider"] in available_providers,
             )
-            items.append(mapping)
-            hidden_at_map[(row["provider"], row["item_id"])] = row["hidden_at"] or ""
-        await self._refresh_item_references(items)
-        return [
-            HiddenTrack(item=mapping, hidden_at=hidden_at_map[(mapping.provider, mapping.item_id)])
-            for mapping in items
-        ]
+            result.append(HiddenTrack(item=mapping, hidden_at=row["hidden_at"]))
+        await self._refresh_item_references([entry.item for entry in result])
+        return result
 
     async def _resolve_track_identity(self, item_id: str, provider: str) -> tuple[str, str]:
         """

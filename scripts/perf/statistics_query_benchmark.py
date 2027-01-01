@@ -160,8 +160,8 @@ async def _seed_hidden_tracks(
         for track in to_hide:
             await database.execute(
                 f"INSERT OR REPLACE INTO {DB_TABLE_STATISTICS_HIDDEN_TRACKS}"
-                " (user_id, media_type, provider, item_id, name, image)"
-                " VALUES (:user_id, :media_type, 'library', :item_id, :name, NULL)",
+                " (user_id, media_type, provider, item_id, name, hidden_at)"
+                " VALUES (:user_id, :media_type, 'library', :item_id, :name, 0)",
                 {
                     "user_id": user_id,
                     "media_type": MediaType.TRACK.value,
