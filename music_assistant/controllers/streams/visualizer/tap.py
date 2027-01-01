@@ -30,6 +30,7 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioBufferEOF,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+from music_assistant.models.audio_analysis import AudioAnalysisData
 
 from .features import FEATURE_TYPES, FeatureExtractor, features_available
 from .messages import (
@@ -37,6 +38,7 @@ from .messages import (
     VisualizerFrame,
     VisualizerMessage,
     VisualizerReset,
+    VisualizerTrack,
     VisualizerType,
 )
 
@@ -52,7 +54,6 @@ if TYPE_CHECKING:
     from music_assistant.controllers.player_queues.state import ReportedPosition
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.audio_analysis import AudioAnalysisData
 
 WAVE_SAMPLES = 1024
 # A higher sample rate is brought down to at most this, which bounds the traffic and makes a
@@ -85,11 +86,10 @@ REPORT_DELAY_SECONDS = 0.25
 # How long a tap waits for more audio, or for a player to play, before it looks
 # again at what plays and at the frames that are due.
 IDLE_POLL_SECONDS = 0.5
-# The neural beat tracker lands ~5-10s into a track, so a track that has beats
-# at all rarely has them at its first frame. Capped so a track that will never
-# have them stops asking.
-BEAT_RETRY_SECONDS = 3.0
-BEAT_RETRY_ATTEMPTS = 30
+# The analysis of a track that plays for the first time lands ~5-10s into it.
+# Capped so a track that will never have one stops asking.
+ANALYSIS_RETRY_SECONDS = 3.0
+ANALYSIS_RETRY_ATTEMPTS = 30
 # How far behind now a viewer still gets frames. It draws the newest past frame at
 # once, and the rest is the lead ahead.
 BACKLOG_PAST_SECONDS = 1.0
@@ -248,6 +248,8 @@ class Subscriber:
             return True
         if isinstance(message, VisualizerColors):
             return VisualizerType.COLOR in self.types
+        if isinstance(message, VisualizerTrack):
+            return VisualizerType.TRACK in self.types
         return message.type in self.types
 
 
@@ -265,6 +267,8 @@ class Tap:
         # All beats of the track. A subscriber that joins mid-track gets the ones that
         # are still ahead, and so does everyone when the timeline moves.
         self.beats: list[VisualizerFrame] = []
+        # What is known of the whole track, handed out again in the same cases.
+        self.track: VisualizerTrack | None = None
         # Audio read ahead with its chunk number, held as mono 16 bit PCM until
         # within LEAD_SECONDS of audible.
         self.held: deque[tuple[int, bytes]] = deque()
@@ -275,12 +279,12 @@ class Tap:
         self.timeline: VisualizerReset | None = None
         # Latest palette, replayed to subscribers that join mid-track.
         self.colors: VisualizerColors | None = None
-        # Beat analysis already fetched for the current item, so a re-anchor
+        # Analysis already fetched for the current item, so a re-anchor
         # (a seek) rebuilds the schedule without querying again. Positive only:
         # a cached miss would suppress analysis that lands late in the track.
-        self.beats_analysis: tuple[str, AudioAnalysisData] | None = None
+        self.analysis: tuple[str, AudioAnalysisData] | None = None
         self.task: asyncio.Task[None] | None = None
-        self.beats_task: asyncio.Task[None] | None = None
+        self.analysis_task: asyncio.Task[None] | None = None
 
     def backlog(self) -> list[VisualizerMessage]:
         """Return what a subscriber that joins now has missed and still needs."""
@@ -290,10 +294,12 @@ class Tap:
         return messages
 
     def scheduled(self) -> list[VisualizerMessage]:
-        """Return the current timeline with the frames on it that a subscriber can still use."""
+        """Return the current timeline with all on it that a subscriber can still use."""
         now_us = server_now_us()
         oldest_us = now_us - int(BACKLOG_PAST_SECONDS * 1_000_000)
         messages: list[VisualizerMessage] = [self.timeline] if self.timeline else []
+        if self.track is not None:
+            messages.append(self.track)
         messages += [frame for frame in self.ring if frame.timestamp_us >= oldest_us]
         messages += [beat for beat in self.beats if beat.timestamp_us > now_us]
         return messages
@@ -333,17 +339,20 @@ class Tap:
         """
         self.ring = deque(_moved(frame, offset_us) for frame in self.ring)
         self.beats = [_moved(beat, offset_us) for beat in self.beats]
+        if self.track is not None and self.track.start_us is not None:
+            self.track = dataclasses.replace(self.track, start_us=self.track.start_us + offset_us)
         for message in self.scheduled():
             self.fan_out(message)
 
     def reset(self, message: VisualizerReset) -> None:
         """Drop everything scheduled from a timeline that no longer applies."""
         # a hydration still in flight would land beats for that dead timeline
-        if self.beats_task is not None:
-            self.beats_task.cancel()
-            self.beats_task = None
+        if self.analysis_task is not None:
+            self.analysis_task.cancel()
+            self.analysis_task = None
         self.ring.clear()
         self.beats.clear()
+        self.track = None
         self.held.clear()
         self.timeline = message if message.playing else None
         self.fan_out(message)
@@ -414,11 +423,11 @@ class VisualizerSource:
     def _stop(self, tap: Tap) -> None:
         """Forget a tap that nobody watches any more, with its reader and what works for it."""
         del self._taps[tap.player_id]
-        for task in (tap.task, tap.beats_task):
+        for task in (tap.task, tap.analysis_task):
             if task is not None:
                 task.cancel()
         tap.task = None
-        tap.beats_task = None
+        tap.analysis_task = None
         self.logger.debug("Visualizer tap for %s removed", tap.player_id)
 
     async def _run(self, tap: Tap) -> None:
@@ -565,7 +574,7 @@ class VisualizerSource:
             confirmed=reported is not None,
         )
         tap.reset(VisualizerReset(playing=True, sample_rate=sample_rate))
-        self._schedule_beats(tap, item, cursor)
+        self._schedule_analysis(tap, item, cursor)
         return cursor
 
     def _keep_in_step(
@@ -692,28 +701,30 @@ class VisualizerSource:
             tap.colors = colors
             tap.fan_out(colors)
 
-    def _schedule_beats(self, tap: Tap, item: QueueItem, cursor: TrackCursor) -> None:
+    def _schedule_analysis(self, tap: Tap, item: QueueItem, cursor: TrackCursor) -> None:
         """
-        (Re)build a tap's beat schedule for a track.
+        (Re)build what a tap has of the analysis of a track, on a new timeline.
 
         A re-anchor of an item whose analysis is already cached (a seek)
-        rebuilds the schedule in place, without a task or a new query.
+        rebuilds it in place, without a task or a new query.
 
-        :param tap: The tap to fan the beats out to.
+        :param tap: The tap to fan it out to.
         :param item: The queue item now playing.
         :param cursor: The cursor on the timeline of that item.
         """
-        if tap.beats_analysis is not None and tap.beats_analysis[0] == item.queue_item_id:
-            self._fan_out_beats(tap, tap.beats_analysis[1], cursor)
+        if tap.analysis is not None and tap.analysis[0] == item.queue_item_id:
+            self._fan_out_analysis(tap, item, tap.analysis[1], cursor)
             return
-        tap.beats_task = self.mass.create_task(
-            self._hydrate_beats(tap, item, cursor),
-            task_id=f"visualizer_beats_{tap.player_id}",
+        # until it is there nothing is known, and what was of the last track ends here
+        self._fan_out_analysis(tap, item, AudioAnalysisData(), cursor)
+        tap.analysis_task = self.mass.create_task(
+            self._hydrate_analysis(tap, item, cursor),
+            task_id=f"visualizer_analysis_{tap.player_id}",
             abort_existing=True,
         )
 
-    async def _hydrate_beats(self, tap: Tap, item: QueueItem, cursor: TrackCursor) -> None:
-        """Wait for a track's beat analysis and schedule the beats that are still ahead."""
+    async def _hydrate_analysis(self, tap: Tap, item: QueueItem, cursor: TrackCursor) -> None:
+        """Wait for the analysis of a track and fan it out."""
         streamdetails = item.streamdetails
         if streamdetails is None:
             return
@@ -721,30 +732,35 @@ class VisualizerSource:
         # no amount of waiting will turn any up.
         if not self.mass.streams.audio_analysis.smart_fades_provider_available:
             return
-        for _ in range(BEAT_RETRY_ATTEMPTS):
+        for _ in range(ANALYSIS_RETRY_ATTEMPTS):
             analysis = await self.mass.streams.audio_analysis.get_audio_analysis(
                 streamdetails.item_id,
                 streamdetails.provider,
                 media_type=streamdetails.media_type,
                 priority=(SMART_FADES_ANALYSIS_DOMAIN,),
             )
-            if analysis is not None and analysis.beats:
+            if analysis is not None:
                 break
-            await asyncio.sleep(BEAT_RETRY_SECONDS)
+            await asyncio.sleep(ANALYSIS_RETRY_SECONDS)
         else:
-            self.logger.debug("No beat analysis for %s", streamdetails.uri)
+            self.logger.debug("No analysis for %s", streamdetails.uri)
             return
-        tap.beats_analysis = (item.queue_item_id, analysis)
-        self._fan_out_beats(tap, analysis, cursor)
+        tap.analysis = (item.queue_item_id, analysis)
+        self._fan_out_analysis(tap, item, analysis, cursor)
 
-    def _fan_out_beats(self, tap: Tap, analysis: AudioAnalysisData, cursor: TrackCursor) -> None:
+    def _fan_out_analysis(
+        self, tap: Tap, item: QueueItem, analysis: AudioAnalysisData, cursor: TrackCursor
+    ) -> None:
         """
-        Schedule the analysis beats and fan out those that are still ahead.
+        Fan out what is known of a track, and its beats that are still ahead.
 
-        :param tap: The tap to fan the beats out to.
-        :param analysis: The beat analysis of the item now playing.
+        :param tap: The tap to fan it out to.
+        :param item: The queue item now playing.
+        :param analysis: The analysis of that item, empty while there is none.
         :param cursor: The cursor on the timeline of that item.
         """
+        tap.track = _track_info(item, analysis, cursor)
+        tap.fan_out(tap.track)
         beats = analysis.beats or ()
         downbeats = {float(value) for value in analysis.downbeats or ()}
         now_us = server_now_us()
@@ -757,12 +773,43 @@ class VisualizerSource:
             if timestamp_us > now_us:
                 tap.fan_out(frame)
                 scheduled += 1
-        self.logger.debug("Scheduled %s of %s beat(s)", scheduled, len(beats))
+        if beats:
+            self.logger.debug("Scheduled %s of %s beat(s)", scheduled, len(beats))
 
 
 def _moved(frame: VisualizerFrame, offset_us: int) -> VisualizerFrame:
     """Return a frame that is heard a number of microseconds later."""
     return dataclasses.replace(frame, timestamp_us=frame.timestamp_us + offset_us)
+
+
+def _track_info(
+    item: QueueItem, analysis: AudioAnalysisData, cursor: TrackCursor
+) -> VisualizerTrack:
+    """
+    Return what is known of the whole item that plays.
+
+    :param item: The queue item now playing.
+    :param analysis: The analysis of that item, empty while there is none.
+    :param cursor: The cursor on the timeline of that item.
+    """
+    if cursor.live_start is not None:
+        return VisualizerTrack()
+
+    def steps(curve: list[float] | None) -> bytes | None:
+        return bytes(round(value * 255) for value in curve) if curve else None
+
+    duration = analysis.duration or item.duration
+    return VisualizerTrack(
+        start_us=cursor.anchor_us,
+        duration=duration / cursor.speed if duration else None,
+        bpm=analysis.bpm,
+        beats_per_bar=analysis.beats_per_bar,
+        key=analysis.key,
+        mode=analysis.mode,
+        energy=steps(analysis.rms_energy),
+        bass=steps(analysis.band_rms_low),
+        vocals=steps(analysis.vocal_activity),
+    )
 
 
 def _rate_divider(sample_rate: int) -> int:

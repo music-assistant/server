@@ -10,7 +10,7 @@ What goes out is made for drawing, not for listening: 8 bit mono, about 5 second
 
 ```
 visualizer/
-  messages.py  - What a visualizer can ask for (VisualizerType) and the three messages it gets
+  messages.py  - What a visualizer can ask for (VisualizerType) and the four messages it gets
   tap.py       - VisualizerSource: subscriptions, and one Tap per watched player that reads its audio and makes the frames
   features.py  - Spectrum, loudness and onsets, computed by aiosendspin
   relay.py     - VisualizerRelay: the WebSocket for apps and browsers
@@ -24,9 +24,9 @@ unsubscribe = self.mass.streams.visualizer.subscribe(
 )
 ```
 
-The callback gets a `VisualizerFrame`, a `VisualizerReset` or the `VisualizerColors`. These are the messages of the [wire format](#wire-format) below: `data` of a frame is its payload, a reset is `stream/clear` or `stream/end`.
+The callback gets a `VisualizerFrame`, a `VisualizerReset`, the `VisualizerColors` or a `VisualizerTrack`. These are the messages of the [wire format](#wire-format) below: `data` of a frame is its payload, a reset is `stream/clear` or `stream/end`.
 
-The numbers and values of the types are those of the visualizer role of Sendspin, with the waveform added, so a client can draw both with the same code. That role itself only has the audio of players that play over Sendspin. Spectrum, loudness and onsets are computed by `aiosendspin`, which comes with the Sendspin provider: a server without it offers waveform, beats and colors only.
+The numbers and values of the types are those of the visualizer role of Sendspin, with the waveform and the track added, so a client can draw both with the same code. That role itself only has the audio of players that play over Sendspin. Spectrum, loudness and onsets are computed by `aiosendspin`, which comes with the Sendspin provider: a server without it offers waveform, beats and colors only.
 
 ## From a Position to the Clock
 
@@ -54,9 +54,17 @@ Reading and computing are apart:
 - **Read as soon as it is there.** Players fetch in gulps and the buffer lets go of played audio. A radio station keeps only the last seconds it handed out. So a tap waits for each second and reads it right away, as mono 16 bit at no more than 48 kHz. It holds at most 120 seconds, about 11 MB.
 - **Computed when it is due.** A second becomes frames once all of it is within 5 seconds of being heard: one second per pass, in a thread, as this takes long enough on a slow machine to be heard in playback. A seek throws no work away, and no viewer gets the audio faster than it is played.
 
-Beats are the exception. They come from the smart fades analysis, which is ready some seconds into a track, and go out for the whole rest of the track at once.
+Beats are the exception. They come from the Smart Fades analysis and go out for the whole rest of the track at once, as soon as [that is there](#looking-ahead).
 
 Someone who joins while something plays gets the frames that are still ahead right away. Spectrum, loudness and onsets are only computed while someone asks for them, so whoever is the first to do so on a player that is watched already gets those up to 5 seconds later.
+
+## Looking Ahead
+
+Five seconds is too short to build up to something. So a visualizer can ask for the `track` as well: its length, tempo and key, and how the energy, the bass and the vocals go over the whole of it. Then it sees a drop coming, and where the singing starts. Nothing is computed for it: this is what Smart Fades keeps of a track for its crossfades.
+
+Every new timeline starts with one, so what a visualizer knew of the last track ends there. Without an analysis it holds the length only, and another one follows when the analysis is ready. Of a live stream nothing is known.
+
+Smart Fades analyzes a track while it plays for the first time, and needs all of its audio for it. Most sources hand that out in a few seconds. One that does so at playing speed (`StreamDetails.is_realtime`) has it at the end of the track only, so there it counts from the second play on.
 
 ## One Level for Every Track
 
@@ -93,6 +101,7 @@ From the server:
 | `{"type": "stream/clear", "payload": {"sample_rate": 44100}}` | A new timeline. Drop every frame received before it. `sample_rate` is that of the waveform from here on. Also sent to a viewer that joins while something plays, before its first frames, and when the sound turns out to come earlier or later than the frames said. Those that still count then come again, with their new moments. |
 | `{"type": "stream/end"}` | Nothing plays any more. Drop every frame received before it. |
 | `{"type": "color", "payload": {"primary": [r, g, b], "accent": null, ...}}` | The palette of the artwork, on every change. A field without a color is `null`. The fields: `background_dark`, `background_light`, `primary`, `accent`, `on_dark`, `on_light`. |
+| `{"type": "track", "payload": {"start_us": ..., "duration": 215.3, "bpm": 128.0, "beats_per_bar": 4, "key": "F#", "mode": "minor", "energy": [0, 12, ...], "bass": [...], "vocals": [...]}}` | What is known of the whole track, to [look ahead](#looking-ahead) with. It follows every `stream/clear`, comes again when more is known, and takes the place of the one before. `start_us` is the moment the start of the track is heard, or would have been, on the server's clock. `duration` is how long it takes, in seconds. The curves run over the whole track in 1800 steps of equal length, with a value from 0 to 255 for each: `energy` is how loud the music is, 255 at its loudest, `bass` how loud the part below 120 Hz is on the same scale, and `vocals` how likely it is that there are vocals. What is not known is `null`. |
 | `{"type": "server/time", "payload": {"client_transmitted": ..., "server_received": ..., "server_transmitted": ...}}` | The answer to `client/time`, with the server's clock in microseconds. |
 | `{"type": "error", "message": "..."}` | There is no such player. The connection closes after it. |
 
