@@ -958,6 +958,76 @@ async def test_find_candidates_handles_sqlite_row_without_get(
     assert result[0]["missing_domains"] == ["loudness_analysis"]
 
 
+def _scan_of_one_local_file(
+    controller: AudioAnalysisController, monkeypatch: pytest.MonkeyPatch, *domains: str
+) -> tuple[AsyncMock, AsyncMock]:
+    """
+    Let a scan find one local file that misses the analysis of the given providers.
+
+    :returns: The lookup of the candidates and the analysis of a track, to assert on.
+    """
+    candidate = {
+        "item_id": "track-1",
+        "provider_instance": "filesystem_local",
+        "missing_domains": list(domains),
+    }
+    find_candidates = AsyncMock(return_value=[candidate])
+    monkeypatch.setattr(controller, "_find_candidates_missing_analysis", find_candidates)
+    streamdetails = _make_streamdetails(path="/music/track-1.flac", item_id="track-1")
+    streamdetails.stream_type = StreamType.LOCAL_FILE
+    music_prov = MagicMock()
+    music_prov.available = True
+    music_prov.get_stream_details = AsyncMock(return_value=streamdetails)
+    controller.mass.get_provider = MagicMock(return_value=music_prov)  # type: ignore[method-assign]
+    analyse_track = AsyncMock()
+    monkeypatch.setattr(controller, "_run_background_streaming_for_track", analyse_track)
+    return find_candidates, analyse_track
+
+
+@pytest.mark.asyncio
+async def test_run_background_scan_scans_nothing_where_no_provider_analyses_here(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server whose provider leaves the analysis to a worker looks up no tracks to scan."""
+    controller = _make_controller()
+    provider = _make_aa_provider("prov-1")
+    provider.domain = "p1"
+    provider.analysis_version = 2
+    provider.analyses_locally = False
+    provider.start_analysis = AsyncMock(return_value=True)
+    monkeypatch.setattr(controller.__class__, "providers", property(lambda _self: [provider]))
+    find_candidates, analyse_track = _scan_of_one_local_file(controller, monkeypatch, "p1")
+
+    await controller._run_background_scan()
+
+    find_candidates.assert_not_awaited()
+    analyse_track.assert_not_awaited()
+    provider.start_analysis.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_background_scan_leaves_out_a_provider_that_does_not_analyse_here(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Next to a provider that analyses here, one that leaves it to a worker is not scanned for."""
+    controller = _make_controller()
+    local = _make_aa_provider("prov-local")
+    local.domain = "local"
+    local.analysis_version = 2
+    local.analyses_locally = True
+    remote = _make_aa_provider("prov-remote")
+    remote.domain = "remote"
+    remote.analysis_version = 5
+    remote.analyses_locally = False
+    monkeypatch.setattr(controller.__class__, "providers", property(lambda _self: [local, remote]))
+    find_candidates, analyse_track = _scan_of_one_local_file(controller, monkeypatch, "local")
+
+    await controller._run_background_scan()
+
+    find_candidates.assert_awaited_once_with({"local": 2}, limit=0)
+    assert [call.args[1] for call in analyse_track.await_args_list] == [[local]]
+
+
 @pytest.mark.asyncio
 async def test_run_background_scan_caps_in_flight_tracks(
     monkeypatch: pytest.MonkeyPatch,
