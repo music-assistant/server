@@ -50,7 +50,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.helpers.upnp import AVTransport, search_xml
-from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
+from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 from music_assistant.providers.musiccast.constants import (
     CONF_ACTION_REBOOT,
@@ -62,15 +62,12 @@ from music_assistant.providers.musiccast.constants import (
     MC_CAPABILITY_IDS_NOT_AS_OPTION,
     MC_CONTROL_SOURCE_IDS,
     MC_DEFAULT_ZONE,
-    MC_DEVICE_UPNP_CTRL_ENDPOINT,
-    MC_DEVICE_UPNP_PORT,
     MC_DEVICE_UPNP_USER_AGENT,
     MC_LINK_SOURCES,
     MC_NETUSB_SOURCE_IDS,
     MC_PASSIVE_SOURCE_IDS,
     MC_POLL_INTERVAL,
     MC_SOUND_MODE_FRIENDLY_NAMES,
-    MC_SOURCE_CD,
     MC_SOURCE_MAIN_SYNC,
     MC_SOURCE_MC_LINK,
     PLAYER_CONFIG_ENTRIES,
@@ -191,10 +188,9 @@ class MusicCastPlayer(PlayerProtocol):
     @property
     def avt(self) -> AVTransport:
         """UPnP AVTransport of the physical device."""
-        host = format_ip_for_url(self.physical_device.device.device.ip)
         return AVTransport(
             client=self.mass.http_session,
-            ctrl_url=f"http://{host}:{MC_DEVICE_UPNP_PORT}/{MC_DEVICE_UPNP_CTRL_ENDPOINT}",
+            ctrl_url=self.physical_device.avt_control_url,
             user_agent=MC_DEVICE_UPNP_USER_AGENT,
         )
 
@@ -212,6 +208,7 @@ class MusicCastPlayer(PlayerProtocol):
             PlayerFeature.POWER,
             PlayerFeature.SELECT_SOURCE,
             PlayerFeature.NEXT_PREVIOUS,
+            PlayerFeature.SEEK,
             PlayerFeature.ENQUEUE,
             PlayerFeature.GAPLESS_PLAYBACK,
             PlayerFeature.SELECT_SOUND_MODE,
@@ -280,7 +277,7 @@ class MusicCastPlayer(PlayerProtocol):
                     passive=passive,
                     # what the device plays itself (network, USB, tuner, its CD drive) or
                     # takes from another MusicCast device is not an input
-                    is_input=not control and source_id not in (*MC_LINK_SOURCES, MC_SOURCE_CD),
+                    is_input=not control and source_id not in MC_LINK_SOURCES,
                     can_play_pause=control,
                     can_seek=False,
                     can_next_previous=control,
@@ -433,6 +430,7 @@ class MusicCastPlayer(PlayerProtocol):
                     title=_server.media_title,
                     artist=_server.media_artist,
                     album=_server.media_album_name,
+                    duration=_server.media_duration,
                     image_url=_server.media_image_url,
                     clear_all=True,
                 )
@@ -442,6 +440,7 @@ class MusicCastPlayer(PlayerProtocol):
                 title=self.zone_device.media_title,
                 artist=self.zone_device.media_artist,
                 album=self.zone_device.media_album_name,
+                duration=self.zone_device.media_duration,
                 image_url=self.zone_device.media_image_url,
                 clear_all=True,
             )
@@ -460,6 +459,8 @@ class MusicCastPlayer(PlayerProtocol):
                     if not _server_player.upnp_update_helper.controlled_by_mass
                     else None
                 )
+        for source in self._attr_source_list:
+            source.can_seek = source.id == self.zone_device.source_id and self.zone_device.can_seek
 
         # SOUND MODE
         self._attr_active_sound_mode = self.zone_device.sound_mode_id
@@ -719,6 +720,10 @@ class MusicCastPlayer(PlayerProtocol):
             await self.avt.previous()
         else:
             await self._cmd_run(self.zone_device.previous_track)
+
+    async def seek(self, position: int) -> None:
+        """Seek command."""
+        await self._cmd_run(self.zone_device.seek, position)
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media command."""

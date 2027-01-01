@@ -5,7 +5,11 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
+from urllib.parse import urljoin, urlparse
+from xml.etree.ElementTree import Element, ParseError
 
+import defusedxml.ElementTree as DefusedET
+from aiohttp import ClientTimeout
 from aiohttp.client_exceptions import ClientError
 from aiomusiccast.musiccast_device import MusicCastDevice
 from zeroconf import ServiceStateChange
@@ -16,6 +20,7 @@ from music_assistant.mass import MusicAssistant
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.musiccast.constants import (
     MC_DEVICE_INFO_ENDPOINT,
+    MC_DEVICE_PROBE_TIMEOUT,
     MC_DEVICE_UPNP_ENDPOINT,
     MC_DEVICE_UPNP_PORT,
     PLAYER_ZONE_SPLITTER,
@@ -26,6 +31,7 @@ from .musiccast import MusicCastController, MusicCastPhysicalDevice, MusicCastZo
 from .player import MusicCastPlayer
 
 if TYPE_CHECKING:
+    from async_upnp_client.utils import CaseInsensitiveDict
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
     from music_assistant_models.enums import ProviderFeature
     from music_assistant_models.provider import ProviderManifest
@@ -130,33 +136,28 @@ class MusicCastProvider(PlayerProvider):
         device_ip = get_primary_ip_address(info)
         if device_ip is None:
             return
-        try:
-            async with self.mass.http_session.get(
-                f"http://{format_ip_for_url(device_ip)}/{MC_DEVICE_INFO_ENDPOINT}",
-                raise_for_status=True,
-            ) as device_info:
-                device_info_json = await device_info.json()
-        except ClientError:
-            # typical Errors are
-            # ClientResponseError -> raise_for_status
-            # ClientConnectorError -> unable to connect/ not existing/ timeout
-            # ContentTypeError -> device returns something, but is not json
-            # but we can use the base exception class, as we only check
-            # if the device is suitable
-            return
-        device_id = device_info_json.get("device_id")
+        device_id = await self._get_device_id(device_ip)
         if device_id is None:
             return
         description_url = (
             f"http://{format_ip_for_url(device_ip)}:{MC_DEVICE_UPNP_PORT}/{MC_DEVICE_UPNP_ENDPOINT}"
         )
+        await self._device_discovered(
+            device_id=device_id, device_ip=device_ip, description_url=description_url
+        )
 
-        try:
-            async with self.mass.http_session.get(description_url) as _check:
-                if _check.status == 404:
-                    self.logger.debug("Missing description url for Yamaha device at %s", device_ip)
-                    return
-        except ClientError:
+    async def on_upnp_service_discovered(
+        self, search_target: str, discovery_info: CaseInsensitiveDict
+    ) -> None:
+        """Discovery via SSDP, for devices not serving their UPnP description on the default port."""
+        description_url: str | None = discovery_info.get("location")
+        if description_url is None:
+            return
+        device_ip = urlparse(description_url).hostname
+        if device_ip is None:
+            return
+        device_id = await self._get_device_id(device_ip)
+        if device_id is None:
             return
         await self._device_discovered(
             device_id=device_id, device_ip=device_ip, description_url=description_url
@@ -166,22 +167,16 @@ class MusicCastProvider(PlayerProvider):
         self, device_id: str, device_ip: str, description_url: str
     ) -> None:
         """Handle discovered MusicCast player."""
-        # verify that this is a MusicCast player
-        try:
-            check: bool = await MusicCastDevice.check_yamaha_ssdp(
-                description_url, self.mass.http_session
-            )
-        except ClientError:
-            return
-        if not check:
+        avt_control_url = await self._get_avt_control_url(description_url)
+        if avt_control_url is None:
             return
 
         async with self._registration_locks.setdefault(device_id, asyncio.Lock()):
             mc_player_known = self.musiccast_player_helpers.get(device_id)
             if mc_player_known is not None and (
                 mc_player_known.player_main is not None
-                and mc_player_known.physical_device.device.device.upnp_description
-                == description_url
+                # mDNS and SSDP may announce different description urls of the same device
+                and mc_player_known.physical_device.avt_control_url == avt_control_url
                 and mc_player_known.player_main.available
                 # a zone whose player got removed is set up again with the whole device
                 and all(
@@ -200,6 +195,7 @@ class MusicCastProvider(PlayerProvider):
                     upnp_description=description_url,
                 ),
                 controller=self.mc_controller,
+                avt_control_url=avt_control_url,
             )
             try:
                 success = await physical_device.async_init()  # fetch + polling
@@ -314,3 +310,39 @@ class MusicCastProvider(PlayerProvider):
         player = self.get_protocol(protocol_id)
         if isinstance(player, MusicCastPlayer) and player.physical_device is physical_device:
             player._non_async_udp_callback(physical_device)
+
+    async def _get_device_id(self, device_ip: str) -> str | None:
+        try:
+            async with self.mass.http_session.get(
+                f"http://{format_ip_for_url(device_ip)}/{MC_DEVICE_INFO_ENDPOINT}",
+                raise_for_status=True,
+                timeout=ClientTimeout(total=MC_DEVICE_PROBE_TIMEOUT),
+            ) as device_info:
+                device_info_json = await device_info.json()
+        # ContentTypeError: the device answers, but not with json
+        except ClientError, TimeoutError:
+            return None
+        device_id: str | None = device_info_json.get("device_id")
+        return device_id
+
+    async def _get_avt_control_url(self, description_url: str) -> str | None:
+        try:
+            async with self.mass.http_session.get(
+                description_url,
+                raise_for_status=True,
+                timeout=ClientTimeout(total=MC_DEVICE_PROBE_TIMEOUT),
+            ) as description:
+                description_xml = await description.text()
+        except ClientError, TimeoutError:
+            return None
+        try:
+            root: Element = DefusedET.fromstring(description_xml)
+        except ParseError:
+            return None
+        base_url = root.findtext("{*}URLBase") or description_url
+        for service in root.iterfind(".//{*}service"):
+            if ":service:AVTransport:" in (service.findtext("{*}serviceType") or "") and (
+                control_url := service.findtext("{*}controlURL")
+            ):
+                return urljoin(base_url, control_url)
+        return None

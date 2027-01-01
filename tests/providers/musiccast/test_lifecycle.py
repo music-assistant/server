@@ -17,7 +17,7 @@ from music_assistant.providers.musiccast.musiccast import (
 )
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 
-from .conftest import FakeMusicCastDevice
+from .conftest import FakeMusicCastDevice, avt_control_url_gen2
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
@@ -35,6 +35,7 @@ def _receiver() -> MusicCastPhysicalDevice:
     physical_device = MusicCastPhysicalDevice(
         device=device,
         controller=MusicCastController(logger=None),  # type: ignore[arg-type]
+        avt_control_url=avt_control_url_gen2(DEVICE_IP),
     )
     for zone_name in device.data.zones:
         physical_device.zone_devices[zone_name] = MusicCastZoneDevice(zone_name, physical_device)
