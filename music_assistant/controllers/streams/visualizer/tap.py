@@ -66,6 +66,9 @@ COLOR_FIELDS = tuple(field.name for field in dataclasses.fields(MediaItemPalette
 # stay as they are. The target the user listens at is lower, and would leave part of the 8 bits
 # of the waveform unused.
 DRAWING_LOUDNESS = -9.0
+# How much the gain it is drawn at changes from one second to the next, in dB, when more gets
+# known of its loudness while it plays. Slow enough that nobody sees the level move.
+GAIN_STEP_DB = 1.0
 # How far ahead of audible a frame is released; viewers schedule by timestamp.
 LEAD_SECONDS = 5.0
 # Gap between where the anchor says the playhead is and where the queue says it
@@ -218,6 +221,8 @@ class TrackCursor:
     live_start: tuple[AudioBuffer, int] | None = None
     # Whether the anchor is from a position of the player itself, not only of its queue.
     confirmed: bool = False
+    # The gain in dB the last second was drawn at.
+    gain: float | None = None
     # Made once someone asks for what it computes.
     features: FeatureExtractor | None = None
 
@@ -608,34 +613,33 @@ class VisualizerSource:
         if cursor.media_to_clock_us(chunk + 1) > server_now_us() + int(LEAD_SECONDS * 1_000_000):
             return False
         tap.held.popleft()
+        cursor.gain = self._drawing_gain(item, cursor.gain)
         with_features = any(subscriber.types & FEATURE_TYPES for subscriber in tap.subscribers)
         # in a thread: on a slow machine this takes long enough to be heard in playback
         frames = await asyncio.to_thread(
-            self._render_second,
-            cursor,
-            chunk,
-            audio,
-            with_features,
-            self._drawing_gain(item, chunk),
+            self._render_second, cursor, chunk, audio, with_features, cursor.gain
         )
         tap.release(frames)
         return True
 
-    def _drawing_gain(self, item: QueueItem, chunk: int) -> float:
+    def _drawing_gain(self, item: QueueItem, last_gain: float | None) -> float:
         """
-        Return the gain in dB that brings a second of an item to the level it is drawn at.
+        Return the gain in dB that brings the next second of an item to the level it is drawn at.
 
         :param item: The queue item now playing.
-        :param chunk: The number of the buffer chunk with that second.
+        :param last_gain: The gain of the second before it, None for the first one of a timeline.
         """
         streamdetails = item.streamdetails
         assert streamdetails is not None  # for type checking
         loudness = streamdetails.loudness
         item_gain = self.mass.streams.audio.item_gains.get(streamdetails)
-        if item_gain is not None and item_gain.target_loudness is not None:
-            # it plays on an estimate: of the loudness that its gain brings to the target
-            loudness = item_gain.target_loudness - item_gain.gain_at(chunk)
-        return 0.0 if loudness is None else DRAWING_LOUDNESS - loudness
+        if loudness is None and item_gain is not None:
+            # not measured yet, so it plays on an estimate
+            loudness = item_gain.loudness
+        gain = 0.0 if loudness is None else DRAWING_LOUDNESS - loudness
+        if last_gain is None:
+            return gain
+        return max(last_gain - GAIN_STEP_DB, min(last_gain + GAIN_STEP_DB, gain))
 
     def _render_second(
         self, cursor: TrackCursor, chunk: int, audio: bytes, with_features: bool, gain: float = 0.0

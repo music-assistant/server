@@ -34,6 +34,7 @@ from music_assistant.controllers.streams.visualizer import (
 from music_assistant.controllers.streams.visualizer.tap import (
     BACKLOG_PAST_SECONDS,
     DRAWING_LOUDNESS,
+    GAIN_STEP_DB,
     HELD_SECONDS,
     LEAD_SECONDS,
     RESYNC_THRESHOLD_SECONDS,
@@ -368,22 +369,45 @@ async def test_every_track_is_drawn_at_the_same_level(
     assert sample == round(drawn / 32767 * 127 + 128)
 
 
-def test_a_track_that_plays_on_an_estimate_is_drawn_at_that_loudness() -> None:
-    """The level follows the gain the player gets, also when that is corrected on the way."""
+@pytest.mark.parametrize(
+    ("loudness", "item_gain", "drawn_as"),
+    [
+        (None, ItemGain(2.0, -17.0, estimate=2.0), -19.0),
+        # a quiet album, which playback does not turn up on an estimate
+        (None, ItemGain(0.0, -17.0, estimate=8.0), -25.0),
+        # without an estimate it plays at the gain the user chose, which tells nothing
+        (None, ItemGain(-3.0, -17.0), DRAWING_LOUDNESS),
+        # a track of that album that is measured itself
+        (-14.0, ItemGain(0.0, -17.0, estimate=8.0), -14.0),
+    ],
+)
+def test_a_track_that_plays_on_an_estimate_is_drawn_at_that_loudness(
+    loudness: float | None, item_gain: ItemGain, drawn_as: float
+) -> None:
+    """What playback takes the loudness of a track to be counts until it is measured."""
     source = _source()
-    # measured at the end of the track, which still plays on what it was thought to be
-    item = _item(loudness=-14.0)
-    gain = ItemGain(start_gain=2.0, target_loudness=-17.0)
-    source.mass.streams.audio.item_gains.get = Mock(return_value=gain)  # type: ignore[method-assign]
-    assert source._drawing_gain(item, 100) == pytest.approx(DRAWING_LOUDNESS + 19)
-    gain.mark_served(99)
-    gain.correct(-3.0)
-    assert source._drawing_gain(item, 100) == pytest.approx(DRAWING_LOUDNESS + 19)
-    assert source._drawing_gain(item, 105) == pytest.approx(DRAWING_LOUDNESS + 18)
-    assert source._drawing_gain(item, 200) == pytest.approx(DRAWING_LOUDNESS + 14)
-    # without a target there is nothing to tell the loudness from
-    gain.target_loudness = None
-    assert source._drawing_gain(item, 100) == pytest.approx(DRAWING_LOUDNESS + 14)
+    source.mass.streams.audio.item_gains.get = Mock(return_value=item_gain)  # type: ignore[method-assign]
+    assert source._drawing_gain(_item(loudness), None) == DRAWING_LOUDNESS - drawn_as
+
+
+@pytest.mark.parametrize("off", [2.5, -2.5])
+async def test_the_level_moves_slowly_once_the_loudness_gets_known(off: float) -> None:
+    """A measurement that comes in while a track plays does not make the picture jump."""
+    source = _source()
+    tap = Tap("player-1")
+    messages = _watch(tap, VisualizerType.WAVEFORM)
+    cursor = _cursor(anchor_us=server_now_us())
+    tap.held.extend((chunk, _audio(8192)) for chunk in range(5))
+    item = _item()
+    gains = []
+    for _ in range(5):
+        await source._render_due(tap, cursor, item)
+        gains.append(cursor.gain)
+        item.streamdetails.loudness = DRAWING_LOUDNESS - off
+    step = GAIN_STEP_DB if off > 0 else -GAIN_STEP_DB
+    assert gains == [0.0, step, 2 * step, off, off]
+    last = _frames(messages, VisualizerType.WAVEFORM)[-1].data[-1]
+    assert last == round(8192 * 10 ** (off / 20) / 32767 * 127 + 128)
 
 
 def test_spectrum_and_loudness_are_those_of_the_level_it_is_drawn_at() -> None:

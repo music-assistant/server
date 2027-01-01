@@ -62,7 +62,7 @@ Someone who joins while something plays gets the frames that are still ahead rig
 
 The buffer holds a track as it was mastered, and a quiet master is easily 10 dB below a loud one: a sixth of the height of the spectrum. So every item is brought to the same loudness before it is drawn (`DRAWING_LOUDNESS`), and a visualizer needs no automatic level of its own for that.
 
-It takes the loudness that volume normalization plays the item at: the measured one, or the estimate its gain is based on while there is none. What nobody knows the loudness of is drawn as it is. Peaks that no longer fit are cut off.
+It takes the loudness that was measured of the item or that its provider gives, and while there is none the estimate that volume normalization plays it on (`ItemGain.loudness`). What nobody knows the loudness of is drawn as it is. When more gets known while it plays, the level goes there by 1 dB a second. Peaks that no longer fit are cut off.
 
 The level is not the target the user listens at. That one is lower, and would leave part of the 8 bits of the waveform unused. At -9 LUFS, a common modern master stays as it is.
 
