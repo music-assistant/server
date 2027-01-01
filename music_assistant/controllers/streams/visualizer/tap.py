@@ -62,6 +62,13 @@ MAX_SAMPLE_RATE = 48000
 SAMPLE_BYTES = 2
 # Derived from the model, so a field added upstream is forwarded automatically.
 COLOR_FIELDS = tuple(field.name for field in dataclasses.fields(MediaItemPalette))
+# The loudness everything is drawn at, in LUFS: that of a common modern master, so most tracks
+# stay as they are. The target the user listens at is lower, and would leave part of the 8 bits
+# of the waveform unused.
+DRAWING_LOUDNESS = -9.0
+# How much the gain it is drawn at changes from one second to the next, in dB, when more gets
+# known of its loudness while it plays. Slow enough that nobody sees the level move.
+GAIN_STEP_DB = 1.0
 # How far ahead of audible a frame is released; viewers schedule by timestamp.
 LEAD_SECONDS = 5.0
 # Gap between where the anchor says the playhead is and where the queue says it
@@ -125,6 +132,21 @@ def pcm_to_visualizer_audio(data: bytes, pcm_format: AudioFormat) -> bytes:
     if (divider := _rate_divider(pcm_format.sample_rate)) > 1:
         mono = mono[: mono.size - mono.size % divider].reshape(-1, divider).mean(axis=1)
     return np.rint(np.clip(mono, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def apply_gain(audio: bytes, gain: float) -> bytes:
+    """
+    Return mono 16 bit PCM at another level. Peaks that no longer fit are cut off.
+
+    :param audio: The audio, as pcm_to_visualizer_audio returns it.
+    :param gain: The gain in dB.
+    """
+    if not gain:
+        return audio
+    import numpy as np  # noqa: PLC0415
+
+    samples = np.frombuffer(audio, dtype="<i2") * 10 ** (gain / 20)
+    return np.rint(np.clip(samples, -32767.0, 32767.0)).astype("<i2").tobytes()
 
 
 def pcm_to_mono(data: bytes, pcm_format: AudioFormat) -> np.ndarray:
@@ -199,6 +221,8 @@ class TrackCursor:
     live_start: tuple[AudioBuffer, int] | None = None
     # Whether the anchor is from a position of the player itself, not only of its queue.
     confirmed: bool = False
+    # The gain in dB the last second was drawn at.
+    gain: float | None = None
     # Made once someone asks for what it computes.
     features: FeatureExtractor | None = None
 
@@ -436,7 +460,7 @@ class VisualizerSource:
             self.mass.player_queues.reported_position(queue.queue_id),
         )
         # the next held second can be due already
-        wait = 0 if await self._render_due(tap, cursor) else IDLE_POLL_SECONDS
+        wait = 0 if await self._render_due(tap, cursor, item) else IDLE_POLL_SECONDS
         if len(tap.held) >= HELD_SECONDS:
             await asyncio.sleep(wait)
             return cursor
@@ -574,12 +598,13 @@ class VisualizerSource:
         cursor.anchor_us += offset_us
         tap.move(offset_us)
 
-    async def _render_due(self, tap: Tap, cursor: TrackCursor) -> bool:
+    async def _render_due(self, tap: Tap, cursor: TrackCursor, item: QueueItem) -> bool:
         """
         Turn the next held second into frames and hand them out, once all of it is due.
 
         :param tap: The tap whose audio is due.
         :param cursor: The cursor on the timeline of that audio.
+        :param item: The queue item that audio is from.
         :return: Whether there was one.
         """
         if not tap.held:
@@ -588,14 +613,32 @@ class VisualizerSource:
         if cursor.media_to_clock_us(chunk + 1) > server_now_us() + int(LEAD_SECONDS * 1_000_000):
             return False
         tap.held.popleft()
+        cursor.gain = await self._drawing_gain(item, cursor.gain)
         with_features = any(subscriber.types & FEATURE_TYPES for subscriber in tap.subscribers)
         # in a thread: on a slow machine this takes long enough to be heard in playback
-        frames = await asyncio.to_thread(self._render_second, cursor, chunk, audio, with_features)
+        frames = await asyncio.to_thread(
+            self._render_second, cursor, chunk, audio, with_features, cursor.gain
+        )
         tap.release(frames)
         return True
 
+    async def _drawing_gain(self, item: QueueItem, last_gain: float | None) -> float:
+        """
+        Return the gain in dB that brings the next second of an item to the level it is drawn at.
+
+        :param item: The queue item now playing.
+        :param last_gain: The gain of the second before it, None for the first one of a timeline.
+        """
+        streamdetails = item.streamdetails
+        assert streamdetails is not None  # for type checking
+        loudness = await self.mass.streams.audio.get_source_loudness(streamdetails)
+        gain = 0.0 if loudness is None else DRAWING_LOUDNESS - loudness
+        if last_gain is None:
+            return gain
+        return max(last_gain - GAIN_STEP_DB, min(last_gain + GAIN_STEP_DB, gain))
+
     def _render_second(
-        self, cursor: TrackCursor, chunk: int, audio: bytes, with_features: bool
+        self, cursor: TrackCursor, chunk: int, audio: bytes, with_features: bool, gain: float = 0.0
     ) -> list[VisualizerFrame]:
         """
         Turn one second of audio into frames, in the order they are heard.
@@ -604,9 +647,11 @@ class VisualizerSource:
         :param chunk: The number of the buffer chunk the audio is from.
         :param audio: The audio, as pcm_to_visualizer_audio returns it.
         :param with_features: Whether to make frames of the spectrum, loudness and onsets too.
+        :param gain: The gain in dB the audio is drawn at.
         """
         import numpy as np  # noqa: PLC0415
 
+        audio = apply_gain(audio, gain)
         sample_rate = cursor.sample_rate
         carried = len(cursor.carry) / SAMPLE_BYTES / sample_rate
         if abs(cursor.carry_media + carried - chunk) > 0.001:

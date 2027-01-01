@@ -801,10 +801,10 @@ async def _incoming_overlap_stream(
 
 
 class _StartGain(NamedTuple):
-    """The gain in dB an item starts at, and the estimate for its album that it follows from."""
+    """The gain in dB an item starts at, and the one its estimated loudness asks for, if any."""
 
     gain: float
-    album_estimate: float | None = None
+    estimate: float | None = None
 
 
 class _FlowLog(list[PlayLogEntry]):
@@ -4581,6 +4581,24 @@ class StreamsAudio:
             track, allowed, preferred
         )
 
+    async def get_source_loudness(self, streamdetails: StreamDetails) -> float | None:
+        """
+        Return how loud the audio of an item is before any gain, in LUFS.
+
+        While the item has no loudness of its own, that is the estimate it plays on. For audio
+        of more than two channels it is the loudness of the stereo mix.
+
+        :param streamdetails: The stream details of the item.
+        :return: None when that is not known, as for a source that sets the level itself.
+        """
+        if self.mass.streams.source_normalizes_audio(streamdetails):
+            # a measurement can be from before the source did that
+            return None
+        loudness, _ = await self._get_stereo_mix_loudness(streamdetails)
+        if loudness is None and (item_gain := self.item_gains.get(streamdetails)) is not None:
+            return item_gain.loudness
+        return loudness
+
     def volume_normalization_applies(self, streamdetails: StreamDetails) -> bool:
         """
         Return whether volume normalization applies to a stream once its loudness is known.
@@ -4742,9 +4760,7 @@ class StreamsAudio:
                     start = await self._estimate_start_gain(
                         queue_item, streamdetails, loudness_estimate, deadline
                     )
-                item_gain = self.item_gains.get_or_create(
-                    streamdetails, start.gain, start.album_estimate
-                )
+                item_gain = self.item_gains.get_or_create(streamdetails, start.gain, start.estimate)
             # an album keeps one estimate for all of its tracks, so their gain is never corrected
             if not streamdetails.prefer_album_loudness and GainStage.supports(
                 audio_buffer.pcm_format
@@ -4892,12 +4908,10 @@ class StreamsAudio:
                 # a target changed since then needs a new gain
                 and item_gain.target_loudness == queue_item.streamdetails.target_loudness
             ):
-                if item_gain.album_estimate is None:
+                if item_gain.estimate is None:
                     # the run plays at the fixed gain
                     return _StartGain(item_gain.start_gain)
-                return self._limit_album_estimate(
-                    queue_item.streamdetails, item_gain.album_estimate
-                )
+                return self._limit_album_estimate(queue_item.streamdetails, item_gain.estimate)
         return None
 
     def _get_album_run_items(
@@ -5024,7 +5038,7 @@ class StreamsAudio:
             # guess, a loud album with a quiet intro would end up far too loud
             start = self._limit_album_estimate(streamdetails, estimate)
         else:
-            start = _StartGain(estimate)
+            start = _StartGain(estimate, estimate)
         self.logger.debug(
             "Loudness of %s estimated at %.1f LUFS from its %s (%d items), starting at %s dB",
             streamdetails.uri,

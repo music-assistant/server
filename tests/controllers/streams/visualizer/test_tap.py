@@ -32,6 +32,8 @@ from music_assistant.controllers.streams.visualizer import (
 )
 from music_assistant.controllers.streams.visualizer.tap import (
     BACKLOG_PAST_SECONDS,
+    DRAWING_LOUDNESS,
+    GAIN_STEP_DB,
     HELD_SECONDS,
     LEAD_SECONDS,
     RESYNC_THRESHOLD_SECONDS,
@@ -94,7 +96,15 @@ def _source() -> VisualizerSource:
     # no player, so a palette sync has nothing to fan out
     source.mass.players.get_player = Mock(return_value=None)  # type: ignore[method-assign]
     source.mass.player_queues.reported_position = Mock(return_value=None)  # type: ignore[method-assign]
+    source.mass.streams.audio.get_source_loudness = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda streamdetails: streamdetails.loudness
+    )
     return source
+
+
+def _item(loudness: float | None = None) -> Mock:
+    """Return a queue item, with its loudness in LUFS when that is known."""
+    return Mock(queue_item_id="item-1", streamdetails=Mock(loudness=loudness))
 
 
 def _buffer(**fields: Any) -> Mock:
@@ -123,9 +133,9 @@ class _PlayingQueue:
         return (server_now_us() - self._start_us) / 1_000_000
 
 
-def _play(source: VisualizerSource, buffer: Any, position: float) -> None:
+def _play(source: VisualizerSource, buffer: Any, position: float, item: Mock | None = None) -> None:
     """Let the source find a player that plays an item from the given buffer."""
-    found = (_PlayingQueue(position), Mock(queue_item_id="item-1"), buffer)
+    found = (_PlayingQueue(position), item or _item(), buffer)
     source._playing_source = Mock(return_value=found)  # type: ignore[method-assign]
 
 
@@ -312,13 +322,13 @@ async def test_features_are_only_made_while_someone_asks_for_them() -> None:
     cursor = _cursor(anchor_us=server_now_us())
     tap.held.extend((chunk, _audio()) for chunk in range(4))
     waves = _watch(tap, VisualizerType.WAVEFORM)
-    await source._render_due(tap, cursor)
+    await source._render_due(tap, cursor, _item())
     assert waves
     assert cursor.features is None
 
     for joined_in in (1, 3):
         levels = _watch(tap, VisualizerType.LOUDNESS)
-        await source._render_due(tap, cursor)
+        await source._render_due(tap, cursor, _item())
         media = [
             (f.timestamp_us - cursor.anchor_us) / 1e6
             for f in _frames(levels, VisualizerType.LOUDNESS)
@@ -326,7 +336,73 @@ async def test_features_are_only_made_while_someone_asks_for_them() -> None:
         assert media[0] >= joined_in
         assert media[-1] <= joined_in + 1
         tap.subscribers.pop()
-        await source._render_due(tap, cursor)
+        await source._render_due(tap, cursor, _item())
+
+
+@pytest.mark.parametrize(
+    ("loudness", "level", "drawn"),
+    [
+        (DRAWING_LOUDNESS, 8192, 8192),
+        # a tenth of the power or ten times as much is a factor 3.16 in the samples
+        (DRAWING_LOUDNESS - 10, 2591, 8192),
+        (DRAWING_LOUDNESS + 10, 25905, 8192),
+        # no one knows how loud it is
+        (None, 8192, 8192),
+        # what no longer fits is cut off
+        (DRAWING_LOUDNESS - 10, 16384, 32767),
+        (DRAWING_LOUDNESS - 10, -16384, -32767),
+    ],
+)
+async def test_every_track_is_drawn_at_the_same_level(
+    loudness: float | None, level: int, drawn: int
+) -> None:
+    """A quiet track looks like a loud one, and one of unknown loudness is left as it is."""
+    source = _source()
+    tap = Tap("player-1")
+    messages = _watch(tap, VisualizerType.WAVEFORM)
+    audio = _stereo_pcm([level] * 44100)
+    buffer = _buffer(read_chunk_for_analysis=AsyncMock(return_value=audio))
+    _play(source, buffer, 0.0, _item(loudness))
+    await source._read_once(tap, await source._read_once(tap, None))
+    (sample,) = {
+        sample for frame in _frames(messages, VisualizerType.WAVEFORM) for sample in frame.data
+    }
+    assert sample == round(drawn / 32767 * 127 + 128)
+
+
+@pytest.mark.parametrize("off", [2.5, -2.5])
+async def test_the_level_moves_slowly_once_the_loudness_gets_known(off: float) -> None:
+    """A measurement that comes in while a track plays does not make the picture jump."""
+    source = _source()
+    tap = Tap("player-1")
+    messages = _watch(tap, VisualizerType.WAVEFORM)
+    cursor = _cursor(anchor_us=server_now_us())
+    tap.held.extend((chunk, _audio(8192)) for chunk in range(5))
+    item = _item()
+    gains = []
+    for _ in range(5):
+        await source._render_due(tap, cursor, item)
+        gains.append(cursor.gain)
+        item.streamdetails.loudness = DRAWING_LOUDNESS - off
+    step = GAIN_STEP_DB if off > 0 else -GAIN_STEP_DB
+    assert gains == [0.0, step, 2 * step, off, off]
+    last = _frames(messages, VisualizerType.WAVEFORM)[-1].data[-1]
+    assert last == round(8192 * 10 ** (off / 20) / 32767 * 127 + 128)
+
+
+def test_spectrum_and_loudness_are_those_of_the_level_it_is_drawn_at() -> None:
+    """Ten decibels is a sixth of their scale."""
+    pytest.importorskip("aiosendspin")
+    source = _source()
+    tone = np.sin(2 * np.pi * 1000 * np.arange(44100) / 44100) * 3277
+    audio = tone.astype("<i2").tobytes()
+    as_it_is = source._render_second(_cursor(), 0, audio, True)
+    raised = source._render_second(_cursor(), 0, audio, True, 10.0)
+    for kind in (VisualizerType.SPECTRUM, VisualizerType.LOUDNESS):
+        before = np.array([np.frombuffer(f.data, ">u2").max() for f in as_it_is if f.type is kind])
+        after = np.array([np.frombuffer(f.data, ">u2").max() for f in raised if f.type is kind])
+        assert before.size
+        assert (after - before.astype(float)) / 65535 == pytest.approx(1 / 6, abs=0.01)
 
 
 def test_align_keeps_a_cursor_that_still_matches() -> None:
@@ -649,7 +725,7 @@ async def test_the_start_of_a_track_is_seen_when_its_player_starts_late(clock: M
     messages = _watch(tap, VisualizerType.WAVEFORM)
     queue = Mock(queue_id="queue-1", corrected_elapsed_time=2.5, playback_speed=1.0)
     source._playing_source = Mock(  # type: ignore[method-assign]
-        return_value=(queue, Mock(queue_item_id="item-1"), _buffer())
+        return_value=(queue, _item(), _buffer())
     )
     now_us = clock.return_value
     cursor: TrackCursor | None = None
@@ -776,12 +852,12 @@ async def test_a_second_is_rendered_once_all_of_it_is_within_the_lead() -> None:
     cursor = _cursor(anchor_us=server_now_us())
     lead = int(LEAD_SECONDS)
     tap.held.extend((chunk, _audio()) for chunk in (lead - 2, lead - 1, lead))
-    assert await source._render_due(tap, cursor)
+    assert await source._render_due(tap, cursor, _item())
     assert len(tap.held) == 2
     assert len(messages) == FRAMES_PER_SECOND
-    assert await source._render_due(tap, cursor)
+    assert await source._render_due(tap, cursor, _item())
     # the second after it only ends beyond the lead
-    assert not await source._render_due(tap, cursor)
+    assert not await source._render_due(tap, cursor, _item())
     assert [chunk for chunk, _ in tap.held] == [lead]
     latest_us = server_now_us() + int(LEAD_SECONDS * 1_000_000)
     assert all(frame.timestamp_us <= latest_us for frame in tap.ring)
