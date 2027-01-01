@@ -7,7 +7,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import CollectionType, ImageType, MediaType, ProviderType
+from music_assistant_models.config_entries import ProviderAccess
+from music_assistant_models.enums import (
+    CollectionType,
+    ImageType,
+    MediaType,
+    ProviderSharing,
+    ProviderType,
+)
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Audiobook,
@@ -27,6 +34,7 @@ from music_assistant.helpers.collections import (
     get_collection_path_from_item_id,
 )
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -183,8 +191,17 @@ async def test_folder_content(mass: MusicAssistant) -> None:
 
     page = await controller.get_collection(listed.item_id, limit=2, offset=1)
     assert [x.name for x in page.items] == ["Punk", "Rock 1"]
-    found = await controller.get_collection(listed.item_id, search="punk")
-    assert [x.name for x in found.items] == ["Punk"]
+    # by the name of a subfolder, of a playlist in one and of a playlist in the folder itself
+    for search, names in (
+        ("punk", {"Punk": ["Punk 1"]}),
+        ("live 1", {"Alternative": ["Live 1"]}),
+        ("rock 1", {"Rock 1": None}),
+    ):
+        found = await controller.get_collection(listed.item_id, search=search)
+        assert {
+            x.name: [y.name for y in x.items] if isinstance(x, MediaCollection) else None
+            for x in found.items
+        } == names
 
 
 async def test_folder_favorites_narrow_the_subfolders(mass: MusicAssistant) -> None:
@@ -245,7 +262,14 @@ async def test_folder_of_a_hidden_account_is_not_shown(mass: MusicAssistant) -> 
     assert await _listing(mass) == {folder_id: ["Both"]}
     assert await _stored(mass, "Both") == [_folder("Secret", account=ACCOUNT_B)]
 
-    with patch.object(mass.music.playlists, "_hidden_sources", return_value={ACCOUNT_B}):
+    set_music_source_access(
+        mass,
+        {
+            ACCOUNT_A: None,
+            ACCOUNT_B: ProviderAccess(owner="other", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    with patch(GET_CURRENT_USER, return_value=USER):
         assert await _listing(mass) == {"Both": None}
         with pytest.raises(MediaNotFoundError):
             await mass.music.playlists.get_collection(folder_id)
