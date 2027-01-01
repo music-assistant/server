@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
+from music_assistant_models import config_entries
 from music_assistant_models import helpers as models_helpers
 
 from music_assistant.controllers.cache import CacheController
@@ -24,6 +25,7 @@ from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.controllers.translations import TranslationController
+from music_assistant.helpers.aiohttp_client import _get_resolver
 from music_assistant.helpers.compare import set_keep_remasters_apart
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
@@ -78,8 +80,25 @@ def freeze_objects_alive_at_file_start() -> None:
     # tests, inside whatever test runs then. Frozen objects are skipped, but their cycles are
     # not collected either, so this runs per file and not per test: the objects of a test
     # are often still referenced as the next test starts.
+    # The models package reaches the config controller of the last server through these
+    # callbacks, and a server that is frozen here would never be collected.
+    config_entries.ENCRYPT_CALLBACK = None
+    config_entries.DECRYPT_CALLBACK = None
     gc.collect()
     gc.freeze()
+
+
+@pytest.fixture(autouse=True)
+def forget_dns_resolvers_of_servers() -> Generator[None]:
+    """
+    Forget the DNS resolver the HTTP client helper keeps per server.
+
+    The helper keeps it for the life of the process, with the server as key. A test run makes
+    thousands of servers, and each one that opened an HTTP session would stay alive, with all
+    it holds, until the run ends.
+    """
+    yield
+    _get_resolver.cache_clear()
 
 
 @pytest.fixture(autouse=True)
