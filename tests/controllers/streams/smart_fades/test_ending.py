@@ -51,11 +51,11 @@ from tests.controllers.streams.smart_fades.level_rig import (
 )
 
 HARD_STOP: tuple[Part, ...] = ((20, MUSIC, MUSIC), (3, SILENT, SILENT))
-# loses 4 dB per second, so it has dropped 2.25 seconds after its start and is gone after 6.25
+# loses 4 dB per second, so it has dropped 4.5 seconds after its start and is gone after 6.25
 RECORDED_FADE_OUT: tuple[Part, ...] = ((10, MUSIC, MUSIC), (12, MUSIC, MUSIC - 48))
 LONG_QUIET_OUTRO: tuple[Part, ...] = (
     (6, MUSIC, MUSIC),
-    (24, USUAL - 18, USUAL - 18),
+    (24, USUAL - 19, USUAL - 19),
     (2, SILENT, SILENT),
 )
 
@@ -77,7 +77,7 @@ def test_hard_stop_hands_over_at_once(content_type: ContentType) -> None:
 def test_recorded_fade_out_hands_over_where_it_drops() -> None:
     """A fade-out plays by itself until it has dropped, and then under the next track."""
     start, end = find_ending(tone(*RECORDED_FADE_OUT), PCM, USUAL)
-    assert start == pytest.approx(12.25, abs=0.06)
+    assert start == pytest.approx(14.5, abs=0.06)
     assert end == pytest.approx(16.25, abs=0.06)
 
 
@@ -94,8 +94,15 @@ def test_long_quiet_outro_gives_up_its_last_seconds_only(before_the_outro: float
 def test_ending_is_found_without_a_loudness_that_fits(loudness: float | None) -> None:
     """Without a loudness, or with that of another edition, the tail tells its own level."""
     start, end = find_ending(tone(*RECORDED_FADE_OUT), PCM, loudness)
-    assert start == pytest.approx(12.25, abs=0.06)
+    assert start == pytest.approx(14.5, abs=0.06)
     assert end == pytest.approx(16.25, abs=0.06)
+
+
+@pytest.mark.parametrize(("softer_by", "start"), [(15, 13), (21, 10)])
+def test_soft_ending_plays_by_itself_until_it_sinks(softer_by: float, start: float) -> None:
+    """The next track does not start over a last line that is softer than the rest of the song."""
+    tail = tone((10, MUSIC, MUSIC), (3, MUSIC - softer_by, MUSIC - softer_by))
+    assert find_ending(tail, PCM, USUAL)[0] == pytest.approx(start, abs=0.15)
 
 
 def test_soft_last_word_plays_out() -> None:
@@ -142,8 +149,8 @@ async def test_radio_style_hands_over_at_the_drop() -> None:
     """A smart crossfade in radio style starts the next track where the outgoing one drops."""
     fade = await build_fade(fades_mixer(), tone(*RECORDED_FADE_OUT))
     assert isinstance(fade, EndingFade)
-    assert fade.timing_info.pre_crossfade_duration == pytest.approx(12.25, abs=0.06)
-    assert fade.timing_info.crossfade_duration == pytest.approx(4, abs=0.06)
+    assert fade.timing_info.pre_crossfade_duration == pytest.approx(14.5, abs=0.06)
+    assert fade.timing_info.crossfade_duration == pytest.approx(1.75, abs=0.06)
     assert (
         applied_crossfade_mode(fade, CrossfadeMode.SMART_CROSSFADE) == CrossfadeMode.SMART_CROSSFADE
     )
@@ -221,10 +228,10 @@ async def test_loudness_is_not_used_for_surround_audio(
 async def test_next_track_waits_for_the_last_word() -> None:
     """A last word that ends soon after the drop is not talked over."""
     tail = tone(*RECORDED_FADE_OUT)
-    mixer = fades_mixer(analysis_with_vocals(22, (5, 13.5)))
+    mixer = fades_mixer(analysis_with_vocals(22, (5, 15.5)))
     fade = await build_fade(mixer, tail)
     assert isinstance(fade, EndingFade)
-    assert fade.start == pytest.approx(13.5, abs=0.2)
+    assert fade.start == pytest.approx(15.5, abs=0.2)
     assert fade.end == pytest.approx(16.25, abs=0.06)
 
 
@@ -232,7 +239,7 @@ async def test_next_track_waits_for_the_last_word() -> None:
 async def test_next_track_waits_for_a_word_at_the_very_end(silence_after: float) -> None:
     """A quiet last word is not talked over when the track, or its audio, ends right behind it."""
     # sung until 0.4 seconds before the audio ends
-    quiet_word = (2, USUAL - 12, USUAL - 12)
+    quiet_word = (2, USUAL - 19, USUAL - 19)
     tail = tone((10, MUSIC, MUSIC), quiet_word, (silence_after, SILENT, SILENT))
     analysis = analysis_with_vocals(12 + silence_after, (5, 11.6), silent_from=12)
     fade = await build_fade(fades_mixer(analysis), tail)
@@ -246,7 +253,7 @@ async def test_next_track_does_not_wait_for_a_singer_who_fades_out() -> None:
     tail = tone(*RECORDED_FADE_OUT)
     fade = await build_fade(fades_mixer(analysis_with_vocals(22, (5, 22))), tail)
     assert isinstance(fade, EndingFade)
-    assert fade.start == pytest.approx(12.25, abs=0.06)
+    assert fade.start == pytest.approx(14.5, abs=0.06)
 
 
 async def test_silence_at_the_start_of_the_next_track_is_skipped() -> None:
@@ -363,7 +370,7 @@ async def test_mix_of_two_loud_tracks_stays_under_the_ceiling() -> None:
     """Peaks that add up in the overlap are limited instead of clipped."""
     head = tone((10, -0.1, -0.1))
     # drops by less than what makes the sum of both fit
-    tail = tone((10, -0.1, -0.1), (4, -10, -10))
+    tail = tone((10, -0.1, -0.1), (4, -19, -19))
     fade = await build_fade(fades_mixer(), tail, outgoing=track_details("out", -0.1))
     assert isinstance(fade, EndingFade)
     chunks = [chunk async for chunk in fade.apply(tail, head, PCM)]
