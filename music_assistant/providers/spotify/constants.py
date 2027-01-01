@@ -49,6 +49,9 @@ PLAYING_ELSEWHERE_TAKE_OVER = "take_over"
 PLAYING_ELSEWHERE_LEAVE_PLAYING = "leave_playing"
 # seconds Spotify is given to say where the account plays
 PLAYING_ELSEWHERE_TIMEOUT = 2
+# seconds Spotify gets to confirm that an audiobook is still blocked for the account, as the
+# start of the playback waits for it
+AUDIOBOOK_RECHECK_TIMEOUT = 5
 # The playback session registers under this name, so it shows up as a device in
 # the user's Spotify apps for as long as Music Assistant is playing. Deliberately
 # not plain "Music Assistant": that is what the Spotify Connect provider calls

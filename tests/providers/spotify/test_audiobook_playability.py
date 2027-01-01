@@ -1,5 +1,6 @@
 """Tests for starting a Spotify audiobook the account may not play."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -9,11 +10,15 @@ from aiohttp import ClientConnectionError
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import (
     AudioError,
+    InvalidDataError,
+    LoginFailed,
     MediaNotFoundError,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 
 from music_assistant.controllers.cache import BYPASS_CACHE
+from music_assistant.providers.spotify import provider as provider_module
 from music_assistant.providers.spotify.provider import SpotifyProvider
 
 if TYPE_CHECKING:
@@ -91,14 +96,52 @@ async def test_audiobook_the_account_may_not_play_is_refused() -> None:
 
 @pytest.mark.parametrize(
     "error",
-    [ClientConnectionError(), TimeoutError(), ResourceTemporarilyUnavailable("Try again later")],
-    ids=["connection", "timeout", "unavailable"],
+    [
+        ClientConnectionError(),
+        TimeoutError(),
+        ResourceTemporarilyUnavailable("Try again later"),
+        RetriesExhausted("Gave up"),
+    ],
+    ids=["connection", "timeout", "unavailable", "retries_exhausted"],
 )
 async def test_audiobook_is_refused_when_spotify_cannot_be_asked_again(error: Exception) -> None:
     """The cached answer stands when Spotify does not give a new one."""
     provider, _get_chapters = _make_provider(cached=_chapters(False), live=error)
 
     with pytest.raises(AudioError, match="not available"):
+        await provider.get_stream_details("book1", MediaType.AUDIOBOOK)
+
+
+async def test_audiobook_is_refused_when_spotify_keeps_the_second_check_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Spotify that does not answer does not hold up the error for long."""
+    monkeypatch.setattr(provider_module, "AUDIOBOOK_RECHECK_TIMEOUT", 0.01)
+    blocked = _chapters(False)
+    provider, get_chapters = _make_provider(cached=blocked, live=blocked)
+
+    async def _never_answers(_item_id: str) -> list[dict[str, Any]]:
+        if BYPASS_CACHE.get():
+            await asyncio.Event().wait()
+        return blocked
+
+    get_chapters.side_effect = _never_answers
+
+    async with asyncio.timeout(5):
+        with pytest.raises(AudioError, match="not available"):
+            await provider.get_stream_details("book1", MediaType.AUDIOBOOK)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [LoginFailed("Login rejected"), InvalidDataError("Invalid response")],
+    ids=["login_failed", "invalid_data"],
+)
+async def test_other_errors_of_the_second_check_are_not_hidden(error: Exception) -> None:
+    """A failed login or a bad answer is reported as such, not as a limit of the plan."""
+    provider, _get_chapters = _make_provider(cached=_chapters(False), live=error)
+
+    with pytest.raises(type(error)):
         await provider.get_stream_details("book1", MediaType.AUDIOBOOK)
 
 
