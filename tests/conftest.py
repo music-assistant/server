@@ -102,6 +102,22 @@ def forget_dns_resolvers_of_servers() -> Generator[None]:
 
 
 @pytest.fixture(autouse=True)
+def forget_tracebacks_of_error_parameters(request: pytest.FixtureRequest) -> Generator[None]:
+    """
+    Forget the traceback of an error that a test got as a parameter.
+
+    pytest keeps the parameters of every test until the run ends. An error that was raised
+    keeps the frames it went through, and those keep the server of the test alive.
+    """
+    yield
+    if (callspec := getattr(request.node, "callspec", None)) is None:
+        return
+    for value in callspec.params.values():
+        if isinstance(value, BaseException):
+            value.__traceback__ = None
+
+
+@pytest.fixture(autouse=True)
 def isolate_models_global_cache() -> Generator[None]:
     """
     Reset the models package's process-global cache between tests.
