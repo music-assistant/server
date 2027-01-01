@@ -52,6 +52,7 @@ from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_HANDLE_SOURCE_DISABLED,
     CONF_PLAYER_SWITCH_SOURCE_NON_NET,
     CONF_PLAYER_TURN_OFF_ON_LEAVE,
+    MC_CAPABILITY_IDS_NOT_AS_OPTION,
     MC_CONTROL_SOURCE_IDS,
     MC_DEVICE_UPNP_CTRL_ENDPOINT,
     MC_DEVICE_UPNP_PORT,
@@ -486,6 +487,8 @@ class MusicCastPlayer(PlayerProtocol):
         # BinarySensor, TextSensor
         self._attr_options = []
         for capability in self.zone_device.capabilities:
+            if capability.id in MC_CAPABILITY_IDS_NOT_AS_OPTION:
+                continue
             if isinstance(capability, MCBinarySensor):
                 self._attr_options.append(
                     PlayerOption(

@@ -92,3 +92,5 @@ MC_CAPABILITIES = (
     | MCTextSensor
     | MCOptionSetter
 )
+# the volume in dB would be a second volume control next to the player's own
+MC_CAPABILITY_IDS_NOT_AS_OPTION = {"zone_ACTUAL_VOLUME"}

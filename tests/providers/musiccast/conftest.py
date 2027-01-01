@@ -258,6 +258,8 @@ def add_capabilities(zone_data: SimpleNamespace) -> dict[str, Any]:
         "zone_TONE_CONTROL_bass": 0,
         "zone_SOUND_FORMAT": "Dolby Atmos",
         "zone_SLEEP": 0,
+        # a receiver showing its volume in numbers, not in dB
+        "zone_ACTUAL_VOLUME": None,
     }
 
     def _get(key: str) -> Callable[[], Any]:
@@ -294,6 +296,16 @@ def add_capabilities(zone_data: SimpleNamespace) -> dict[str, Any]:
             _get("zone_SLEEP"),
             _set("zone_SLEEP"),
             options={0: "Off", 30: "30 min"},
+        ),
+        NumberSetter(
+            "zone_ACTUAL_VOLUME",
+            "Volume (dB)",
+            EntityType.CONFIG,
+            _get("zone_ACTUAL_VOLUME"),
+            _set("zone_ACTUAL_VOLUME"),
+            min_value=-80.5,
+            max_value=16.5,
+            step=0.5,
         ),
     ]
     return values
