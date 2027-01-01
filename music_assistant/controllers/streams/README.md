@@ -114,8 +114,10 @@ controllers/streams/
   inband_titles.py     - Hands the title in a radio stream to its provider once it is heard
   smart_fades/         - Smart crossfade planning and mixing
     mixer.py           - SmartFadesMixer: loads both analysis rows, picks the fade, runs the mix
-    fades.py           - SmartCrossFade, StandardCrossFade and VoiceOverFade: the ffmpeg mix per mode
+    fades.py           - SmartCrossFade, StandardCrossFade, FittedCrossFade and VoiceOverFade: the ffmpeg mix per mode
+    fitting.py         - fit_crossfade: where a FittedCrossFade goes, from the audio of both tracks
     ending.py          - EndingFade: starts the next track where the outgoing one drops, from the audio itself
+    levels.py          - How loud a part of a track is over time, for the fades that listen to the audio
     planner/           - Transition planner, pure over the stored analysis (no audio bytes)
       planner.py       - SmartCrossFadePlanner: pipeline, rescue pass, fallbacks, per-transition log line
       context.py       - TransitionContext: per-transition facts (anchors, tier, vocals, kicks, segue facts)
@@ -852,7 +854,7 @@ An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as 
 
 A planned smart crossfade falls back to the fitted crossfade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
 
-The fitted crossfade (`FittedCrossFade`, placed by `fit_crossfade()`) needs no analysis row. It is a standard crossfade, with the `crossfade_duration` of the server at the end of the outgoing track, and only leaves that place where the music would fall away for too long:
+The fitted crossfade (`FittedCrossFade`, placed by `fit_crossfade()`) needs no analysis row. It is a standard crossfade of 8 seconds at the end of the outgoing track, whatever the `crossfade_duration` setting is, and only leaves that place where the music would fall away for too long:
 
 - The outgoing track has ended once it stays 17 dB under its usual level. That is where the standard crossfade finds silence in a track at the usual playback loudness, but it does not take a track that plays softer for silence. Of what is heard of it, up to 25 dB under its usual level, at most the last 12 seconds are left out
 - It looks for a lull: the mix, at the level each track has at that moment of the crossfade, stays 12 dB or more under the usual level of the tracks. Up to 3 seconds of that in all is part of a normal crossfade, and nothing changes

@@ -41,6 +41,7 @@ from music_assistant.controllers.streams.smart_fades.filters import (
     GradualTimeStretchFilter,
     StreamingCrossfadeFilter,
 )
+from music_assistant.controllers.streams.smart_fades.fitting import FITTED_SECONDS
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.smart_fades.mixer import SmartFadesMixer
 from music_assistant.models.audio_analysis import AudioAnalysisData
@@ -527,7 +528,7 @@ class TestMixerBuild:
 
     @pytest.mark.asyncio
     async def test_smart_mode_falls_back_when_no_analysis(self) -> None:
-        """No audio analysis -> build() falls back to a crossfade at the end of the tail."""
+        """No audio analysis -> build() falls back to a crossfade with a length of its own."""
         mixer = _make_mixer()
         fade = await mixer.build(
             fade_in_streamdetails=_streamdetails("in"),
@@ -541,10 +542,10 @@ class TestMixerBuild:
         )
         assert isinstance(fade, FittedCrossFade)
         timing = fade.timing_info
-        assert timing.crossfade_duration == pytest.approx(10.0)
+        assert timing.crossfade_duration == pytest.approx(FITTED_SECONDS)
         assert timing.fadein_trimmed_duration == 0.0
-        assert timing.pre_crossfade_duration == pytest.approx(35.0)
-        assert timing.post_crossfade_duration == pytest.approx(35.0)
+        assert timing.pre_crossfade_duration == pytest.approx(45 - FITTED_SECONDS)
+        assert timing.post_crossfade_duration == pytest.approx(45 - FITTED_SECONDS)
 
     @pytest.mark.asyncio
     async def test_smart_mode_falls_back_when_analysis_missing_bpm(self) -> None:

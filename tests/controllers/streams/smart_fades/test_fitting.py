@@ -19,6 +19,7 @@ from music_assistant.controllers.streams.smart_fades.fades import (
 )
 from music_assistant.controllers.streams.smart_fades.fitting import (
     ENDED_DB,
+    FITTED_SECONDS,
     KEPT_LULL_SECONDS,
     MAX_EXTRA_SECONDS,
     MAX_SKIPPED_SECONDS,
@@ -46,7 +47,6 @@ from tests.controllers.streams.smart_fades.level_rig import (
 
 # quiet enough for a lull, and not taken for the silence after a track
 QUIET = USUAL - 13.5
-DURATION = 8.0
 
 LOUD_TO_THE_END: tuple[Part, ...] = ((25, MUSIC, MUSIC),)
 QUIET_OUTRO: tuple[Part, ...] = ((11, MUSIC, MUSIC), (14, QUIET, QUIET))
@@ -67,7 +67,6 @@ def _fit(
     return fit_crossfade(
         TrackPart(tone(*tail), PCM, usual),
         TrackPart(tone(*head), PCM, head_loudness) if head else None,
-        DURATION,
         longest,
         vocal_end,
     )
@@ -78,10 +77,10 @@ def test_crossfade_keeps_its_usual_place_where_the_music_goes_on(
     head: tuple[Part, ...] | None,
 ) -> None:
     """Without a lull the crossfade is the standard one, over the last seconds of the track."""
-    assert _fit(LOUD_TO_THE_END, head) == (25 - DURATION, 25)
+    assert _fit(LOUD_TO_THE_END, head) == (25 - FITTED_SECONDS, 25)
     # an outro that fades away in time for the next track is no lull either
     start, end = _fit(((21, MUSIC, MUSIC), (4, MUSIC, MUSIC - 40)), head)
-    assert end - start == pytest.approx(DURATION)
+    assert end - start == pytest.approx(FITTED_SECONDS)
     assert end == pytest.approx(21 + ENDED_DB / 10, abs=0.1)
 
 
@@ -97,26 +96,29 @@ def test_quiet_outro_makes_room_for_the_next_track(head: tuple[Part, ...] | None
     """The next track comes in while the outgoing one is still there, not at the end of its outro."""
     start, end = _fit(QUIET_OUTRO, head)
     assert start == pytest.approx(11, abs=1)
-    assert end - start == DURATION + MAX_EXTRA_SECONDS
+    assert end - start == FITTED_SECONDS + MAX_EXTRA_SECONDS
     # half of the fade comes after the last loud moment
-    assert end >= 11 + DURATION / 2
+    assert end >= 11 + FITTED_SECONDS / 2
 
 
 def test_quiet_intro_starts_under_the_outgoing_track() -> None:
     """The next track starts earlier, and the outgoing one still plays to its own loud end."""
     start, end = _fit(LOUD_TO_THE_END, QUIET_INTRO)
     assert end == 25
-    assert DURATION < end - start <= DURATION + MAX_EXTRA_SECONDS
+    assert FITTED_SECONDS < end - start <= FITTED_SECONDS + MAX_EXTRA_SECONDS
 
 
 def test_short_lull_is_part_of_a_normal_crossfade() -> None:
     """A lull that is not heard as the music falling away leaves the crossfade where it is."""
-    assert _fit(LOUD_TO_THE_END, ((10, QUIET, QUIET), (6, MUSIC, MUSIC))) == (25 - DURATION, 25)
+    assert _fit(LOUD_TO_THE_END, ((10, QUIET, QUIET), (6, MUSIC, MUSIC))) == (
+        25 - FITTED_SECONDS,
+        25,
+    )
 
 
 def test_intro_that_stays_quiet_does_not_cost_the_outgoing_track_its_ending() -> None:
     """Nothing is gained by an earlier start when the next track takes its own time."""
-    assert _fit(LOUD_TO_THE_END, ((16, QUIET, QUIET),)) == (25 - DURATION, 25)
+    assert _fit(LOUD_TO_THE_END, ((16, QUIET, QUIET),)) == (25 - FITTED_SECONDS, 25)
 
 
 @pytest.mark.parametrize("outro", [3, 5, 6, 8, 11])
@@ -154,7 +156,7 @@ def test_earlier_start_has_to_be_worth_it() -> None:
 def test_tail_that_is_quiet_all_along_is_a_quiet_outro() -> None:
     """The loudness of the track tells that its whole tail is quiet."""
     start, _ = _fit(((25, QUIET, QUIET),), LOUD_START)
-    assert start < 25 - DURATION - 3
+    assert start < 25 - FITTED_SECONDS - 3
     # an outro that is softer than what counts as the end of a track is not left out whole
     _, end = _fit(((25, USUAL - 20, USUAL - 20),), LOUD_START)
     assert end == pytest.approx(25 - MAX_SKIPPED_SECONDS)
@@ -165,7 +167,7 @@ def test_most_of_a_long_quiet_outro_is_played() -> None:
     tail: tuple[Part, ...] = ((5, MUSIC, MUSIC), (40, QUIET, QUIET))
     start, end = _fit(tail, LOUD_START)
     assert end >= 45 - MAX_SKIPPED_SECONDS
-    assert end - start <= DURATION + MAX_EXTRA_SECONDS
+    assert end - start <= FITTED_SECONDS + MAX_EXTRA_SECONDS
 
 
 @pytest.mark.parametrize(
@@ -178,7 +180,7 @@ def test_quiet_intro_is_told_by_the_loudness_of_its_track(
     head: tuple[Part, ...] = ((12, USUAL - 11.5, USUAL - 11.5),)
     tail: tuple[Part, ...] = ((19, MUSIC, MUSIC), (6, QUIET, QUIET))
     start, _ = _fit(tail, head, head_loudness=loudness)
-    assert (start < 25 - DURATION) is earlier
+    assert (start < 25 - FITTED_SECONDS) is earlier
 
 
 def test_silent_tail_has_nothing_to_fit() -> None:
@@ -226,11 +228,11 @@ async def test_start_of_the_next_track_is_not_waited_for() -> None:
     tail = tone(*LOUD_TO_THE_END)
     async with asyncio.timeout(5):
         fade = await build_fade(fades_mixer(radio_style=False), tail, incoming=incoming)
-    assert fade.timing_info.crossfade_duration > DURATION
+    assert fade.timing_info.crossfade_duration > FITTED_SECONDS
     # a track that does not start at its beginning has another start than its buffer
     incoming.seek_position = 30
     fade = await build_fade(fades_mixer(radio_style=False), tail, incoming=incoming)
-    assert fade.timing_info.crossfade_duration == DURATION
+    assert fade.timing_info.crossfade_duration == FITTED_SECONDS
 
 
 async def test_start_of_the_next_track_is_measured_without_its_gain(
@@ -262,7 +264,7 @@ async def test_failed_fit_leaves_the_standard_crossfade(
     tail = tone(*QUIET_OUTRO)
     fade = await build_fade(fades_mixer(radio_style=False), tail)
     assert type(fade) is StandardCrossFade
-    assert fade.timing_info.pre_crossfade_duration == pytest.approx(25 - DURATION, abs=0.3)
+    assert fade.timing_info.pre_crossfade_duration == pytest.approx(25 - FITTED_SECONDS, abs=0.3)
     assert "Fitted crossfade build failed: broken" in caplog.text
 
 

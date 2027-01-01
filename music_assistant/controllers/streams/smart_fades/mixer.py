@@ -27,6 +27,7 @@ from music_assistant.controllers.streams.smart_fades.fades import (
 )
 from music_assistant.controllers.streams.smart_fades.fitting import (
     ARRIVAL_SECONDS,
+    FITTED_SECONDS,
     MAX_EXTRA_SECONDS,
     TrackPart,
     fit_crossfade,
@@ -138,7 +139,6 @@ class SmartFadesMixer:
                     fade_out_data=fade_out_data,
                     fade_in_bytes_len=fade_in_bytes_len,
                     pcm_format=pcm_format,
-                    crossfade_duration=standard_crossfade_duration,
                     fade_out_analysis=fade_out_analysis,
                 )
         if smart_fade is None:
@@ -365,7 +365,6 @@ class SmartFadesMixer:
         fade_out_data: bytes,
         fade_in_bytes_len: int,
         pcm_format: AudioFormat,
-        crossfade_duration: int,
         fade_out_analysis: AudioAnalysisData | None,
     ) -> FittedCrossFade | None:
         """Attempt to build a FittedCrossFade, return ``None`` when that fails."""
@@ -382,9 +381,8 @@ class SmartFadesMixer:
                 fit_crossfade,
                 tail,
                 await self._get_head(
-                    fade_in_streamdetails, crossfade_duration + MAX_EXTRA_SECONDS + ARRIVAL_SECONDS
+                    fade_in_streamdetails, FITTED_SECONDS + MAX_EXTRA_SECONDS + ARRIVAL_SECONDS
                 ),
-                crossfade_duration,
                 fade_in_bytes_len / pcm_format.pcm_sample_size,
                 retained_vocal / pcm_format.pcm_sample_size,
             )

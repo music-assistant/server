@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 # A track has ended once it stays this far below its usual level
 ENDED_DB = 17.0
+# How long a crossfade takes that does not start earlier
+FITTED_SECONDS = 8.0
 # The mix is a lull while it is this far below the usual level of the tracks
 LULL_DB = 12.0
 # A longer lull than this is heard as the music falling away
@@ -52,7 +54,6 @@ class TrackPart(NamedTuple):
 def fit_crossfade(
     tail: TrackPart,
     head: TrackPart | None,
-    duration: float,
     longest: float,
     vocal_end: float = 0.0,
 ) -> tuple[float, float]:
@@ -68,7 +69,6 @@ def fit_crossfade(
     :param tail: The tail of the outgoing track.
     :param head: The start of the incoming track, as much as is there. Beyond it, the
         incoming track counts as playing at its usual level.
-    :param duration: Seconds a crossfade takes that does not start earlier.
     :param longest: The most seconds of the incoming track a crossfade can take.
     :param vocal_end: Second of the tail before which the crossfade does not end, if known.
     """
@@ -96,7 +96,7 @@ def fit_crossfade(
         if usual is not None:
             incoming = _weigh(levels, usual)
     step_seconds = hop_seconds * _HOPS_PER_STEP
-    return _find_start(outgoing, incoming, step_seconds, drop, earliest_end, end, duration, longest)
+    return _find_start(outgoing, incoming, step_seconds, drop, earliest_end, end, longest)
 
 
 def _weigh(levels: npt.NDArray[np.float64], usual: float) -> npt.NDArray[np.float64]:
@@ -116,7 +116,6 @@ def _find_start(
     drop: float,
     earliest_end: float,
     end: float,
-    duration: float,
     longest: float,
 ) -> tuple[float, float]:
     """
@@ -128,11 +127,10 @@ def _find_start(
     :param drop: Second of the tail after which the outgoing track stays below its usual level.
     :param earliest_end: Second of the tail before which the crossfade does not end.
     :param end: Second of the tail at which the outgoing track ends.
-    :param duration: Seconds a crossfade takes that does not start earlier.
     :param longest: The most seconds of the incoming track a crossfade can take.
     """
-    start = max(0.0, end - min(duration, longest))
-    longest = min(duration + MAX_EXTRA_SECONDS, longest)
+    start = max(0.0, end - min(FITTED_SECONDS, longest))
+    longest = min(FITTED_SECONDS + MAX_EXTRA_SECONDS, longest)
     found = start, end
     lull = _measure_lull(outgoing, incoming, step_seconds, drop, *found)
     if lull <= MAX_LULL_SECONDS:
