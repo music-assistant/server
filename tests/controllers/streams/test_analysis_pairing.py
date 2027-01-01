@@ -346,7 +346,8 @@ async def test_only_so_many_requests_are_taken_in_the_time_of_one(
     loop.time.return_value += PAIR_REQUEST_SECONDS - 1
     with pytest.raises(AnalysisLinkError, match=TOO_MANY.decode()):
         await PairRequest.open(rig.http_session, rig.url, "One more")
-    loop.time.return_value += 1
+    # a second past the time of a request: a sum of floats does not land exactly on it
+    loop.time.return_value += 2
     await _request(rig, opened, "One more")
     assert [pending.name for pending in _pending(rig)] == ["One more"]
 
