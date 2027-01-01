@@ -11,7 +11,10 @@ from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import CrossfadeMode
 
-from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_PROVIDER_PRIORITY,
+    SMART_FADES_ANALYSIS_DOMAIN,
+)
 from music_assistant.controllers.streams.smart_fades.ending import (
     EndingFade,
     find_ending,
@@ -329,7 +332,7 @@ class SmartFadesMixer:
                 find_ending,
                 fade_out_data,
                 pcm_format,
-                self._get_played_loudness(fade_out_streamdetails, pcm_format),
+                await self._get_played_loudness(fade_out_streamdetails, pcm_format),
                 vocal_end,
             )
             lead_in = await self._get_lead_in(fade_in_streamdetails)
@@ -372,7 +375,7 @@ class SmartFadesMixer:
             tail = TrackPart(
                 fade_out_data,
                 pcm_format,
-                self._get_played_loudness(fade_out_streamdetails, pcm_format),
+                await self._get_played_loudness(fade_out_streamdetails, pcm_format),
             )
             retained_vocal = self._get_vocal_retention_bytes(
                 fade_out_analysis, len(fade_out_data), pcm_format
@@ -419,10 +422,10 @@ class SmartFadesMixer:
             b"".join(chunks),
             audio_buffer.pcm_format,
             # the buffer holds the audio without the gain it plays at
-            self._get_source_loudness(streamdetails, audio_buffer.pcm_format),
+            await self._get_source_loudness(streamdetails, audio_buffer.pcm_format),
         )
 
-    def _get_source_loudness(
+    async def _get_source_loudness(
         self, streamdetails: StreamDetails, pcm_format: AudioFormat
     ) -> float | None:
         """Return the loudness in LUFS of a track before any gain, if it is known."""
@@ -431,14 +434,23 @@ class SmartFadesMixer:
             return None
         if streamdetails.loudness is not None:
             return streamdetails.loudness
+        # the stream of the track sets the loudness, and can start after the fade is built
+        stored = await self.streams.audio_analysis.get_audio_analysis(
+            streamdetails.item_id,
+            streamdetails.provider,
+            media_type=streamdetails.media_type,
+            priority=LOUDNESS_PROVIDER_PRIORITY,
+        )
+        if stored and stored.loudness_integrated is not None:
+            return stored.loudness_integrated
         running = self.streams.audio_analysis.get_running_loudness(streamdetails)
         return running[0] if running else None
 
-    def _get_played_loudness(
+    async def _get_played_loudness(
         self, streamdetails: StreamDetails, pcm_format: AudioFormat
     ) -> float | None:
         """Return the loudness in LUFS a track plays at near its end, if it is known."""
-        loudness = self._get_source_loudness(streamdetails, pcm_format)
+        loudness = await self._get_source_loudness(streamdetails, pcm_format)
         if loudness is None:
             return None
         if item_gain := self.streams.audio.item_gains.get(streamdetails):

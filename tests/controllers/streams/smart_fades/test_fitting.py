@@ -256,6 +256,25 @@ async def test_start_of_the_next_track_is_measured_without_its_gain(
     assert fit.call_args.args[1].loudness is None
 
 
+async def test_stored_loudness_of_the_next_track_is_known_before_its_stream_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A quiet intro is told from a quiet track, also when the next track has no stream yet."""
+    incoming = track_details("in")
+    incoming.buffer = filled_buffer(*[tone((1, QUIET, QUIET))] * 11)
+    tail = tone(*LOUD_TO_THE_END)
+    mixer = fades_mixer(radio_style=False)
+    fade = await build_fade(mixer, tail, incoming=incoming)
+    assert fade.timing_info.crossfade_duration == FITTED_SECONDS
+
+    stored = AsyncMock(return_value=AudioAnalysisData(loudness_integrated=USUAL))
+    monkeypatch.setattr(mixer.streams.audio_analysis, "get_audio_analysis", stored)
+    fade = await build_fade(mixer, tail, incoming=incoming)
+    assert fade.timing_info.crossfade_duration > FITTED_SECONDS
+    assert stored.await_args is not None
+    assert stored.await_args.args[0] == "in"
+
+
 async def test_failed_fit_leaves_the_standard_crossfade(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
