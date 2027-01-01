@@ -224,24 +224,23 @@ class MusicCastZoneDevice:
         """
         Return the state of the player.
 
-        A main-sync zone mirrors the driving zone's netusb playback status, since only
+        A main-sync zone mirrors the driving zone's netusb or CD playback status, since only
         one zone can hold the shared netusb session at a time.
         """
         assert self.zone_data is not None
         if self.zone_data.power == "on":
             _main = self.physical_device.zone_devices.get(MC_DEFAULT_ZONE)
-            _tracks_netusb = self.is_netusb or (
-                self.source_id == MC_SOURCE_MAIN_SYNC and _main is not None and _main.is_netusb
+            _driving_zone = (
+                _main if self.source_id == MC_SOURCE_MAIN_SYNC and _main is not None else self
             )
-            playback = None
-            if _tracks_netusb:
-                playback = self.device.data.netusb_playback
-            elif self.is_cd:
-                playback = self.device.data.cd_playback
-            if playback == "pause":
+            if _driving_zone.is_netusb and self.device.data.netusb_playback == "pause":
                 return MusicCastPlayerState.PAUSED
-            if playback == "stop":
+            if _driving_zone.is_netusb and self.device.data.netusb_playback == "stop":
                 return MusicCastPlayerState.IDLE
+            # an idle player falls back to the MA queue, so a stopped disc counts as paused:
+            # play then starts the disc
+            if _driving_zone.is_cd and self.device.data.cd_playback in ("pause", "stop"):
+                return MusicCastPlayerState.PAUSED
             return MusicCastPlayerState.PLAYING
         return MusicCastPlayerState.OFF
 

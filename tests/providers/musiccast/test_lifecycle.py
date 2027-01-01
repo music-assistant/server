@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -15,7 +16,7 @@ from music_assistant.providers.musiccast.musiccast import (
     MusicCastPhysicalDevice,
     MusicCastZoneDevice,
 )
-from music_assistant.providers.musiccast.player import MusicCastPlayer
+from music_assistant.providers.musiccast.player import MusicCastPlayer, UpnpUpdateHelper
 
 from .conftest import FakeMusicCastDevice, avt_control_url_gen2
 
@@ -88,6 +89,29 @@ async def test_each_zone_of_a_receiver_is_a_player_of_its_own(scenario: Scenario
         "Living",
         "Patio",
     ]
+
+
+async def test_play_after_a_stop_starts_the_disc_again(scenario: Scenario) -> None:
+    """A stopped CD stays what the player plays, so play goes to the disc and not the queue."""
+    await scenario.add_provider("musiccast")
+    receiver = _receiver()
+    device = receiver.device
+    device.data.zones["main"].input = "cd"
+    device.data.zones["main"].input_list.append("cd")
+    device.data.cd_playback = "play"
+    main = await _register_zone(scenario, receiver, "main")
+    main.upnp_update_helper = UpnpUpdateHelper(
+        last_poll=time.time(), controlled_by_mass=False, current_uri=None
+    )
+    await main.set_dynamic_attributes()
+    player_id = _player(main).player_id
+
+    await scenario.mass.players.cmd_stop(player_id)
+    await main.set_dynamic_attributes()
+    assert _player(main).active_source == "cd"
+    await scenario.mass.players.cmd_play(player_id)
+
+    assert device.commands == ["cd_stop", "cd_play"]
 
 
 async def test_each_zone_finds_its_own_player_after_a_restart(scenario: Scenario) -> None:

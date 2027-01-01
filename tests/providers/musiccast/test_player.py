@@ -227,7 +227,7 @@ async def test_control_by_music_assistant_is_read_from_the_upnp_uri(
         pytest.param("spotify", "on", "stop", "play", PlaybackState.IDLE, None, id="net-stopped"),
         pytest.param("cd", "on", "stop", "play", PlaybackState.PLAYING, 17, id="cd-playing"),
         pytest.param("cd", "on", "play", "pause", PlaybackState.PAUSED, None, id="cd-paused"),
-        pytest.param("cd", "on", "play", "stop", PlaybackState.IDLE, None, id="cd-stopped"),
+        pytest.param("cd", "on", "play", "stop", PlaybackState.PAUSED, None, id="cd-stopped"),
         pytest.param("audio1", "on", "stop", "stop", PlaybackState.PLAYING, None, id="input"),
         pytest.param("spotify", "standby", "play", "stop", PlaybackState.IDLE, None, id="standby"),
     ],
@@ -266,24 +266,29 @@ async def test_zone_state_maps_to_playback_state(
 
 
 @pytest.mark.parametrize(
-    ("main_input", "netusb_playback", "expected_state"),
+    ("main_input", "netusb_playback", "cd_playback", "expected_state"),
     [
-        pytest.param("spotify", "play", MusicCastPlayerState.PLAYING, id="main-playing"),
-        pytest.param("spotify", "pause", MusicCastPlayerState.PAUSED, id="main-paused"),
-        pytest.param("spotify", "stop", MusicCastPlayerState.IDLE, id="main-stopped"),
-        pytest.param("audio1", "stop", MusicCastPlayerState.PLAYING, id="main-on-input"),
+        pytest.param("spotify", "play", "stop", MusicCastPlayerState.PLAYING, id="main-playing"),
+        pytest.param("spotify", "pause", "play", MusicCastPlayerState.PAUSED, id="main-paused"),
+        pytest.param("spotify", "stop", "play", MusicCastPlayerState.IDLE, id="main-stopped"),
+        pytest.param("cd", "stop", "play", MusicCastPlayerState.PLAYING, id="main-cd-playing"),
+        pytest.param("cd", "play", "pause", MusicCastPlayerState.PAUSED, id="main-cd-paused"),
+        pytest.param("cd", "play", "stop", MusicCastPlayerState.PAUSED, id="main-cd-stopped"),
+        pytest.param("audio1", "stop", "stop", MusicCastPlayerState.PLAYING, id="main-on-input"),
     ],
 )
-def test_zone_on_main_sync_follows_the_net_playback_of_main(
+def test_zone_on_main_sync_follows_the_playback_of_main(
     network: MusicCastNetwork,
     main_input: str,
     netusb_playback: str,
+    cd_playback: str,
     expected_state: MusicCastPlayerState,
 ) -> None:
-    """A zone synced to main pauses and stops with the net source main plays."""
+    """A zone synced to main pauses and stops with the net source or CD main plays."""
     data = network.player("A___main").physical_device.device.data
     data.netusb_input = "spotify"
     data.netusb_playback = netusb_playback
+    data.cd_playback = cd_playback
     data.zones["main"].input = main_input
     data.zones["zone2"].input = "main_sync"
 

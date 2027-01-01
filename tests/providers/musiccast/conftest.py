@@ -226,14 +226,17 @@ class FakeMusicCastDevice:
     async def cd_play(self) -> None:
         """Play the CD."""
         self.commands.append("cd_play")
+        self.data.cd_playback = "play"
 
     async def cd_pause(self) -> None:
         """Pause the CD."""
         self.commands.append("cd_pause")
+        self.data.cd_playback = "pause"
 
     async def cd_stop(self) -> None:
         """Stop the CD."""
         self.commands.append("cd_stop")
+        self.data.cd_playback = "stop"
 
     async def cd_next_track(self) -> None:
         """Skip to the next track of the CD."""
