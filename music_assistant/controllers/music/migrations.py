@@ -1657,6 +1657,55 @@ async def _move_more_classical_genre_aliases(
     )
 
 
+def _load_genre_aliases(row: Mapping[str, Any]) -> list[str] | None:
+    """Return the parsed genre alias list of a genres row, or None when it cannot be read."""
+    try:
+        aliases = json_loads(row["genre_aliases"]) if row["genre_aliases"] else []
+    except TypeError, ValueError:
+        return None
+    if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases):
+        return None
+    return aliases
+
+
+async def _add_missing_default_genre_aliases(
+    database: DatabaseConnection,
+    aliases_by_key: Mapping[str, tuple[str, ...]],
+) -> int:
+    """
+    Append missing aliases to default music genres keyed by translation_key.
+
+    :param database: The library database connection.
+    :param aliases_by_key: Mapping of default music genre translation_key -> aliases to add.
+    :return: Total number of aliases added across all matching genres.
+    """
+    total_added = 0
+    for translation_key, new_aliases in aliases_by_key.items():
+        for row in await database.get_rows_from_query(
+            f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES} "
+            "WHERE translation_key = :translation_key AND content_type IS NULL",
+            {"translation_key": translation_key},
+            limit=0,
+        ):
+            if (aliases := _load_genre_aliases(row)) is None:
+                continue
+            existing_norms = {create_safe_string(x, True, True) for x in aliases}
+            missing = [
+                alias
+                for alias in new_aliases
+                if create_safe_string(alias, True, True) not in existing_norms
+            ]
+            if not missing:
+                continue
+            await database.update(
+                DB_TABLE_GENRES,
+                {"item_id": row["item_id"]},
+                {"genre_aliases": serialize_to_json([*aliases, *missing])},
+            )
+            total_added += len(missing)
+    return total_added
+
+
 async def _change_classical_genre_aliases(
     database: DatabaseConnection,
     logger: logging.Logger,
@@ -1681,22 +1730,8 @@ async def _change_classical_genre_aliases(
         for alias in (*dropped_aliases, *(a for x in moved_aliases.values() for a in x))
     }
 
-    def _load_aliases(row: Mapping[str, Any]) -> list[str] | None:
-        try:
-            aliases = json_loads(row["genre_aliases"]) if row["genre_aliases"] else []
-        except TypeError, ValueError:
-            return None
-        if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases):
-            return None
-        return aliases
-
     try:
-        genre_columns = {
-            x["name"]
-            for x in await database.get_rows_from_query(
-                f"PRAGMA table_info({DB_TABLE_GENRES})", limit=0
-            )
-        }
+        genre_columns = await _table_columns(database, DB_TABLE_GENRES)
         # guard against (test) databases with stand-in tables
         if not {"genre_aliases", "translation_key", "content_type"} <= genre_columns:
             return
@@ -1712,7 +1747,7 @@ async def _change_classical_genre_aliases(
             "WHERE translation_key = 'classical' AND content_type IS NULL",
             limit=0,
         ):
-            aliases = _load_aliases(row)
+            aliases = _load_genre_aliases(row)
             removed = [
                 x for x in aliases or [] if create_safe_string(x, True, True) in removed_norms
             ]
@@ -1756,28 +1791,7 @@ async def _change_classical_genre_aliases(
                         {"genre_id": row["item_id"], "alias": mapping_alias},
                     )
 
-        for translation_key, new_aliases in moved_aliases.items():
-            for row in await database.get_rows_from_query(
-                f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES} "
-                "WHERE translation_key = :translation_key AND content_type IS NULL",
-                {"translation_key": translation_key},
-                limit=0,
-            ):
-                if (aliases := _load_aliases(row)) is None:
-                    continue
-                existing_norms = {create_safe_string(x, True, True) for x in aliases}
-                missing = [
-                    x
-                    for x in new_aliases
-                    if create_safe_string(x, True, True) not in existing_norms
-                ]
-                if not missing:
-                    continue
-                await database.update(
-                    DB_TABLE_GENRES,
-                    {"item_id": row["item_id"]},
-                    {"genre_aliases": serialize_to_json([*aliases, *missing])},
-                )
+        await _add_missing_default_genre_aliases(database, moved_aliases)
     except sqlite3.Error as err:
         # a misplaced alias is not worth discarding the whole library over
         logger.warning("Could not move the misplaced classical genre aliases: %s", err)
@@ -2405,34 +2419,7 @@ async def _add_common_genre_aliases(database: DatabaseConnection, logger: loggin
         # guard against (test) databases with stand-in tables
         if not {"genre_aliases", "translation_key", "content_type"} <= genre_columns:
             return
-        total_added = 0
-        for translation_key, new_aliases in _COMMON_GENRE_ALIASES_V79.items():
-            for row in await database.get_rows_from_query(
-                f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES} "
-                "WHERE translation_key = :translation_key AND content_type IS NULL",
-                {"translation_key": translation_key},
-                limit=0,
-            ):
-                try:
-                    aliases = json_loads(row["genre_aliases"]) if row["genre_aliases"] else []
-                except TypeError, ValueError:
-                    continue
-                if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases):
-                    continue
-                existing_norms = {create_safe_string(x, True, True) for x in aliases}
-                missing = [
-                    alias
-                    for alias in new_aliases
-                    if create_safe_string(alias, True, True) not in existing_norms
-                ]
-                if not missing:
-                    continue
-                await database.update(
-                    DB_TABLE_GENRES,
-                    {"item_id": row["item_id"]},
-                    {"genre_aliases": serialize_to_json([*aliases, *missing])},
-                )
-                total_added += len(missing)
+        total_added = await _add_missing_default_genre_aliases(database, _COMMON_GENRE_ALIASES_V79)
         if total_added:
             logger.info("Added %d common alias(es) to default music genres", total_added)
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
