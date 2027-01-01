@@ -133,13 +133,16 @@ async def test_on_streamed_audiobook_ignores_empty_data(provider_mock: Mock) -> 
 async def test_on_played_audiobook_swallows_upstream_unavailable(
     provider_mock: Mock,
 ) -> None:
-    """ResourceTemporarilyUnavailable from chapter_map resolution must not propagate."""
+    """ResourceTemporarilyUnavailable only propagates when no next report follows."""
     provider_mock._resolve_audiobook_chapter_map.side_effect = ResourceTemporarilyUnavailable(
         "rate limited"
     )
 
-    # Must not raise; progress report is advisory.
-    await YandexMusicProvider._report_audiobook_progress(provider_mock, "abook-42", 30)
+    await YandexMusicProvider._report_audiobook_progress(
+        provider_mock, "abook-42", 30, is_playing=True
+    )
+    with pytest.raises(ResourceTemporarilyUnavailable):
+        await YandexMusicProvider._report_audiobook_progress(provider_mock, "abook-42", 30)
 
     provider_mock.client.play_audio.assert_not_awaited()
 
@@ -148,14 +151,16 @@ async def test_on_played_audiobook_swallows_upstream_unavailable(
 async def test_on_played_audiobook_swallows_unexpected_exception(
     provider_mock: Mock,
 ) -> None:
-    """Any non-cancellation exception while resolving the chapter map is swallowed."""
+    """Any non-cancellation exception is swallowed while the book plays."""
 
     class SomeAuthError(Exception):
         pass
 
     provider_mock._resolve_audiobook_chapter_map.side_effect = SomeAuthError("token expired")
 
-    await YandexMusicProvider._report_audiobook_progress(provider_mock, "abook-42", 30)
+    await YandexMusicProvider._report_audiobook_progress(
+        provider_mock, "abook-42", 30, is_playing=True
+    )
 
     provider_mock.client.play_audio.assert_not_awaited()
 
@@ -308,5 +313,7 @@ async def test_on_played_routes_audiobook_and_skips_radio_branch(
         is_playing=True,
     )
 
-    provider_mock._report_audiobook_progress.assert_awaited_once_with("abook-1", 30)
+    provider_mock._report_audiobook_progress.assert_awaited_once_with(
+        "abook-1", 30, is_playing=True
+    )
     provider_mock.client.send_rotor_station_feedback.assert_not_awaited()

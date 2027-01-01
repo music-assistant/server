@@ -10,6 +10,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType, ProviderType, SortField, TaskStatus
@@ -457,6 +458,42 @@ async def test_undoing_marked_episodes_while_they_are_reported(
         assert not await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True)
 
 
+async def test_marking_as_unplayed_does_not_wait_for_another_provider(
+    mass: MusicAssistant,
+) -> None:
+    """A long report to one provider does not hold up an episode of another one."""
+    busy = _StubPodcastProvider(_episodes(4))
+    busy.played_reports_held = asyncio.Event()
+    other = _StubPodcastProvider(_episodes(1))
+    other.config.instance_id = "other_1"
+    other.manifest.domain = "other"
+    (episode,) = other.episodes
+    episode.provider = "other_1"
+    episode.provider_mappings = {
+        ProviderMapping(item_id="ep1", provider_domain="other", provider_instance="other_1")
+    }
+    providers = {INSTANCE: busy, "other_1": other}
+    with (
+        patch.object(mass, "get_provider", side_effect=lambda x, *_a, **_k: providers.get(x)),
+        _as_user(USER_A),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=USER_A),
+        patch(
+            "music_assistant.controllers.music.controller.visible_playback_sources",
+            return_value=None,
+        ),
+    ):
+        await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+        async with asyncio.timeout(5):
+            while not busy.played:
+                await asyncio.sleep(0.01)
+        async with asyncio.timeout(1):
+            await mass.music.mark_item_unplayed(episode)
+        assert other.played == [("ep1", False)]
+        assert busy.played == [("ep3", True)]
+        busy.played_reports_held.set()
+        await _reports_delivered(mass)
+
+
 async def test_undoing_marked_episodes_before_they_are_reported(mass: MusicAssistant) -> None:
     """A report that waits for a free slot leaves out the episodes that changed since."""
     provider = _StubPodcastProvider(_episodes(4))
@@ -486,6 +523,8 @@ async def test_undoing_marked_episodes_before_they_are_reported(mass: MusicAssis
         (InvalidDataError("bad episode"), ["ep3", "ep2", "ep1"]),
         # the account is asked to wait, so the other episodes are not tried
         (ResourceTemporarilyUnavailable("rate limited"), ["ep3"]),
+        (TimeoutError(), ["ep3"]),
+        (aiohttp.ClientConnectionError("offline"), ["ep3"]),
     ],
 )
 async def test_failing_reports_of_marked_episodes(

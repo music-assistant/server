@@ -742,6 +742,7 @@ async def test_on_played_skips_progress_memory_when_upload_fails(
             fully_played=False,
             position=150,
             media_item=Mock(),
+            is_playing=True,
         )
     assert provider._inbound_progress_guard.allow_inbound(book_id) is False
     assert provider._playlog_progress_memory.get_progress(book_id) is None

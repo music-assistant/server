@@ -14,7 +14,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import aclosing, nullcontext, suppress
+from contextlib import aclosing, suppress
 from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
@@ -485,7 +485,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self._sync_lock = asyncio.Lock()
         # the like and unlike writes to one service run in the order they were made
         self._library_like_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._marked_items_report_lock = asyncio.Lock()
+        # the same for the played and unplayed reports of marked items
+        self._marked_items_report_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -2465,16 +2466,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             )
 
         # forward to provider(s) to sync resume state (e.g. for audiobooks), after a running
-        # report of marked items, which could mark this one as played again. A provider's own
-        # report reaches no other one, so it has nothing to wait for
-        async with nullcontext() if provider_instance_id else self._marked_items_report_lock:
-            await self._forward_play_report(
-                media_item,
-                user,
-                fully_played=False,
-                position=0,
-                provider_instance_id=provider_instance_id,
-            )
+        # report of marked items, which could mark this one as played again
+        await self._forward_play_report(
+            media_item,
+            user,
+            fully_played=False,
+            position=0,
+            provider_instance_id=provider_instance_id,
+            after_marked_items=True,
+        )
 
     @api_command("music/track_by_name", required_scope=Scope.LIBRARY_READ)
     async def get_track_by_name(
@@ -4688,35 +4688,33 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if not reports:
             return
 
-        async def _drop_outdated_reports() -> None:
+        async def _without_outdated(batch: list[PlayReport]) -> list[PlayReport]:
             # the user can change an item again before the task gets to run
             match: dict[str, Any] = {"timestamp": marked_at, "fully_played": True}
             if user:
                 match["userid"] = user.user_id
             rows = await self.database.get_rows(DB_TABLE_MEDIA_PROGRESS, match, limit=0)
             unchanged = {(row["provider"], row["item_id"]) for row in rows}
-            for music_prov, batch in list(reports.items()):
-                reports[music_prov] = [
-                    report
-                    for report in batch
-                    if (report.media_item.provider, report.media_item.item_id) in unchanged
-                ]
-                if not reports[music_prov]:
-                    del reports[music_prov]
+            return [
+                report
+                for report in batch
+                if (report.media_item.provider, report.media_item.item_id) in unchanged
+            ]
+
+        async def _report_to(music_prov: MusicProvider, batch: list[PlayReport]) -> None:
+            # in order, so undoing a long report is not overtaken by the rest of it
+            async with self._marked_items_report_locks[music_prov.instance_id]:
+                if in_background:
+                    batch = await _without_outdated(batch)
+                if batch:
+                    await music_prov.on_played_batch(batch)
 
         async def _report() -> None:
-            # in order, so undoing a long report is not overtaken by the rest of it
-            async with self._marked_items_report_lock:
-                if in_background:
-                    await _drop_outdated_reports()
-                with request_priority(RequestPriority.LOW):
-                    results = await asyncio.gather(
-                        *(
-                            music_prov.on_played_batch(batch)
-                            for music_prov, batch in reports.items()
-                        ),
-                        return_exceptions=True,
-                    )
+            with request_priority(RequestPriority.LOW):
+                results = await asyncio.gather(
+                    *(_report_to(music_prov, batch) for music_prov, batch in reports.items()),
+                    return_exceptions=True,
+                )
             for music_prov, result in zip(reports, results, strict=True):
                 if isinstance(result, Exception):
                     message = (
@@ -4769,6 +4767,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         position: int,
         is_playing: bool = False,
         provider_instance_id: str | None = None,
+        after_marked_items: bool = False,
     ) -> None:
         """
         Report the play to the music sources that may serve this user, once per account.
@@ -4783,7 +4782,16 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param is_playing: Whether the item is still playing.
         :param provider_instance_id: The provider instance reporting the play of its own
             account, which then is not reported to any music source.
+        :param after_marked_items: Wait per account until a running report of marked items
+            is done.
         """
+
+        async def _after_marked_items(
+            music_prov: MusicProvider, report: Coroutine[Any, Any, None]
+        ) -> None:
+            async with self._marked_items_report_locks[music_prov.instance_id]:
+                await report
+
         # the cached episode listing of a podcast holds the played state its music sources
         # report, so it is assembled anew from what they took in
         podcast = (
@@ -4806,6 +4814,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 media_item=media_item,
                 is_playing=is_playing,
             )
+            if after_marked_items:
+                report = _after_marked_items(music_prov, report)
             if podcast:
                 reports.append(report)
                 continue

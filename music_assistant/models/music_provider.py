@@ -1323,6 +1323,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                 ProviderUnavailableError,
                 ResourceTemporarilyUnavailable,
                 RetriesExhausted,
+                TimeoutError,
+                aiohttp.ClientConnectionError,
             ):
                 # the other items would fail for the same reason
                 raise

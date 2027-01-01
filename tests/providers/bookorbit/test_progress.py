@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -742,18 +743,27 @@ async def test_legacy_progress_skips_multipart_when_manifest_unavailable(
 
 
 @pytest.mark.asyncio
-async def test_on_played_swallows_timeout(
-    provider: BookOrbitProvider, book_multifile: dict[str, Any]
+@pytest.mark.parametrize(
+    ("is_playing", "expected"),
+    [(True, nullcontext()), (False, pytest.raises(ProviderUnavailableError))],
+)
+async def test_on_played_timeout(
+    provider: BookOrbitProvider,
+    book_multifile: dict[str, Any],
+    is_playing: bool,
+    expected: AbstractContextManager[Any],
 ) -> None:
-    """Progress timeouts are logged, not raised out of the play callback."""
+    """Progress timeouts are only logged while the book plays, as the next report follows."""
     _client(provider).get_audiobook_manifest = AsyncMock(side_effect=TimeoutError("slow"))
-    await provider.on_played(
-        MediaType.AUDIOBOOK,
-        str(book_multifile["id"]),
-        fully_played=False,
-        position=10,
-        media_item=Mock(),
-    )
+    with expected:
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_multifile["id"]),
+            fully_played=False,
+            position=10,
+            media_item=Mock(),
+            is_playing=is_playing,
+        )
     _client(provider).put_playback_state.assert_not_awaited()
 
 
@@ -866,6 +876,7 @@ async def test_on_played_read_403_with_api_key_does_not_disable_future_writes(
             fully_played=False,
             position=10,
             media_item=Mock(),
+            is_playing=True,
         )
         await provider.on_played(
             MediaType.AUDIOBOOK,
@@ -904,6 +915,7 @@ async def test_on_played_non_read_only_write_403_does_not_disable_future_writes(
         fully_played=False,
         position=10,
         media_item=Mock(),
+        is_playing=True,
     )
     await provider.on_played(
         MediaType.AUDIOBOOK,

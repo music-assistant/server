@@ -216,7 +216,7 @@ class Audibleprovider(MusicProvider):
             }
             lookup_acr = not library_instances or self.instance_id in library_instances
         await self.helper.set_last_position(
-            prov_item_id, position, media_type, lookup_acr=lookup_acr
+            prov_item_id, position, media_type, lookup_acr=lookup_acr, is_playing=is_playing
         )
 
     async def get_resume_position(
