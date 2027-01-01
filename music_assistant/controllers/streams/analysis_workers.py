@@ -374,7 +374,7 @@ class AnalysisWorkerPool:
 
     def take(self, session_id: str, domain: str, analysis_version: int) -> WorkerConnection | None:
         """
-        Return the link a provider joins for a session, None when it runs on this server.
+        Return the link a provider joins for a session, None when no worker takes it.
 
         The providers of a session share one link, until its start message is sent. A worker
         is used for a provider only when it runs it at the same analysis_version.
@@ -386,7 +386,7 @@ class AnalysisWorkerPool:
         joinable = [conn for conn in self._connections if not (conn.started or conn.closed)]
         for connection in joinable:
             if connection.session_id == session_id:
-                # a track is on one worker: what that worker does not run stays here
+                # a track is on one worker: what that worker does not run gets no link
                 runs_it = connection.providers.get(domain) == analysis_version
                 return connection if runs_it else None
         for connection in joinable:

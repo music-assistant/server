@@ -138,14 +138,14 @@
       "label": "Analysis worker **{0}** is not connected."
     },
     "analysis_worker_update": {
-      "label": "Analysis worker **{0}** runs another version of Music Assistant than this server, so part of the analysis stays on the server. Update the worker."
+      "label": "Analysis worker **{0}** runs another version of Music Assistant than this server, so it cannot do part of the analysis. Update the worker."
     },
     "analysis_worker_remove": {
       "label": "Remove {0}",
       "description": "The worker no longer analyzes for this server, until you pair it again."
     },
     "analysis_on_worker_only": {
-      "label": "This server cannot analyze audio itself. {0} analyzes your tracks on an analysis worker, as they play. A track that plays while no worker is connected or free is skipped, and tried again the next time it plays."
+      "label": "This server cannot analyze tracks for {0} itself. An analysis worker analyzes them for it, as they play. A track that plays while no worker is connected or free is skipped, and analyzed on a later play."
     }
   },
   "errors": {
