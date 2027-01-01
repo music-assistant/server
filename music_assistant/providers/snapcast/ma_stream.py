@@ -134,12 +134,6 @@ class SnapcastMAStream:
         return self._use_cntrl_script
 
     @property
-    def is_queue_stream(self) -> bool:
-        """Return whether this is the stream of a queue itself, which one player plays at a time."""
-        # the streams that several groups can play at once are removed when they stop
-        return not self._destroy_on_stop
-
-    @property
     def stream_id(self) -> str | None:
         """Return the Snapcast stream identifier, if registered."""
         if self.snap_stream:

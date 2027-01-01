@@ -420,9 +420,6 @@ class SnapCastPlayer(PlayerProtocol):
             return
 
         self._snap_ma_stream = ma_stream
-        # the members of a leader play on in groups of their own during its announcement
-        if ma_stream.is_queue_stream and not self._announcement_clip_playing:
-            await self._detach_other_groups(ma_stream)
 
         # e.g. DSP settings require a restart
         await self._snap_ma_stream.start_stream(allow_restart=True)
@@ -597,16 +594,6 @@ class SnapCastPlayer(PlayerProtocol):
             return
         await group.set_stream(stream_id)
         self.poke_player_update()
-
-    async def _detach_other_groups(self, ma_stream: SnapcastMAStream) -> None:
-        """
-        Move the groups of other players off the stream of a queue this player starts.
-
-        :param ma_stream: The stream of the queue.
-        """
-        for group in self.snap_provider._snapserver.groups:
-            if group.stream == ma_stream.stream_id and group.name != self.protocol_id:
-                await group.set_stream("default")
 
     def _handle_player_update(self, snap_client: SnapclientProto) -> None:
         """Forward snap_client updates."""

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,8 +18,12 @@ from music_assistant.constants import CONF_LOG_LEVEL, VERBOSE_LOG_LEVEL
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.snapcast.constants import MASS_GROUP_POSTFIX, MASS_STREAM_PREFIX
 from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
+from music_assistant.providers.snapcast.player import SnapCastPlayer
 from music_assistant.providers.snapcast.provider import SnapCastProvider
 from tests.common import bind_queue_id, use_queue_id_binding
+
+if TYPE_CHECKING:
+    from music_assistant.providers.snapcast.snap_cntrl_proto import SnapclientProto
 
 
 def _provider_with_log_level(level: int) -> SnapCastProvider:
@@ -297,6 +303,117 @@ async def test_the_shared_stream_of_a_group_is_not_the_stream_of_the_queue_it_ho
     assert queue_stream is not None
     assert shared_stream is not None
     assert shared_stream is not queue_stream
-    assert queue_stream.is_queue_stream
-    assert not shared_stream.is_queue_stream
     assert shared_stream.filter_settings_owner == "snap_b"
+
+
+async def test_a_player_that_takes_a_queue_over_takes_the_other_groups_off_its_stream() -> None:
+    """A group that stayed on the stream of a queue does not play along with its next player."""
+    provider, mass = _queue_stream_provider()
+    queue_id = bind_queue_id(mass.player_queues, "pl_a")
+    groups = _groups(snap_a="default", snap_b="default", linked="default", elsewhere="other")
+    await _play_on_player(provider, _queue_media(queue_id, "item-1"), "snap_a", groups)
+    await groups["linked"].set_stream("queue-stream")
+
+    await _play_on_player(provider, _queue_media(queue_id, "item-1"), "snap_b", groups)
+
+    assert {name: group.stream for name, group in groups.items()} == {
+        "snap_a": "default",
+        "snap_b": "queue-stream",
+        "linked": "default",
+        "elsewhere": "other",
+    }
+
+
+@pytest.mark.parametrize("queue_item_id", ["item-1", "item-2"], ids=["again or seek", "skip"])
+async def test_a_player_that_plays_its_queue_on_keeps_the_other_groups_on_its_stream(
+    queue_item_id: str,
+) -> None:
+    """A group a user put on the stream of a player follows that player through every start."""
+    provider, mass = _queue_stream_provider()
+    queue_id = bind_queue_id(mass.player_queues, "pl_a")
+    groups = _groups(snap_a="default", linked="default")
+    await _play_on_player(provider, _queue_media(queue_id, "item-1"), "snap_a", groups)
+    await groups["linked"].set_stream("queue-stream")
+
+    await _play_on_player(provider, _queue_media(queue_id, queue_item_id), "snap_a", groups)
+
+    assert groups["linked"].stream == "queue-stream"
+
+
+async def test_a_new_leader_on_the_stream_waits_for_the_new_run() -> None:
+    """A player that plays the stream of its former leader on does not replay its old audio."""
+    provider, mass = _queue_stream_provider()
+    queue_id = bind_queue_id(mass.player_queues, "pl_a")
+    groups = _groups(snap_a="default", snap_b="default")
+    await _play_on_player(provider, _queue_media(queue_id, "item-1"), "snap_a", groups)
+    await groups["snap_b"].set_stream("queue-stream")
+
+    wait_for_started = await _play_on_player(
+        provider, _queue_media(queue_id, "item-2"), "snap_b", groups
+    )
+
+    wait_for_started.assert_awaited_once()
+    assert groups["snap_b"].stream == "queue-stream"
+
+
+@pytest.mark.parametrize("media_type", [MediaType.FLOW_STREAM, MediaType.ANNOUNCEMENT])
+async def test_a_player_that_joins_a_shared_stream_leaves_the_other_groups_on_it(
+    media_type: MediaType,
+) -> None:
+    """The stream of a group or an announcement plays on for everyone that is on it."""
+    provider, media = _group_media(shared=True)
+    media.media_type = media_type
+    groups = _groups(snap_a="default", snap_b="default")
+    await _play_on_player(provider, media, "snap_a", groups)
+
+    await _play_on_player(provider, media, "snap_b", groups)
+
+    assert groups["snap_a"].stream == "queue-stream"
+    assert groups["snap_b"].stream == "queue-stream"
+
+
+def _groups(**streams: str) -> dict[str, SimpleNamespace]:
+    """Return Snapcast groups by name, each on the given stream."""
+
+    def make_group(name: str, stream: str) -> SimpleNamespace:
+        group = SimpleNamespace(name=name, stream=stream, clients=[])
+
+        async def set_stream(stream_id: str) -> None:
+            group.stream = stream_id
+
+        group.set_stream = set_stream
+        return group
+
+    return {name: make_group(name, stream) for name, stream in streams.items()}
+
+
+async def _play_on_player(
+    provider: SnapCastProvider,
+    media: PlayerMedia,
+    player_id: str,
+    groups: dict[str, SimpleNamespace],
+) -> AsyncMock:
+    """Start media on the player that owns the group of the same name; return its run wait."""
+    provider._snapserver = MagicMock(groups=list(groups.values()))
+    player = SnapCastPlayer.__new__(SnapCastPlayer)
+    player.mass = provider.mass
+    player._protocol_id = player_id
+    player._player = None
+    player._provider = provider
+    player._announcement_clip_playing = False
+    player.snap_client = cast("SnapclientProto", SimpleNamespace(group=groups[player_id]))
+    player._poke_evt = asyncio.Event()
+
+    async def setup(stream: SnapcastMAStream) -> None:
+        stream.snap_stream = MagicMock(identifier="queue-stream")
+
+    with (
+        patch.object(SnapcastMAStream, "setup", setup),
+        patch.object(SnapcastMAStream, "start_stream", AsyncMock()),
+        patch.object(SnapcastMAStream, "wait_for_started", AsyncMock()) as wait_for_started,
+        patch.object(
+            provider, "ensure_player_owned_group", AsyncMock(return_value=groups[player_id])
+        ),
+    ):
+        await player.play_media(media)
+    return wait_for_started
