@@ -11,7 +11,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
-from music_assistant_models.enums import ConfigEntryType, IdentifierType, ProtocolRole
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    IdentifierType,
+    PlaybackState,
+    ProtocolRole,
+)
 
 from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
@@ -27,6 +32,7 @@ if TYPE_CHECKING:
 BEDROOM = "media_player.bedroom"
 KITCHEN = "media_player.kitchen"
 PLAY_MEDIA = 512
+VOLUME_SET = 4
 RECEIVER_MAC = "00:11:22:33:44:55"
 
 
@@ -228,6 +234,54 @@ async def test_an_entity_is_set_up_once_by_discovery_and_its_first_state_event(
     assert sorted(call.args[0].protocol_id for call in attach.await_args_list) == [BEDROOM, KITCHEN]
     hass_prov.get_states.assert_awaited_once()
     hass_prov.get_device_registry.assert_awaited_once()  # type: ignore[attr-defined]
+
+
+async def test_state_changes_during_the_setup_of_an_entity_reach_its_player(
+    scenario: Scenario,
+) -> None:
+    """A player is as its entity was last reported, also when that came in during its setup."""
+    fake = await scenario.add_provider("hass_players")
+    scenario.mass.config.set_raw_provider_config_value(fake.instance_id, CONF_PLAYERS, [BEDROOM])
+    hass_prov = _hass_prov()
+    registry = hass_prov.get_entity_registry_entries.return_value  # type: ignore[attr-defined]
+    registry[BEDROOM] |= {"platform": "esphome", "config_entry_id": "esphome_entry"}
+    state = hass_prov.get_states.return_value[0]  # type: ignore[attr-defined]
+    state["state"] = "unavailable"
+    state["attributes"]["supported_features"] = PLAY_MEDIA | VOLUME_SET
+    provider = _register(scenario, fake.instance_id, hass_prov)
+    await provider.loaded_in_mass()
+    diagnostics_requested = asyncio.Event()
+    diagnostics_answered = asyncio.Event()
+
+    async def _get_formats(*_args: Any) -> list[Any]:
+        diagnostics_requested.set()
+        await diagnostics_answered.wait()
+        return []
+
+    with patch(
+        "music_assistant.providers.hass_players.provider.get_esphome_supported_audio_formats",
+        _get_formats,
+    ):
+        discovery = asyncio.create_task(scenario.mass.run_provider_discovery(fake.instance_id))
+        await diagnostics_requested.wait()
+        for diff in (
+            {"+": {"s": "playing", "a": {"volume_level": 0.2, "media_position": 150}}},
+            {"+": {"s": "idle", "a": {"volume_level": 0.4}}, "-": {"a": ["media_position"]}},
+        ):
+            provider._on_entity_state_update({"c": {BEDROOM: cast("Any", diff)}})
+        await scenario.settle()
+        diagnostics_answered.set()
+        await discovery
+        await scenario.settle()
+
+    bedroom = _player(provider, BEDROOM)
+    assert bedroom.state.available
+    assert bedroom.state.playback_state == PlaybackState.IDLE
+    assert bedroom.state.volume_level == 40
+    # the setup is over, so the next change reaches the player directly
+    provider._on_entity_state_update({"c": {BEDROOM: {"+": {"s": "unavailable"}}}})
+    await scenario.settle()
+    assert not bedroom.state.available
 
 
 async def test_discovery_offers_only_the_entities_without_an_attached_player(
