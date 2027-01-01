@@ -1994,16 +1994,19 @@ class PlayerQueuesController(
                     if current_item and current_index is not None
                     else None
                 )
+            position_in_current_item = queue.current_item is not None
         else:
+            playing_item_id = self._parse_player_current_item_id(queue_id, player)
+            position_in_current_item = (
+                queue.current_item is not None
+                and playing_item_id == queue.current_item.queue_item_id
+            )
+            if playing_item_id is not None and not position_in_current_item:
+                # A normal player can report the next track's position before the queue moved
+                # to that track: the queue takes both with the player update that follows.
+                return
             elapsed_time = player_elapsed
         self._set_position_from_player(queue, elapsed_time)
-        # In flow mode the position was mapped to its item above; a normal player can
-        # report the next track's position before the queue moved to that track.
-        position_in_current_item = queue.current_item is not None and (
-            queue.flow_mode
-            or self._parse_player_current_item_id(queue_id, player)
-            == queue.current_item.queue_item_id
-        )
         if position_in_current_item and self._position_is_reliable(player):
             # The corrected position is where the item really is, also when it is behind
             # positions saved from the clock estimate; resuming from those would skip

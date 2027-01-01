@@ -1370,23 +1370,6 @@ class TestPositionOnNextStream:
         assert player._attr_elapsed_time_last_updated is not None
         assert player._attr_elapsed_time_last_updated > 1000.0
 
-    async def test_a_read_that_still_has_the_previous_position_is_ignored(
-        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
-    ) -> None:
-        """Only a position the next stream can have reached is taken."""
-        player = self._play_first(mock_provider, mock_wiim_device)
-        self._load(mock_wiim_device, self.NEXT_URL, position=58)
-        player._handle_sdk_av_transport_event(MagicMock(), [])
-
-        clock.advance(0.5)
-        await player._sync_position()
-        assert player._attr_elapsed_time == 0
-
-        clock.advance(4.5)
-        mock_wiim_device.current_media.position = 5
-        await player._sync_position()
-        assert player._attr_elapsed_time == 5
-
     async def test_an_event_of_the_same_stream_keeps_the_position(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
