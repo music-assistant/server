@@ -81,6 +81,10 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
     - media_types declares the media types the provider is offered. This template does
       not set it, so it keeps the default: tracks only. The comment below
       analysis_version explains it.
+    - A provider that works on mono audio sets takes_analysis_audio = True. It then gets mono
+      32-bit float PCM at the sample rate of the stream, halved until it is no higher than
+      48 kHz, and needs no decoding or downmix of its own. _start_analysis is handed that
+      format. This template does not set it, so it gets the PCM of the stream.
     - If you have other conditions that determine whether to skip an analysis,
       implement them in _start_analysis and return False to reject the session.
     - Return AudioAnalysisData from _finalize; the base class persists it.

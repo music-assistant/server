@@ -264,6 +264,12 @@ class AirPlayControlPlayer(AirPlayPlayer):
         return features
 
     @property
+    def can_glide_volume(self) -> bool:
+        """Return if the volume can glide right now: only while Music Assistant streams to it."""
+        # without a stream the device itself is told the level, which can take seconds
+        return self._stream_active
+
+    @property
     def companion_connected(self) -> bool:
         """Return whether the Companion control channel is currently connected."""
         return self._companion_device is not None

@@ -196,6 +196,7 @@ async def test_stale_artist_artwork_does_not_poison_cache() -> None:
         "QueueItem",
         SimpleNamespace(
             name="Track",
+            extra_attributes={},
             media_item=SimpleNamespace(
                 artists=[SimpleNamespace(item_id="artist", provider="test", image=object())]
             ),

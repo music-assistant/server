@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
+import psutil
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_LOG_LEVEL
-from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
+from music_assistant.controllers.streams.audio_analysis import (
+    ANALYSIS_THREAD_NICE,
+    AudioAnalysisController,
+)
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.providers.loudness_analysis.provider import (
@@ -54,15 +59,18 @@ async def _real_get_media_stream(
         await proc.close()
 
 
-@pytest.mark.skipif(not FIXTURE_AUDIO.exists(), reason="fixture FLAC missing")
-async def test_streaming_background_scan_loudness_end_to_end() -> None:
+def _make_loudness_scan() -> tuple[
+    AudioAnalysisController,
+    LoudnessAnalysisProvider,
+    MagicMock,
+    list[tuple[str, str, AudioAnalysisData]],
+    list[asyncio.Task[None]],
+]:
     """
-    Drive a real LoudnessAnalysisProvider through _run_background_streaming_for_track.
+    Set up a scan of the audio fixture with a real loudness provider.
 
-    Verifies:
-    - An audio_analysis row is written (captured via mocked set_audio_analysis)
-    - The analysis contains a plausible loudness value
-    - The session is removed from _active_sessions
+    :returns: The controller, the provider, the stream details of the fixture, and the lists
+        the stored analysis rows and the tasks created on the server end up in.
     """
     captured_rows: list[tuple[str, str, AudioAnalysisData]] = []
 
@@ -131,6 +139,20 @@ async def test_streaming_background_scan_loudness_end_to_end() -> None:
     streamdetails.media_type = MediaType.TRACK
     # None is not VolumeNormalizationMode.DISABLED, so loudness analysis proceeds
     streamdetails.volume_normalization_mode = None
+    return controller, provider, streamdetails, captured_rows, created_tasks
+
+
+@pytest.mark.skipif(not FIXTURE_AUDIO.exists(), reason="fixture FLAC missing")
+async def test_streaming_background_scan_loudness_end_to_end() -> None:
+    """
+    Drive a real LoudnessAnalysisProvider through _run_background_streaming_for_track.
+
+    Verifies:
+    - An audio_analysis row is written (captured via mocked set_audio_analysis)
+    - The analysis contains a plausible loudness value
+    - The session is removed from _active_sessions
+    """
+    controller, provider, streamdetails, captured_rows, created_tasks = _make_loudness_scan()
 
     try:
         await controller._run_background_streaming_for_track(streamdetails, [provider])
@@ -155,3 +177,54 @@ async def test_streaming_background_scan_loudness_end_to_end() -> None:
     assert streamdetails.uri not in controller._active_sessions, (
         "session must be cleaned up from _active_sessions"
     )
+
+
+@pytest.mark.skipif(not FIXTURE_AUDIO.exists(), reason="fixture FLAC missing")
+async def test_only_the_ffmpeg_of_the_scan_runs_at_a_low_priority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Both ffmpeg processes of a scanned track get a low priority, those of a playing track do not.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    controller, provider, streamdetails, _, created_tasks = _make_loudness_scan()
+    playing = copy(streamdetails)
+    playing.uri = "track://test/playing"
+    nice_values: dict[asyncio.Task[object] | None, list[int]] = {}
+    real_start = FFMpeg.start
+
+    async def _start(self: FFMpeg) -> None:
+        await real_start(self)
+        assert self.proc is not None
+        process = psutil.Process(self.proc.pid)
+        async with asyncio.timeout(5):
+            # the nice command is what runs until it has become ffmpeg
+            while process.name() == "nice":
+                await asyncio.sleep(0.01)
+        nice_values.setdefault(asyncio.current_task(), []).append(process.nice())
+
+    monkeypatch.setattr(FFMpeg, "start", _start)
+
+    async def _play() -> None:
+        """Decode a track and measure it live, as its playback does."""
+        await provider.start_analysis("playing", playing, playing.audio_format)
+        async for chunk in _real_get_media_stream(playing, playing.audio_format):
+            await provider.process_pcm_chunk("playing", chunk)
+        await provider.cancel("playing")
+
+    try:
+        scan = asyncio.create_task(
+            controller._run_background_streaming_for_track(streamdetails, [provider])
+        )
+        playback = asyncio.create_task(_play())
+        await asyncio.gather(scan, playback)
+        await asyncio.gather(*(t for t in created_tasks if t is not controller._idle_unload_task))
+    finally:
+        await controller.close()
+
+    server_nice = psutil.Process().nice()
+    assert nice_values == {
+        scan: [server_nice + ANALYSIS_THREAD_NICE] * 2,
+        playback: [server_nice] * 2,
+    }

@@ -29,6 +29,7 @@ from music_assistant.constants import (
     DB_TABLE_FAVORITES,
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -441,7 +442,7 @@ async def test_track_merge_preserves_album_and_artist_relations(mass: MusicAssis
 
 
 async def test_audiobook_merge_keeps_per_user_resume_state(mass: MusicAssistant) -> None:
-    """An audiobook merge leaves resume transfer to the library playlog merge."""
+    """An audiobook merge leaves resume transfer and listening time to the playlog merge."""
     target = await mass.music.audiobooks.add_item_to_library(
         Audiobook(
             item_id="0",
@@ -478,14 +479,41 @@ async def test_audiobook_merge_keeps_per_user_resume_state(mass: MusicAssistant)
         seconds_played=30,
         user_initiated=True,
     )
+    for timestamp, (item_id, provider) in enumerate(
+        (
+            (target.item_id, "library"),
+            (source.item_id, "library"),
+            ("source-book", "source_instance"),
+        )
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_LISTENING_SESSIONS,
+            {
+                "item_id": item_id,
+                "provider": provider,
+                "media_type": MediaType.AUDIOBOOK.value,
+                "userid": MERGE_USER,
+                "queue_id": "queue_1",
+                "timestamp": timestamp,
+                "seconds": 60,
+                "name": "Book",
+            },
+        )
 
-    with patch.object(
-        mass.music.audiobooks,
-        "_set_playlog",
-        wraps=mass.music.audiobooks._set_playlog,
-    ) as set_playlog:
+    with (
+        patch.object(
+            mass.music.audiobooks,
+            "_set_playlog",
+            wraps=mass.music.audiobooks._set_playlog,
+        ) as set_playlog,
+        _as_user(User(user_id=MERGE_USER, username=MERGE_USER, role=UserRole.USER)),
+    ):
         await mass.music.audiobooks.merge_library_items(target.item_id, source.item_id)
+        listened = await mass.statistics.get_listening_time(period="all_time", group_by="audiobook")
 
+    assert [(entry.item.item_id, entry.minutes) for entry in listened if entry.item] == [
+        (target.item_id, 3.0)
+    ]
     assert isinstance(set_playlog, AsyncMock)
     set_playlog.assert_not_awaited()
     playlog = await mass.music.database.get_row(

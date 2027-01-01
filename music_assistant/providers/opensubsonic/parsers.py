@@ -25,6 +25,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE, UNKNOWN_ARTIST
+from music_assistant.helpers.rating import stars_from_scale
 from music_assistant.helpers.tags import clean_mbid
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
 
@@ -57,6 +58,9 @@ NAVI_VARIOUS_PREFIX = "MA-NAVIDROME-"
 
 
 SUBSONIC_DOMAIN = "opensubsonic"
+
+# Subsonic rates in whole stars, 1 to 5
+HIGHEST_USER_RATING = 5
 
 
 def get_item_mapping(instance_id: str, media_type: MediaType, key: str, name: str) -> ItemMapping:
@@ -125,6 +129,8 @@ def parse_track(  # noqa: C901, PLR0912, PLR0915
 
     if sonic_song.moods:
         metadata.mood = sonic_song.moods[0]
+
+    metadata.rating = stars_from_scale(sonic_song.user_rating, HIGHEST_USER_RATING)
 
     if sonic_song.contributors:
         if not metadata.performers:
@@ -338,6 +344,8 @@ def parse_album(
 
     if sonic_album.moods:
         metadata.mood = sonic_album.moods[0]
+
+    metadata.rating = stars_from_scale(sonic_album.user_rating, HIGHEST_USER_RATING)
 
     if sonic_album.version:
         name = sonic_album.name

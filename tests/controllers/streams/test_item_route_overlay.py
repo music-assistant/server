@@ -49,7 +49,6 @@ async def _encoded(audio_input: AsyncGenerator[bytes], **_kwargs: Any) -> AsyncG
 async def test_a_radio_station_goes_out_mixed_with_the_overlay_of_its_queue() -> None:
     """The audio of the station passes the overlay mix, and its processing details say so."""
     rig = SingleItemRig(b"", duration=0, media_type=MediaType.RADIO)
-    rig.player.requires_content_length = False
     rig.player.icy_metadata = IcyMetadata.DISABLED
     rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=_station)
     rig.ctrl.audio.get_overlay_mixed_stream = MagicMock(side_effect=_overlay_mixed)

@@ -25,6 +25,7 @@ from music_assistant.providers.airplay.constants import (
     CONF_AIRPLAY_CREDENTIALS,
     CONF_HOMEPODS_ONLY,
     CONF_STORED_VOLUME,
+    FALLBACK_VOLUME,
     RAOP_DISCOVERY_TYPE,
 )
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
@@ -85,6 +86,35 @@ async def _announce(
     return provider.get_player(protocol_id)
 
 
+def _browse_raop(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    state_change: ServiceStateChange,
+    name: str = RAOP_NAME,
+) -> None:
+    """Bring the RAOP record of a receiver on the network or take it off, as the browser sees it."""
+    discovery = scenario.mass.discovery
+    zeroconf = discovery.aiozc.zeroconf
+    info = AsyncServiceInfo(
+        RAOP_DISCOVERY_TYPE,
+        name,
+        addresses=[socket.inet_aton(ADDRESS)],
+        port=7000,
+        properties={"am": "Receiver1,1"},
+        server="receiver-a.local.",
+    )
+    records = [info.dns_pointer(), info.dns_service(), info.dns_text(), *info.dns_addresses()]
+    if state_change == ServiceStateChange.Removed:
+        zeroconf.cache.async_remove_records(records)
+    else:
+        zeroconf.cache.async_add_records(records)
+    with (
+        patch.object(provider, "available", True),
+        patch.object(provider.manifest, "mdns_discovery", [RAOP_DISCOVERY_TYPE]),
+    ):
+        discovery._on_mdns_service_state_change(zeroconf, RAOP_DISCOVERY_TYPE, name, state_change)
+
+
 async def _lines(*lines: str) -> AsyncGenerator[str]:
     """Yield the stderr lines of a cliairplay process."""
     for line in lines:
@@ -141,6 +171,60 @@ async def test_the_stored_volume_comes_back_with_the_receiver(
     assert back.volume_level == 33
     assert _player_of(back).player_id == player_id
     assert _player_of(back).available is True
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "stored", "level"),
+    [
+        ("Samsung", 0, 0),
+        ("Samsung", 20, 3),
+        ("Samsung", 57, 20),
+        ("Samsung", 58, 21),
+        ("Samsung", 100, 100),
+        ("Acme", 57, 57),
+    ],
+)
+async def test_a_stored_whole_volume_is_read_on_the_even_scale(
+    scenario: Scenario, provider: AirPlayProvider, manufacturer: str, stored: int, level: int
+) -> None:
+    """A receiver starts at the level it plays a stored volume of the even AirPlay scale at."""
+    info = _service(manufacturer=manufacturer)
+    await _announce(scenario, provider, info)
+    scenario.mass.config.set_protocol_value(PROTOCOL_ID, CONF_STORED_VOLUME, stored)
+    await _announce(scenario, provider, info, ServiceStateChange.Removed)
+
+    protocol = await _announce(scenario, provider, info)
+
+    assert protocol is not None
+    assert protocol.volume_level == level
+
+
+@pytest.mark.parametrize(("manufacturer", "stored"), [("Samsung", 56.85), ("Acme", 20)])
+@pytest.mark.parametrize("from_device", [False, True])
+async def test_a_level_is_stored_on_the_even_scale_and_comes_back(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    manufacturer: str,
+    stored: float,
+    from_device: bool,
+) -> None:
+    """A level set or reported on a receiver is stored on the even scale and comes back as it is."""
+    info = _service(manufacturer=manufacturer)
+    protocol = await _announce(scenario, provider, info)
+    assert protocol is not None
+    assert protocol.volume_level == FALLBACK_VOLUME
+
+    if from_device:
+        protocol.update_volume_from_device(20)
+    else:
+        await protocol.volume_set(20)
+    assert scenario.mass.config.get_protocol_value(PROTOCOL_ID, CONF_STORED_VOLUME) == stored
+
+    for _ in range(2):
+        await _announce(scenario, provider, info, ServiceStateChange.Removed)
+        back = await _announce(scenario, provider, info)
+        assert back is not None
+        assert back.volume_level == 20
 
 
 async def test_an_attached_receiver_is_left_alone_by_a_repeated_record(
@@ -215,11 +299,13 @@ async def test_a_receiver_that_still_answers_keeps_its_player_when_its_record_ru
     """A RAOP record that ran out without a goodbye is no removal while the device answers."""
     protocol = await _announce(scenario, provider, _service())
     player_id = _player_of(protocol).player_id
+    _browse_raop(scenario, provider, ServiceStateChange.Added)
+    await scenario.settle()
     confirm = AsyncMock(return_value=True)
 
     with patch.object(scenario.mass.discovery, "async_confirm_mdns_service", confirm):
-        await provider.on_mdns_service_state_change(RAOP_NAME, ServiceStateChange.Removed, None)
-    await scenario.settle()
+        _browse_raop(scenario, provider, ServiceStateChange.Removed)
+        await scenario.settle()
 
     confirm.assert_awaited_once_with(RAOP_DISCOVERY_TYPE, RAOP_NAME, ADDRESS)
     assert provider.get_player(PROTOCOL_ID) is protocol
@@ -239,8 +325,10 @@ async def test_a_receiver_that_does_not_answer_is_unregistered_when_its_record_g
     """A removed RAOP record of a device that does not answer when asked takes its player away."""
     protocol = await _announce(scenario, provider, _service())
     player_id = _player_of(protocol).player_id
+    _browse_raop(scenario, provider, ServiceStateChange.Added)
+    await scenario.settle()
 
-    await provider.on_mdns_service_state_change(RAOP_NAME, ServiceStateChange.Removed, None)
+    _browse_raop(scenario, provider, ServiceStateChange.Removed)
     await scenario.settle()
 
     confirm = scenario.mass.discovery.async_confirm_mdns_service
@@ -255,6 +343,70 @@ async def test_a_receiver_that_does_not_answer_is_unregistered_when_its_record_g
     bridge_manager.remove_bridge.assert_awaited_once_with(PROTOCOL_ID)
     assert isinstance(provider.dashboards, MagicMock)
     provider.dashboards.unregister.assert_called_once_with(PROTOCOL_ID)
+
+
+@pytest.mark.parametrize("new_name_first", [True, False])
+async def test_a_renamed_receiver_keeps_its_player(
+    scenario: Scenario, provider: AirPlayProvider, new_name_first: bool
+) -> None:
+    """The goodbye of the old name takes no player away, whichever name change is seen first."""
+    protocol = await _announce(scenario, provider, _service())
+    assert protocol is not None
+    player_id = _player_of(protocol).player_id
+    _browse_raop(scenario, provider, ServiceStateChange.Added)
+    await scenario.settle()
+    new_name = RAOP_NAME.replace("Receiver A", "Receiver B")
+    asked, silent = asyncio.Event(), asyncio.Event()
+
+    async def confirm(*_args: str) -> bool:
+        asked.set()
+        await silent.wait()
+        return False
+
+    with patch.object(scenario.mass.discovery, "async_confirm_mdns_service", confirm):
+        if new_name_first:
+            _browse_raop(scenario, provider, ServiceStateChange.Added, new_name)
+            await scenario.settle()
+        _browse_raop(scenario, provider, ServiceStateChange.Removed)
+        await asked.wait()
+        if not new_name_first:
+            _browse_raop(scenario, provider, ServiceStateChange.Added, new_name)
+        silent.set()
+        await scenario.settle()
+
+    assert provider.get_player(PROTOCOL_ID) is protocol
+    assert protocol.display_name == "Receiver B"
+    player = scenario.player(player_id)
+    assert player is not None
+    assert player.available is True
+    bridge_manager = provider.bridge_manager
+    assert isinstance(bridge_manager, MagicMock)
+    bridge_manager.remove_bridge.assert_not_awaited()
+
+
+async def test_a_receiver_that_leaves_during_its_setup_is_unregistered(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A goodbye that comes while the receiver is being set up still takes its player away."""
+    looked_up, found_none = asyncio.Event(), asyncio.Event()
+
+    async def find(*_args: object, **_kwargs: object) -> None:
+        looked_up.set()
+        await found_none.wait()
+
+    with patch.object(scenario.mass.discovery, "async_find_mdns_service", find):
+        _browse_raop(scenario, provider, ServiceStateChange.Added)
+        await looked_up.wait()
+        _browse_raop(scenario, provider, ServiceStateChange.Removed)
+        found_none.set()
+        await scenario.settle()
+
+    assert provider.get_player(PROTOCOL_ID) is None
+    record = scenario.mass.config.get_protocol_record(PROTOCOL_ID)
+    assert record is not None
+    player = scenario.player(str(record["player_id"]))
+    assert player is not None
+    assert player.available is False
 
 
 async def test_two_receivers_on_one_host_stay_two_players(
@@ -535,6 +687,30 @@ async def test_a_new_receiver_moves_to_where_it_answers_as_itself_and_learns_its
 
     assert protocol.address == ADDRESS
     assert protocol.advertised_audio_formats == ALAC_44100_24
+
+
+@pytest.mark.parametrize(
+    ("answer", "aac_supported"),
+    [
+        (ReceiverInfo(DEVICE_ID, ALAC_44100_24, lists_aac=True), True),
+        (ReceiverInfo(DEVICE_ID, ALAC_44100_24), False),
+        # a receiver that refuses the probe tells nothing
+        (ReceiverInfo(), None),
+    ],
+)
+async def test_a_new_receiver_tells_whether_it_takes_aac(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    answer: ReceiverInfo,
+    aac_supported: bool | None,
+) -> None:
+    """The answer that tells the audio formats of a new player also tells whether it takes AAC."""
+    with patch(PROBE, _probe({ADDRESS: answer})):
+        protocol = await _announce(scenario, provider, _resolving_to(ADDRESS))
+        await scenario.settle()
+
+    assert protocol is not None
+    assert protocol.aac_supported is aac_supported
 
 
 async def test_a_new_receiver_takes_no_formats_from_another_device(
@@ -883,6 +1059,7 @@ async def test_the_homepod_of_an_apple_tv_that_is_gone_stays_a_speaker(
     )
     await scenario.settle()
 
+    assert provider.get_player(APPLE_TV_PROTOCOL_ID) is None
     room = scenario.player(apple_tv_player_id)
     assert room is not None
     assert room.available is False

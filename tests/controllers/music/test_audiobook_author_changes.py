@@ -1,4 +1,4 @@
-"""Tests that a library sync stores changed audiobook authors/narrators/series, then settles."""
+"""Tests that a library sync stores changed audiobook metadata, and then settles."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 INSTANCE_A = "test--a"
 INSTANCE_B = "test--b"
+ACCOUNTS = (INSTANCE_A, INSTANCE_B)
 
 
 @pytest.fixture(name="mass")
@@ -111,7 +112,6 @@ def _book(
     authors: list[str | Artist] | None = None,
     narrators: list[str | Artist] | None = None,
     instance_id: str = INSTANCE_A,
-    series: dict[str, float | str] | None = None,
 ) -> Audiobook:
     book_id = f"book-{instance_id}"
     book = Audiobook(
@@ -122,11 +122,6 @@ def _book(
     )
     book.authors.set(authors or [])
     book.narrators.set(narrators or [])
-    if series is not None:
-        book.metadata.collections = UniqueList(
-            MediaItemCollection(title=title, sequence=sequence)
-            for title, sequence in series.items()
-        )
     return book
 
 
@@ -169,9 +164,21 @@ async def _stored_names(mass: MusicAssistant, db_id: int, column: str) -> list[s
     return list(json_loads(row[column]))
 
 
-async def _stored_series(mass: MusicAssistant, db_id: int) -> dict[str, float | str | None]:
-    book = await mass.music.audiobooks.get_library_item(db_id)
-    return {x.title: x.sequence for x in book.metadata.collections or []}
+@pytest.mark.parametrize("corrected", [[MediaItemCollection(title="Saga", sequence="3")], []])
+async def test_sole_provider_replaces_the_series(
+    mass: MusicAssistant, corrected: list[MediaItemCollection]
+) -> None:
+    """A corrected series is stored, and so is its removal."""
+    provider = _provider(mass, INSTANCE_A, linked=False)
+    book = _book()
+    book.metadata.collections = UniqueList([MediaItemCollection(title="Saga", sequence="2")])
+    db_id = await _sync(provider, book)
+
+    book.metadata.collections = UniqueList(corrected)
+    await _sync(provider, book)
+
+    assert (await mass.music.audiobooks.get_library_item(db_id)).metadata.collections == corrected
+    assert await _settled(mass, provider, book)
 
 
 @pytest.mark.parametrize("column", ["authors", "narrators"])
@@ -295,6 +302,77 @@ async def test_each_provider_replaces_only_its_own_links(mass: MusicAssistant) -
     assert await _settled(mass, provider_b, corrected_b)
 
 
+@pytest.mark.parametrize(
+    ("series_a", "stored"),
+    [
+        (
+            [MediaItemCollection(title="Saga", sequence="2")],
+            [MediaItemCollection(title="Saga", sequence="2")],
+        ),
+        ([], [MediaItemCollection(title="Other", sequence="4")]),
+    ],
+)
+async def test_second_provider_only_fills_a_missing_series(
+    mass: MusicAssistant, series_a: list[MediaItemCollection], stored: list[MediaItemCollection]
+) -> None:
+    """Series are shared by all providers of the book, so differing ones must settle."""
+    provider_a = _provider(mass, INSTANCE_A, linked=False)
+    provider_b = _provider(mass, INSTANCE_B, linked=False)
+    book_a = _book(instance_id=INSTANCE_A)
+    book_a.metadata.collections = UniqueList(series_a)
+    book_b = _book(instance_id=INSTANCE_B)
+    db_id = await _sync(provider_a, book_a)
+    # what the sync of the second provider does once it matched the book
+    await mass.music.audiobooks.update_item_in_library(db_id, book_b)
+
+    book_b.metadata.collections = UniqueList([MediaItemCollection(title="Other", sequence="4")])
+    await _sync(provider_b, book_b)
+    # an update for another reason than the series follows the same rule
+    await mass.music.audiobooks.update_item_in_library(db_id, book_b)
+    await _sync(provider_a, book_a)
+
+    assert (await mass.music.audiobooks.get_library_item(db_id)).metadata.collections == stored
+    assert await _settled(mass, provider_a, book_a)
+    assert await _settled(mass, provider_b, book_b)
+
+
+async def test_two_accounts_of_one_service_count_as_one_provider(mass: MusicAssistant) -> None:
+    """A book both accounts are linked to takes over corrections, whichever account syncs."""
+    accounts = [_provider(mass, instance_id, linked=False) for instance_id in ACCOUNTS]
+    # with both accounts loaded, a book of one of them is linked to the other as well
+    for account in accounts:
+        account.available = True
+        mass._providers[account.instance_id] = account
+    saga = MediaItemCollection(title="Saga", sequence="2")
+    universe = MediaItemCollection(title="Universe")
+
+    def _reported(
+        instance_id: str, author: str, collections: list[MediaItemCollection]
+    ) -> Audiobook:
+        book = _book(authors=[author], instance_id=instance_id)
+        book.item_id = "book"
+        book.provider_mappings = _mapping("book", instance_id)
+        book.metadata.collections = UniqueList(collections)
+        return book
+
+    db_id = await _sync(accounts[0], _reported(INSTANCE_A, "Jane Austin", []))
+    library_item = await mass.music.audiobooks.get_library_item(db_id)
+    assert {x.provider_instance for x in library_item.provider_mappings} == set(ACCOUNTS)
+    # the first sync of the second account marks the book as in its library
+    await _sync(accounts[1], _reported(INSTANCE_B, "Jane Austin", []))
+
+    for syncing, series in ((0, [saga, universe]), (1, [saga]), (0, [])):
+        await _sync(accounts[syncing], _reported(ACCOUNTS[syncing], "Jane Austen", series))
+
+        library_item = await mass.music.audiobooks.get_library_item(db_id)
+        assert library_item.metadata.collections == series
+        assert library_item.authors == ["Jane Austen"]
+        for account in accounts:
+            # the order of the series differs per request
+            again = _reported(account.instance_id, "Jane Austen", series[::-1])
+            assert await _settled(mass, account, again)
+
+
 async def test_plain_names_of_two_providers_do_not_take_turns(mass: MusicAssistant) -> None:
     """Plain names cannot be told apart per provider, so differing spellings must settle."""
     provider_a = _provider(mass, INSTANCE_A, linked=False)
@@ -341,75 +419,32 @@ async def test_one_id_for_both_roles_settles(mass: MusicAssistant) -> None:
 
 
 @pytest.mark.parametrize(
-    ("stored", "listed", "expected"),
-    [
-        ({"Emma": 1}, {"Austen": 1}, {"Austen": 1}),
-        ({"Austen": 1}, {"Austen": "2"}, {"Austen": "2"}),
-        ({"Austen": 1}, {}, {}),
-        (None, {"Austen": 1}, {"Austen": 1}),
-        # None: the provider does not know the series
-        ({"Austen": 1}, None, {"Austen": 1}),
-    ],
-    ids=["moved", "renumbered", "removed", "added", "unknown"],
-)
-async def test_changed_series_is_stored(
-    mass: MusicAssistant,
-    stored: dict[str, float | str] | None,
-    listed: dict[str, float | str] | None,
-    expected: dict[str, float | str],
-) -> None:
-    """A book whose series is all that changed is updated by the sync."""
-    provider = _provider(mass, INSTANCE_A, linked=False)
-    db_id = await _sync(provider, _book(series=stored))
-
-    changed = _book(series=listed)
-    await _sync(provider, changed)
-
-    assert await _stored_series(mass, db_id) == expected
-    assert await _settled(mass, provider, changed)
-
-
-async def test_series_of_two_providers_do_not_take_turns(mass: MusicAssistant) -> None:
-    """The series are not stored per provider, so differing ones must settle."""
-    provider_a = _provider(mass, INSTANCE_A, linked=False)
-    provider_b = _provider(mass, INSTANCE_B, linked=False)
-    book_a = _book(series={"Austen": 1}, instance_id=INSTANCE_A)
-    book_b = _book(series={"Jane Austen": 1}, instance_id=INSTANCE_B)
-    db_id = await _sync(provider_a, book_a)
-    await mass.music.audiobooks.update_item_in_library(db_id, book_b)
-
-    assert await _settled(mass, provider_a, book_a)
-    assert await _settled(mass, provider_b, book_b)
-
-
-@pytest.mark.parametrize(
     ("listed", "expected"),
     [
-        ([{"Austen": 1}], {"Austen": 1}),
-        ([{}], {}),
-        ([None], {"Emma": 1}),
-        ([{}, {"Austen": 1}], {"Austen": 1}),
+        pytest.param([["Austen"]], ["Austen"], id="moved"),
+        pytest.param([[]], [], id="removed"),
+        pytest.param([None], ["Emma"], id="unknown"),
+        pytest.param([[], ["Austen"]], ["Austen"], id="only the second provider has one"),
     ],
-    ids=["moved", "removed", "unknown", "only the second provider has one"],
 )
 async def test_metadata_refresh_replaces_the_series(
-    mass: MusicAssistant,
-    listed: list[dict[str, float | str] | None],
-    expected: dict[str, float | str],
+    mass: MusicAssistant, listed: list[list[str] | None], expected: list[str]
 ) -> None:
-    """A refresh used to add the new series next to the old one."""
-    instances = [INSTANCE_A, INSTANCE_B][: len(listed)]
-    books = {
-        instance: _book(series=series, instance_id=instance)
-        for instance, series in zip(instances, listed, strict=True)
-    }
-    db_id = await _sync(_provider(mass, INSTANCE_A, linked=False), _book(series={"Emma": 1}))
-    for instance in instances[1:]:
-        await mass.music.audiobooks.add_provider_mappings(db_id, books[instance].provider_mappings)
-
+    """A refresh stores the series the providers list now, not the old one next to it."""
+    books = {instance: _book(instance_id=instance) for instance in ACCOUNTS[: len(listed)]}
+    for book, titles in zip(books.values(), listed, strict=True):
+        book.metadata.collections = (
+            None if titles is None else UniqueList([MediaItemCollection(title=x) for x in titles])
+        )
+    stored = _book()
+    stored.metadata.collections = UniqueList([MediaItemCollection(title="Emma")])
+    db_id = await _sync(_provider(mass, INSTANCE_A, linked=False), stored)
+    for book in books.values():
+        await mass.music.audiobooks.add_provider_mappings(db_id, book.provider_mappings)
     enrichment = MetadataEnrichmentMixin()
     enrichment.logger = MagicMock()
     enrichment.mass = mass
+
     with (
         patch.object(
             mass,
@@ -428,4 +463,23 @@ async def test_metadata_refresh_replaces_the_series(
             await mass.music.audiobooks.get_library_item(db_id), force_refresh=True
         )
 
-    assert await _stored_series(mass, db_id) == expected
+    library_book = await mass.music.audiobooks.get_library_item(db_id)
+    assert [x.title for x in library_book.metadata.collections or []] == expected
+
+
+@pytest.mark.parametrize("duplicate_series", [[], [MediaItemCollection(title="Austen")]])
+async def test_merging_a_duplicate_keeps_the_series(
+    mass: MusicAssistant, duplicate_series: list[MediaItemCollection]
+) -> None:
+    """The book that stays keeps its own series."""
+    book = _book()
+    book.metadata.collections = UniqueList([MediaItemCollection(title="Emma")])
+    duplicate = _book(instance_id=INSTANCE_B)
+    duplicate.name = "Emma (unabridged)"
+    duplicate.metadata.collections = UniqueList(duplicate_series)
+    db_book = await mass.music.audiobooks.add_item_to_library(book)
+    db_duplicate = await mass.music.audiobooks.add_item_to_library(duplicate)
+
+    merged = await mass.music.audiobooks.merge_library_items(db_book.item_id, db_duplicate.item_id)
+
+    assert merged.metadata.collections == book.metadata.collections

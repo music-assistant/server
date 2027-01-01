@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Music Assistant - Error</title>
-    <link rel="stylesheet" href="resources/common.css">
+    <link rel="stylesheet" href="{ROOT}resources/common.css">
     <style>
         body {
             min-height: 100vh;
@@ -96,6 +96,8 @@
             transition: all 0.2s ease;
             letter-spacing: 0.3px;
             text-decoration: none;
+            max-width: 100%;
+            overflow-wrap: anywhere;
         }
 
         .btn-primary {
@@ -125,7 +127,7 @@
     <div class="error-container">
         <div class="logo">
             <div class="logo-icon">
-                <img src="logo.png" alt="Music Assistant">
+                <img src="{ROOT}logo.png" alt="Music Assistant">
             </div>
             <h1>Music Assistant</h1>
         </div>
@@ -136,10 +138,10 @@
             </svg>
         </div>
 
-        <h2 class="error-title" id="errorTitle">Access Denied</h2>
-        <p class="error-message" id="errorMessage">{{ERROR_MESSAGE}}</p>
+        <h2 class="error-title" id="errorTitle">{TITLE}</h2>
+        <p class="error-message" id="errorMessage">{MESSAGE}</p>
 
-        <a href="/" class="btn btn-primary">Go to Home</a>
+        <a href="{BACK_URL}" class="btn btn-primary">{BACK_LABEL}</a>
 
         <p class="help-text">
             If you believe this is an error, please contact your administrator.

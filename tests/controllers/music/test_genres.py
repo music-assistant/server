@@ -59,6 +59,7 @@ from music_assistant.constants import (
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.music.media.genres import GenreController
+from music_assistant.helpers.api import run_api_command
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from tests.controllers.music.helpers import png_base64
@@ -3018,6 +3019,23 @@ class TestGlobalGenreExclusion:
         row = await mass.music.database.get_row(DB_TABLE_GENRES, {"item_id": genre_id})
         assert row is not None
         assert row["is_excluded"] == 1
+
+    async def test_the_remove_command_deletes_a_genre_for_an_admin(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A genre belongs to no music source, so no source stands in the way of removing it."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("GblExclCommand"))
+        assert genre.provider_mappings == set()
+        admin = User(user_id="admin", username="admin", role=UserRole.ADMIN)
+
+        with patch(
+            "music_assistant.controllers.music.controller.get_current_user", return_value=admin
+        ):
+            command = mass.command_handlers["music/genres/remove"]
+            await run_api_command(mass, command, {"item_id": genre.item_id})
+
+        with pytest.raises(MediaNotFoundError):
+            await genre_ctrl.get_library_item(genre.item_id)
 
     async def test_get_exclusions_lists_deleted_genre(
         self, mass: MusicAssistant, genre_ctrl: GenreController

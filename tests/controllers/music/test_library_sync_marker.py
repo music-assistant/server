@@ -7,9 +7,10 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, PropertyMock, patch
 
 import pytest
+from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InvalidDataError, RetriesExhausted
 
@@ -19,6 +20,7 @@ from music_assistant.models.music_provider import (
     MusicProvider,
     NothingToSync,
 )
+from tests.common import set_music_source_access
 
 MARKER = "10|abc"
 STATE_KEY = "library_sync_state.track"
@@ -95,6 +97,65 @@ async def test_album_tracks_setting_is_part_of_the_album_marker(
                 await provider.sync_library(MediaType.ALBUM)
         else:
             await provider.sync_library(MediaType.ALBUM)
+    assert run_sync.await_count == (0 if skipped else 1)
+
+
+@pytest.mark.parametrize(
+    ("media_type", "likes", "skipped"),
+    [(MediaType.TRACK, True, False), (MediaType.TRACK, False, True), (MediaType.ALBUM, True, True)],
+)
+async def test_likes_are_part_of_the_track_marker(
+    media_type: MediaType, likes: bool, skipped: bool
+) -> None:
+    """A source whose library tracks are its likes runs its track sync once after the change."""
+    stored_marker = f"{MARKER}|True" if media_type == MediaType.ALBUM else MARKER
+    provider, cache_set = _provider(MARKER, {"marker": stored_marker, "full_sync_at": time.time()})
+    provider.library_sync_album_tracks_enabled = Mock(  # type: ignore[method-assign]
+        return_value=True
+    )
+    set_music_source_access(provider.mass, {"test--1": None})
+    with (
+        patch.object(
+            MarkerProvider,
+            "library_tracks_are_likes",
+            new_callable=PropertyMock,
+            return_value=likes,
+        ),
+        _patched() as run_sync,
+    ):
+        if skipped:
+            with pytest.raises(NothingToSync):
+                await provider.sync_library(media_type)
+        else:
+            await provider.sync_library(media_type)
+            # the next scheduled run finds the marker with the suffix and is skipped again
+            assert cache_set.call_args.kwargs["data"]["marker"] == f"{MARKER}|likes:"
+    assert run_sync.await_count == (0 if skipped else 1)
+
+
+@pytest.mark.parametrize(("owner", "skipped"), [("user-a", True), ("user-b", False), (None, False)])
+async def test_the_owner_of_a_library_of_likes_is_part_of_the_track_marker(
+    owner: str | None, skipped: bool
+) -> None:
+    """A source whose likes go to another user now runs its track sync once after the change."""
+    provider, cache_set = _provider(
+        MARKER, {"marker": f"{MARKER}|likes:user-a", "full_sync_at": time.time()}
+    )
+    set_music_source_access(
+        provider.mass, {"test--1": ProviderAccess(owner=owner) if owner else None}
+    )
+    with (
+        patch.object(
+            MarkerProvider, "library_tracks_are_likes", new_callable=PropertyMock, return_value=True
+        ),
+        _patched() as run_sync,
+    ):
+        if skipped:
+            with pytest.raises(NothingToSync):
+                await provider.sync_library(MediaType.TRACK)
+        else:
+            await provider.sync_library(MediaType.TRACK)
+            assert cache_set.call_args.kwargs["data"]["marker"] == f"{MARKER}|likes:{owner or ''}"
     assert run_sync.await_count == (0 if skipped else 1)
 
 

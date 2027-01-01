@@ -35,13 +35,14 @@ from music_assistant.constants import CONF_LOG_LEVEL, DEFAULT_PROVIDER_CONFIG_EN
 from music_assistant.models.provider import Provider
 from music_assistant.models.setup_flow import SetupFlowContext, SetupSession
 from music_assistant.providers.lifx_entertainment import bridge as bridge_module
+from music_assistant.providers.lifx_entertainment import discovery as discovery_module
 from music_assistant.providers.lifx_entertainment import provider as provider_module
 from music_assistant.providers.lifx_entertainment import setup_flow
 from music_assistant.providers.lifx_entertainment.constants import (
     CONF_BRIGHTNESS,
-    CONF_BROADCAST,
     CONF_COLOR_MODE,
     CONF_DEVICES,
+    CONF_EXTRA_HOSTS,
     CONF_GROUPING,
     CONF_LIGHT_LATENCY_MS,
     CONF_LIGHTS,
@@ -136,10 +137,16 @@ def _make_mass(sendspin_server: SendspinServer, setup_data: dict[str, Any]) -> M
     mass.loop = asyncio.get_running_loop()
     mass.create_task = lambda coro, *_args, **_kwargs: asyncio.ensure_future(coro)
     mass.config = _ConfigStore(setup_data)
+    _keep_search_on_localhost(mass)
     sendspin = MagicMock()
     sendspin.server_api = sendspin_server
     mass.get_provider.side_effect = lambda domain: sendspin if domain == "sendspin" else None
     return mass
+
+
+def _keep_search_on_localhost(mass: MagicMock) -> None:
+    """Keep the broadcasts of a search off the network of the test machine."""
+    mass.streams.get_source_ips = AsyncMock(return_value=["127.0.0.1"])
 
 
 def _manifest() -> ProviderManifest:
@@ -199,10 +206,9 @@ async def test_provider_streams_music_to_the_lights(
 ) -> None:
     """Load the provider, play audio through the Sendspin roles and check the lights."""
     monkeypatch.setattr(bridge_module, "_STOP_DEBOUNCE_S", 0.1)
-    monkeypatch.setattr(provider_module, "DISCOVERY_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(discovery_module, "DISCOVERY_TIMEOUT_S", 0.3)
     setup_data = {
-        # discovery stays on localhost: nothing answers there, the stored addresses are used
-        CONF_BROADCAST: "127.0.0.1",
+        # nothing answers the search, the stored addresses are used
         CONF_GROUPING: "group",
         CONF_DEVICES: json.dumps(
             [
@@ -268,10 +274,14 @@ async def test_setup_flow_discovers_and_stores_lights(
     monkeypatch: pytest.MonkeyPatch, strip: FakeLifxDevice
 ) -> None:
     """Drive the setup flow through Music Assistant's real SetupSession."""
-    monkeypatch.setattr(setup_flow, "discover_devices", partial(discover_devices, port=strip.port))
+    monkeypatch.setattr(
+        discovery_module, "discover_devices", partial(discover_devices, port=strip.port)
+    )
     finish = AsyncMock(return_value={"instance_id": _INSTANCE_ID})
+    mass = MagicMock()
+    _keep_search_on_localhost(mass)
     session = SetupSession(
-        MagicMock(),
+        mass,
         "flow-1",
         SetupFlowContext(kind="setup", reason="user", domain="lifx_entertainment"),
         finish,
@@ -279,7 +289,7 @@ async def test_setup_flow_discovers_and_stores_lights(
     flow = asyncio.create_task(setup_flow.run_setup(session))
     try:
         await _wait_for(lambda: _form(session, "user"))
-        assert session.handle_submit({CONF_BROADCAST: "127.0.0.1"}) is None
+        assert session.handle_submit({CONF_EXTRA_HOSTS: "127.0.0.1"}) is None
 
         await _wait_for(lambda: _form(session, "select_lights"))
         step = session.current_step
@@ -298,14 +308,14 @@ async def test_setup_flow_discovers_and_stores_lights(
     assert finish.await_args is not None
     values = finish.await_args.args[1]
     assert values[CONF_GROUPING] == "light"
-    assert values[CONF_BROADCAST] == "127.0.0.1"
+    assert values[CONF_EXTRA_HOSTS] == "127.0.0.1"
     devices = setup_flow.parse_devices(values[CONF_DEVICES])
     assert [(d.serial, d.port, d.zone_count) for d in devices] == [(strip.serial, strip.port, 16)]
 
 
 async def test_setup_flow_reports_no_lights(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty discovery loops back to the first form with an error."""
-    monkeypatch.setattr(setup_flow, "discover_devices", AsyncMock(return_value=[]))
+    monkeypatch.setattr(setup_flow, "discover_lights", AsyncMock(return_value=[]))
     session = SetupSession(
         MagicMock(),
         "flow-2",

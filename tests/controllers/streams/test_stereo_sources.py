@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,6 +12,9 @@ from music_assistant.constants import CONF_OUTPUT_CHANNELS, CONF_STEREO_SOURCES
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stereo_source_filter
 from tests.controllers.streams.test_stream_channel_count import WIDE
 from tests.controllers.streams.test_stream_channel_count import _Rig as _ChannelCountRig
+
+if TYPE_CHECKING:
+    from music_assistant.helpers.dsp import ComplexFilter
 
 
 class _Rig(_ChannelCountRig):
@@ -46,7 +50,7 @@ def test_the_layout_and_the_placement_follow_the_same_output(rig: _Rig) -> None:
     item = rig.queue_item(native, MediaType.TRACK)
     player_id = native.player.player_id
 
-    def _played() -> tuple[int, str | None]:
+    def _played() -> tuple[int, ComplexFilter | None]:
         channels = rig.audio.queue_item_channel_count(item)
         return channels, rig.audio._stereo_source_filter(player_id, 2, channels)
 

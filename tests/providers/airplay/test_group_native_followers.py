@@ -29,6 +29,7 @@ from tests.providers.airplay.test_group_leader_loss import (
 )
 from tests.providers.airplay.test_lifecycle import _announce, _player_of, _service
 from tests.scenarios.test_grouping import GROUPING
+from tests.scenarios.test_member_left_by_itself import _leave_at_the_device
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Iterable
@@ -347,6 +348,35 @@ async def test_a_follower_gets_a_moment_to_offer_airplay_again_once_it_is_free(
         assert "Removing Player B from group Group Z: it can not be grouped with Player R" in (
             caplog.text
         )
+    await _stop(scenario, group.player)
+
+
+@pytest.mark.parametrize("offers_airplay", [True, False])
+async def test_a_follower_that_is_taken_out_at_the_device_stays_out(
+    scenario: Scenario, provider: AirPlayProvider, offers_airplay: bool
+) -> None:
+    """
+    A follower that the user takes out in the app of its brand is no member any more.
+
+    :param offers_airplay: Whether it offers AirPlay while it follows natively, which a LinkPlay
+        speaker does not.
+    """
+    group = await _play_group(scenario, provider)
+    process = _cli(group.r)
+    await _airplay(scenario, provider, "B")
+    if not offers_airplay:
+        service = _service("Player B", f"00:11:22:33:44:{ord('B')}", f"192.168.1.{ord('B')}")
+        await _announce(scenario, provider, service, ServiceStateChange.Removed)
+
+    await _leave_at_the_device(
+        scenario, scenario.protocol("RINCON_A"), scenario.protocol("RINCON_B")
+    )
+
+    assert _members(scenario, group.player) == ["Player A", "Player R"]
+    assert _tracked(group) == [_player_of(x).player_id for x in (group.a, group.r)]
+    assert _player(scenario, "B").active_group is None
+    assert scenario.timeline == []
+    assert _cli(group.r) is process
     await _stop(scenario, group.player)
 
 

@@ -47,7 +47,7 @@ CONF_SPOTIFY_NORMALIZATION = "spotify_normalization"
 CONF_PLAYING_ELSEWHERE = "playing_elsewhere"
 PLAYING_ELSEWHERE_TAKE_OVER = "take_over"
 PLAYING_ELSEWHERE_LEAVE_PLAYING = "leave_playing"
-# seconds a playback start waits for Spotify to say where the account plays
+# seconds Spotify is given to say where the account plays
 PLAYING_ELSEWHERE_TIMEOUT = 2
 # The playback session registers under this name, so it shows up as a device in
 # the user's Spotify apps for as long as Music Assistant is playing. Deliberately
@@ -80,8 +80,8 @@ CREDENTIALS_FILE = "credentials.json"
 GLOBAL_SEARCH_TIMEOUT = 4
 # results per media type a search goes deep on the global session (every search without a
 # custom Client ID, and the playlist search with one): each page of 10 is a request on the
-# budget all installs without their own Client ID share (1 per 2 seconds), and it keeps the
-# playlist search within GLOBAL_SEARCH_TIMEOUT
+# budget all installs without their own Client ID share (1 per 2 seconds in the long run), and
+# it keeps the playlist search within GLOBAL_SEARCH_TIMEOUT
 GLOBAL_SEARCH_LIMIT = 20
 # a podcast's episode list is kept until the podcast goes unused this long, and kept current
 # from the first page of its listing
@@ -127,3 +127,9 @@ CACHE_KEY_LIKED_SONG_ORIGINALS = "liked_song_originals"
 
 # Item types requested from a playlist, so episodes come back as episode objects
 PLAYLIST_ITEM_TYPES = "track,episode"
+
+# Most items Spotify returns per request for a playlist
+PLAYLIST_PAGE_SIZE = 50
+
+# Most items Spotify accepts per request to remove them from a playlist
+PLAYLIST_REMOVE_LIMIT = 100

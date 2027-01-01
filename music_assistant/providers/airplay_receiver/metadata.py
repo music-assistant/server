@@ -305,6 +305,12 @@ class MetadataReader:
                 self.on_metadata({"play_state": "stopped"})
             return
 
+        # The client's session begins or ends; it stays open during a pause
+        if item_type == "ssnc" and code in ("pbeg", "pend"):
+            if self.on_metadata:
+                self.on_metadata({"client_connected": code == "pbeg"})
+            return
+
         # A flush stops the audio: the client paused, or it seeks and resumes right away
         if item_type == "ssnc" and code == "pfls":
             if self.on_metadata:

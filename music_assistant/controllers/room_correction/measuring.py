@@ -207,7 +207,7 @@ class Measuring(PlayerControl):
             raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
         if not self._capture_connected:
             raise api_error(ActionUnavailable, ErrorCode.NO_CAPTURE)
-        self._require_alone()
+        self._require_playable()
         self._start(self._run_spot if self._phone_checked else self._run_phone_check)
 
     def set_volume(self, volume: int) -> None:
@@ -249,7 +249,7 @@ class Measuring(PlayerControl):
             raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
         if not self._capture_connected:
             raise api_error(ActionUnavailable, ErrorCode.NO_CAPTURE)
-        self._require_alone()
+        self._require_playable()
         self.issues = []
         self.live_level = None
         self._level_stop = asyncio.Event()

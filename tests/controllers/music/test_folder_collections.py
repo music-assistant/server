@@ -332,6 +332,22 @@ async def test_merged_playlists_keep_the_folders_of_both_accounts(mass: MusicAss
     }
 
 
+async def test_second_account_adds_its_folder_but_keeps_the_series(mass: MusicAssistant) -> None:
+    """The series is shared by all accounts of the book, a folder belongs to one."""
+    saga = MediaItemCollection(title="Saga", sequence=1)
+    book = await mass.music.audiobooks.add_item_to_library(
+        _item(Audiobook, "Book A", [saga, _folder("Mine")])
+    )
+    theirs = _folder("Theirs", account=ACCOUNT_B)
+    update = _item(Audiobook, "Book B", [MediaItemCollection(title="Other"), theirs], (ACCOUNT_B,))
+
+    for _ in range(2):
+        await mass.music.audiobooks.update_item_in_library(book.item_id, update)
+
+    stored = (await mass.music.audiobooks.get_library_item(book.item_id)).metadata.collections
+    assert set(stored or []) == {saga, _folder("Mine"), theirs}
+
+
 async def test_audiobook_folders_next_to_a_series(mass: MusicAssistant) -> None:
     """A folder and a series of the same name stay apart, also with nested folders."""
     for name, collections, duration, played in (

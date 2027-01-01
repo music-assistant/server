@@ -16,6 +16,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackMethod
 from music_assistant.models.player_protocol import PlayableFormat, playable_formats_for
 from music_assistant.providers.sendspin import playback
+from music_assistant.providers.sendspin.multi_channel import SpeakerOutput
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin.test_playback_quality import ALL_CODECS
@@ -70,7 +71,7 @@ def _member(
     audio = cast("Any", player.mass.streams.audio)
     audio.get_output_channels = MagicMock(return_value=output_channels)
     provider = cast("MagicMock", player.provider)
-    provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    provider.speaker_output.side_effect = SpeakerOutput
     player.playback_session = SendspinPlaybackSession(player)
     return player, role
 
@@ -93,6 +94,7 @@ def _group(*members: SendspinPlayer) -> SendspinPlayer:
     for member in members:
         cast("Any", member.api.group).clients = clients
         cast("MagicMock", member.provider).get_protocol = by_id.get
+        cast("MagicMock", member.provider).layout_owner = by_id.get
     return members[0]
 
 
@@ -157,7 +159,7 @@ def test_a_speaker_of_a_multi_channel_player_has_no_layout() -> None:
     """A speaker that plays the channels of a multi-channel player is streamed as that asks."""
     player, _ = _member(LAYOUT_CLIENT, "5.1")
     provider = cast("MagicMock", player.provider)
-    provider.speaker_output.side_effect = lambda _client_id: ("multi-channel-player", None, False)
+    provider.speaker_output.side_effect = lambda _client_id: SpeakerOutput("multi-channel-player")
 
     assert player.layout_channel_count() is None
 

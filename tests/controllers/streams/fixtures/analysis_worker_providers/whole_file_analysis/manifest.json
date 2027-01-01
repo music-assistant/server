@@ -1,0 +1,9 @@
+{
+  "type": "audio_analysis",
+  "domain": "whole_file_analysis",
+  "name": "Whole file analysis",
+  "description": "Analysis provider that does not take the analysis audio, for the boot test of the analysis worker.",
+  "codeowners": ["@music-assistant"],
+  "multi_instance": false,
+  "builtin": false
+}

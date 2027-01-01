@@ -9,45 +9,10 @@ from music_assistant_models.enums import ConfigEntryType
 from music_assistant.constants import (
     CONF_BIND_IP,
     CONF_BIND_PORT,
-    CONF_ENTRY_ZEROCONF_INTERFACES,
     CONF_LOG_LEVEL,
     CONF_PUBLISH_IP,
-    CONF_ZEROCONF_INTERFACES,
 )
-from music_assistant.controllers.discovery import DiscoveryController
-from music_assistant.controllers.players import PlayerController
 from music_assistant.models.core_controller import CoreController
-
-
-class TestRequiresReload:
-    """Tests to verify requires_reload is set correctly on config entries."""
-
-    @pytest.mark.asyncio
-    async def test_discovery_entries_do_not_reload(self, mock_mass: MockMass) -> None:
-        """
-        Test that no discovery controller entry has requires_reload=True.
-
-        Its zeroconf instance lives for the whole server run and is held by providers and the
-        shared http sessions, so a change must apply on the next restart instead of a reload.
-        """
-        entries = await DiscoveryController(mock_mass).get_config_entries()
-
-        assert CONF_ENTRY_ZEROCONF_INTERFACES in entries
-        assert not any(entry.requires_reload for entry in entries)
-
-    @pytest.mark.asyncio
-    async def test_zeroconf_interfaces_entry_lives_on_discovery_controller(
-        self, mock_mass: MockMass
-    ) -> None:
-        """Test that zeroconf interface selection belongs to the discovery controller."""
-        discovery_controller = DiscoveryController(mock_mass)
-        player_controller = PlayerController(mock_mass)  # type: ignore[arg-type]
-
-        discovery_entries = await discovery_controller.get_config_entries()
-        player_entries = await player_controller.get_config_entries()
-
-        assert any(entry.key == CONF_ZEROCONF_INTERFACES for entry in discovery_entries)
-        assert all(entry.key != CONF_ZEROCONF_INTERFACES for entry in player_entries)
 
 
 class TestStreamsControllerConfigEntries:
@@ -95,12 +60,11 @@ class TestWebserverControllerConfigEntries:
         # These keys should have requires_reload=False (read dynamically)
         entries_not_requiring_reload = {
             "base_url",
-            "auth_allow_self_registration",
         }
 
         # This test documents the expected behavior
         assert len(entries_requiring_reload) == 5
-        assert len(entries_not_requiring_reload) == 2
+        assert len(entries_not_requiring_reload) == 1
 
 
 class MockMass:

@@ -28,6 +28,7 @@ from music_assistant.controllers.streams.file_stream import (
 )
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import (
     DITHER,
     HEADER_SIZE,
@@ -299,8 +300,7 @@ async def test_a_file_is_the_stream_of_a_plain_playthrough(rig: CrossfadeQueueRi
     """A track that is fetched in one go as a file is the stream a player gets without files."""
     stream_rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
     await stream_rig.decode()
-    stream_rig.player.fetches_files = False
-    stream_rig.player.requires_content_length = False
+    stream_rig.player.playback_quirks = set()
 
     for item_id in ("a", "b"):
         _, stream = await stream_rig.fetch(item_id)
@@ -377,7 +377,7 @@ async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(
     first = await StreamsController.serve_queue_item_stream(rig.ctrl, request)
     # a protocol that needs complete files renders the file from here on, as the new leader
     # of a group does
-    rig.player.requires_complete_files = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     rig.player.supported_features = set()
 
     resp, body = await rig.fetch("a")

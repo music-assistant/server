@@ -196,6 +196,25 @@ class WebsocketClientHandler:
             user.username if user else "unknown",
         )
 
+    def is_own_private_player(self, object_id: str | None) -> bool:
+        """
+        Return whether the object is the private client player bound to this connection.
+
+        Binding can happen before the sendspin player attaches, so its player is looked up
+        whenever an event arrives, and the last one found is kept so the owner still
+        receives its player's removal event. A bound player that is not private, such as a
+        shared speaker, never counts, so it stays filtered.
+
+        :param object_id: The id of the player an event is about (a queue event is about the
+            player of the queue), or the event's object id; None for an event without one.
+        """
+        if object_id is None or self._sendspin_player_id is None:
+            return False
+        protocol = self.mass.players.get_protocol(self._sendspin_player_id)
+        if protocol is not None and protocol.private and protocol.player is not None:
+            self._own_player_id = protocol.player.player_id
+        return object_id == self._own_player_id
+
     async def disconnect(self) -> None:
         """Disconnect client and wait for its writer to finish."""
         self.cancel()
@@ -589,25 +608,6 @@ class WebsocketClientHandler:
             # The token authentication happens in _handle_auth_command
             self._logger.debug("Ingress connection without a signed-in user, expecting token auth")
 
-    def _is_own_private_player(self, object_id: str | None) -> bool:
-        """
-        Return whether the object is the private client player bound to this connection.
-
-        Binding can happen before the sendspin player attaches, so its player is looked up
-        whenever an event arrives, and the last one found is kept so the owner still
-        receives its player's removal event. A bound player that is not private, such as a
-        shared speaker, never counts, so it stays filtered.
-
-        :param object_id: The id of the player an event is about (a queue event is about the
-            player of the queue), or the event's object id; None for an event without one.
-        """
-        if object_id is None or self._sendspin_player_id is None:
-            return False
-        protocol = self.mass.players.get_protocol(self._sendspin_player_id)
-        if protocol is not None and protocol.private and protocol.player is not None:
-            self._own_player_id = protocol.player.player_id
-        return object_id == self._own_player_id
-
     def _subscribe_to_events(self) -> None:
         """Subscribe to Mass events and forward them to the client."""
         if self._events_unsub_callback is not None:
@@ -634,7 +634,7 @@ class WebsocketClientHandler:
             # Latch the bound player's private status on every event, before applying the
             # filter: the user may be unrestricted now and restricted later, and the flag
             # must already be set so the owner still receives the player's removal event.
-            own_private_player = self._is_own_private_player(object_id)
+            own_private_player = self.is_own_private_player(object_id)
             # filter events for objects the user has no access to
             player_filter = player_access_filter(self._authenticated_user)
             if (

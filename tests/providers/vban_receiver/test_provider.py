@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from inspect import signature
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import CONF_ALLOW_AUDIO_ANALYSIS
 from music_assistant.providers.vban_receiver.provider import VBANReceiverProvider
+from music_assistant.providers.vban_receiver.vban import AsyncVBANClientMod
 
 
 async def _provider(values: dict[str, Any]) -> VBANReceiverProvider:
@@ -41,3 +43,16 @@ async def test_a_disabled_switch_keeps_analysis_off_the_input() -> None:
     """An input that should not be listened to, such as a microphone, is not offered for analysis."""
     provider = await _provider({CONF_ALLOW_AUDIO_ANALYSIS: False})
     assert [s.allow_audio_analysis for s in await provider.get_audio_sources()] == [False]
+
+
+async def test_the_sender_can_be_on_any_network() -> None:
+    """Audio is received on every network, whatever network is picked for the players."""
+    provider = await _provider({})
+    receiver = MagicMock(register_device=AsyncMock(), listen=AsyncMock())
+    with patch(
+        "music_assistant.providers.vban_receiver.provider.AsyncVBANClientMod", return_value=receiver
+    ):
+        await provider.handle_async_init()
+
+    receiver.listen.assert_awaited_once_with(port=6980, controller=provider)
+    assert signature(AsyncVBANClientMod.listen).parameters["address"].default == "0.0.0.0"

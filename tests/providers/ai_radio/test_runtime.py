@@ -9,11 +9,16 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import ProviderFeature, ProviderType
-from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
+from music_assistant_models.enums import ImageType, ProviderFeature, ProviderType
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    MusicAssistantError,
+    ResourceTemporarilyUnavailable,
+)
+from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.helpers.datetime import now as host_now
 from music_assistant.models.plugin import AIEngine, PluginProvider, TTSEngine
@@ -27,8 +32,9 @@ from music_assistant.providers.ai_radio.constants import (
     CONF_WEATHER_PROVIDER,
     TTS_PRONUNCIATION_INSTRUCTIONS,
 )
-from music_assistant.providers.ai_radio.models import PlannedSection, Slot
+from music_assistant.providers.ai_radio.models import DJQueueState, PlannedSection, Slot
 from music_assistant.providers.ai_radio.runtime import AIRadioRuntimeMixin
+from tests.common import use_ai_controller
 
 from .events import ProviderEventRecorder
 
@@ -52,6 +58,8 @@ class DummyRuntime(ProviderEventRecorder, AIRadioRuntimeMixin):
         """Initialize minimal state for runtime tests."""
         self.logger = logging.getLogger("tests.ai_radio.runtime")
         self._sections: dict[str, dict[str, Any]] = {}
+        self._stations: dict[str, dict[str, Any]] = {}
+        self._dj_queues: dict[str, DJQueueState] = {}
         self.config = cast("Any", StubConfig())
         self.instance_id = "ai_radio_test"
         self.domain = "ai_radio"
@@ -125,6 +133,7 @@ def _create_engine_mass(feature: ProviderFeature, *providers: Any, **attrs: Any)
             return list(providers) if requested == feature else []
 
     mass = DummyMass()
+    use_ai_controller(mass)
     for key, value in attrs.items():
         setattr(mass, key, value)
     return mass
@@ -556,14 +565,14 @@ def test_plan_sections_ignores_invalid_optional_chance() -> None:
     assert planned == []
 
 
-async def test_generate_text_wraps_not_connected_error() -> None:
-    """Raise an actionable MusicAssistantError when the AI engine is disconnected."""
+async def test_generate_text_passes_on_the_error_of_a_failed_engine() -> None:
+    """An engine that fails fails the section, without the error text of the engine."""
 
     class NotConnected(Exception):
-        """Match hass_client NotConnected exception name."""
+        """An error of the library an engine uses, no MusicAssistantError."""
 
     plugin = _create_ai_plugin("hass_1", "ai_task.default")
-    plugin.ai_query = AsyncMock(side_effect=NotConnected)
+    plugin.ai_query = AsyncMock(side_effect=NotConnected("secret"))
     runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.default"})
     _set_runtime_mass(
         runtime,
@@ -572,14 +581,14 @@ async def test_generate_text_wraps_not_connected_error() -> None:
         ),
     )
 
-    with pytest.raises(MusicAssistantError) as error:
+    with pytest.raises(ResourceTemporarilyUnavailable) as error:
         await runtime._generate_text(
             instructions="test",
             prompt="test prompt",
             web_mode="disabled",
         )
-    assert "not connected" in str(error.value).lower()
-    assert "hass_1/ai_task.default" in str(error.value)
+    assert error.value.translation_key == "text_engine_failed"
+    assert "secret" not in str(error.value)
 
 
 async def test_generate_text_fails_the_section_when_the_engine_stalls(
@@ -608,28 +617,28 @@ async def test_generate_text_fails_the_section_when_the_engine_stalls(
             prompt="test prompt",
             web_mode="disabled",
         )
-    assert "did not respond within" in str(error.value)
+    assert error.value.translation_key == "text_engine_timeout"
 
 
-async def test_generate_text_reports_an_engine_side_timeout_as_a_query_failure() -> None:
-    """A timeout raised by the engine itself is reported as a query failure, not our cap."""
-    plugin = _create_ai_plugin("hass_1", "ai_task.default")
-    plugin.ai_query = AsyncMock(side_effect=TimeoutError)
-    runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.default"})
+async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() -> None:
+    """The configured engine is asked, with the deadline of a clip and not in the background."""
+    plugin = _create_ai_plugin("hass_1", "ai_task.default", "ai_task.other")
+    runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.other"})
+    query = AsyncMock(return_value="section text")
     _set_runtime_mass(
         runtime,
         _create_engine_mass(
-            ProviderFeature.AI_QUERY, plugin, metadata=SimpleNamespace(locale="en_US")
+            ProviderFeature.AI_QUERY,
+            plugin,
+            metadata=SimpleNamespace(locale="en_US"),
+            ai=SimpleNamespace(query_text_engine=query),
         ),
     )
 
-    with pytest.raises(MusicAssistantError) as error:
-        await runtime._generate_text(
-            instructions="test",
-            prompt="test prompt",
-            web_mode="disabled",
-        )
-    assert "query failed: TimeoutError" in str(error.value)
+    await runtime._generate_text(instructions="test", prompt="prompt", web_mode="disabled")
+
+    _, engine = plugin.get_ai_engines.return_value
+    query.assert_awaited_once_with(ANY, timeout=180, engine=engine)
 
 
 async def test_generate_text_asks_for_the_system_locale_language() -> None:
@@ -1170,6 +1179,61 @@ def test_clip_item_carries_host_id() -> None:
 
     assert item.extra_attributes[ATTR_HOST_ID] == "rick"
     assert item.extra_attributes[ATTR_SESSION_ID] == "sess"
+
+
+def _transition_section() -> PlannedSection:
+    """Create a planned song transition clip."""
+    return PlannedSection(
+        order=0,
+        clip_id="sess_000",
+        section_id="Song_Transition",
+        section_name="Song Transition",
+        when="between_songs",
+        insert_at_index=1,
+        prompt="p",
+        max_chars=0,
+        web_search_mode="disabled",
+    )
+
+
+def test_clip_item_shows_the_picture_of_the_show_on_its_queue() -> None:
+    """A clip shows the uploaded picture of the show playing on its queue, read as it is now."""
+    runtime = DummyRuntime()
+    uploaded = MediaItemImage(
+        type=ImageType.THUMB,
+        path="custom_images/ai_radio.station_a.abc.png",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    # the DJ plans a show's clips with a program that names no station
+    program = {"id": "", "host_id": "rick"}
+    runtime._dj_queues = {
+        "queue-1": DJQueueState("queue-1", "rick", "sess", station_id="station_a")
+    }
+    runtime._stations = {"station_a": {"id": "station_a", "image": uploaded.to_dict()}}
+
+    item = runtime._section_to_clip_item("queue-1", "sess", program, _transition_section())
+
+    assert item.media_item is not None
+    assert item.media_item.metadata.images == [uploaded]
+
+
+def test_clip_item_without_a_station_picture_shows_the_ai_radio_cover() -> None:
+    """A clip of a show without an upload, or of a plain queue DJ, shows the AI Radio cover."""
+    runtime = DummyRuntime()
+    runtime._stations = {"station_a": {"id": "station_a"}}
+    runtime._dj_queues = {
+        "queue-1": DJQueueState("queue-1", "rick", "sess", station_id="station_a"),
+        "queue-2": DJQueueState("queue-2", "rick", "sess"),
+    }
+    program = {"id": "", "host_id": "rick"}
+
+    for queue_id in ("queue-1", "queue-2"):
+        item = runtime._section_to_clip_item(queue_id, "sess", program, _transition_section())
+        assert item.media_item is not None
+        images = item.media_item.metadata.images
+        assert images is not None
+        assert images[0].path.endswith("air.png")
 
 
 def test_clip_item_carries_weather_required_flag() -> None:
