@@ -129,6 +129,11 @@ class SnapcastMAStream:
         return self._filter_settings_owner
 
     @property
+    def has_control_script(self) -> bool:
+        """Return whether Snapcast clients can control the queue through this stream."""
+        return self._use_cntrl_script
+
+    @property
     def stream_id(self) -> str | None:
         """Return the Snapcast stream identifier, if registered."""
         if self.snap_stream:
@@ -345,6 +350,11 @@ class SnapcastMAStream:
             )
             curr_task.cancel()
             await asyncio.gather(curr_task, return_exceptions=True)
+
+    async def wait_until_idle(self) -> None:
+        """Wait until the current run has ended. Cancelling the wait leaves the run alone."""
+        if self._streamer_task:
+            await asyncio.wait({self._streamer_task})
 
     async def _streamer_task_impl(self) -> None:
         """

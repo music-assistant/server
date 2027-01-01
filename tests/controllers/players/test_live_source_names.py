@@ -613,7 +613,7 @@ async def test_an_input_of_another_player_needs_access_to_that_player(
     protocol._attr_source_list = [LINE_IN_OF_LIVING_ROOM]
     home.refresh()
     home.controller._handle_select_source = AsyncMock()  # type: ignore[method-assign]
-    drop_pending_step = home.mass.player_queues._drop_pending_step
+    in_place_of_step = home.mass.player_queues._in_place_of_step
 
     with as_user(player_filter):
         if allowed:
@@ -628,7 +628,7 @@ async def test_an_input_of_another_player_needs_access_to_that_player(
         )
     else:
         home.controller._handle_select_source.assert_not_awaited()
-        drop_pending_step.assert_not_called()
+        in_place_of_step.assert_not_called()
 
 
 def test_a_member_finds_the_input_its_leader_plays_by_the_same_id() -> None:

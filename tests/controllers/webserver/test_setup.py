@@ -239,6 +239,25 @@ async def test_the_login_page_sends_a_fresh_server_to_the_setup_page_with_the_ha
     assert dict(location.query) == expected
 
 
+async def test_the_setup_gets_no_hand_back_of_a_client_with_a_code_challenge(
+    webserver: WebserverController,
+) -> None:
+    """The setup hands back a token, so it does not return to a client that waits for a code."""
+    path = str(
+        URL("/login").with_query(
+            return_url="musicassistant://auth",
+            device_name="Companion phone",
+            code_challenge="c" * 43,
+            code_challenge_method="S256",
+        )
+    )
+
+    response = await webserver._handle_login_page(_request(webserver.mass, "GET", path))
+
+    assert response.status == 302
+    assert response.headers["Location"] == "/setup"
+
+
 async def test_the_index_serves_the_app_once_a_user_exists(
     webserver: WebserverController,
 ) -> None:

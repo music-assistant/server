@@ -21,8 +21,11 @@ from music_assistant.constants import (
     CONF_PLAYBACK_QUALITY,
     CONF_STEREO_SOURCES,
     CONF_VOLUME_NORMALIZATION_TRACKS,
+    DEFAULT_CROSSOVER_FREQUENCY,
     MULTI_CHANNEL_LAYOUTS,
     STEREO_SOURCES_ALL_SPEAKERS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
+    STEREO_SOURCES_UPMIX,
     PlaybackQuality,
 )
 from music_assistant.controllers.players import config_changes
@@ -141,12 +144,13 @@ async def test_loud_bass_of_an_integer_stream_plays_as_in_float(
     for key, value in (
         (CONF_OUTPUT_CHANNELS, MULTI_CHANNEL_LAYOUTS[channels]),
         (CONF_BASS_MANAGEMENT, True),
-        (CONF_STEREO_SOURCES, STEREO_SOURCES_ALL_SPEAKERS),
     ):
         mass.config.set_protocol_value(PLAYER_ID, key, value)
     level = 0.87
     monkeypatch.setattr(multi_channel_rig, "LEVEL", level)
-    audio_format = write_tones(tmp_path / "bass.flac", 2, 3, (80, 80), bit_depth=bit_depth)
+    # the same bass on every main speaker of the file, whose own LFE channel is silent
+    tones = tuple(0 if channel == LFE else 80 for channel in range(channels))
+    audio_format = write_tones(tmp_path / "bass.flac", channels, 3, tones, bit_depth=bit_depth)
     (item,) = await load_files(mass, wide_player, [(tmp_path / "bass.flac", audio_format, 3)])
     assert item.streamdetails is not None
     # as the server resolves it when it gets the stream details of a queue item
@@ -168,12 +172,43 @@ async def test_loud_bass_of_an_integer_stream_plays_as_in_float(
     assert {plan.input_format.bit_depth for plan in plans} == {bit_depth}
     assert pcm_format.content_type == ContentType.PCM_F32LE, pcm_format
     frames = np.frombuffer(pcm, "<f4").reshape(-1, channels)
-    # the bass of the left and of the right channel on each speaker of its side
-    main_speakers = channels - 2
+    main_speakers = channels - 1
     assert tone_level(frames, "LFE", 80) == pytest.approx(
         level * main_speakers * BASS_GAIN * low_passed(80, 80), rel=0.002
     )
     assert tone_level(frames, "LFE", 240) < 1e-5
+
+
+@pytest.mark.parametrize("route", ["single", "flow"])
+@pytest.mark.parametrize(
+    "stereo_sources",
+    [STEREO_SOURCES_FRONT_SPEAKERS, STEREO_SOURCES_ALL_SPEAKERS, STEREO_SOURCES_UPMIX],
+)
+@pytest.mark.parametrize("source_channels", [1, 2])
+@pytest.mark.parametrize("channels", [6, 8])
+async def test_the_lfe_holds_the_same_bass_however_a_stereo_file_is_placed(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    channels: int,
+    source_channels: int,
+    stereo_sources: str,
+    route: str,
+) -> None:
+    """The bass of a stereo or mono file is as loud on the LFE with every stereo upmix choice."""
+    mass.config.set_protocol_value(PLAYER_ID, CONF_BASS_MANAGEMENT, True)
+    mass.config.set_protocol_value(PLAYER_ID, CONF_STEREO_SOURCES, stereo_sources)
+    # a deep tone, and one at the crossover frequency, where the LFE is 6 dB down
+    crossover = DEFAULT_CROSSOVER_FREQUENCY
+    tones = (40, crossover)[-source_channels:]
+
+    frames = await _play(mass, wide_player, tmp_path / "file.flac", tones, route, channels)
+
+    for tone in tones:
+        # what the front pair alone gives: a mono file plays on both of its speakers
+        front_pair = (3 - source_channels) * LEVEL * BASS_GAIN * low_passed(tone, crossover)
+        difference = 20 * np.log10(tone_level(frames, "LFE", tone) / front_pair)
+        assert abs(difference) < (0.05 if stereo_sources == STEREO_SOURCES_FRONT_SPEAKERS else 0.2)
 
 
 @pytest.mark.parametrize("route", ["single", "flow"])

@@ -186,3 +186,20 @@ async def test_get_track_metadata_asks_for_whole_seconds(
     sent = provider._get_data.await_args.kwargs["duration"]
     assert sent == asked
     assert type(sent) is int
+
+
+@pytest.mark.parametrize(
+    ("api_url", "period"),
+    [("https://lrclib.net/api", 2), ("https://lyrics.example.com/api", 1)],
+)
+async def test_pace_follows_the_api_address(
+    provider: LrclibProvider, api_url: str, period: int
+) -> None:
+    """LRCLIB's own address takes a lookup every 2 seconds, a custom address every second."""
+    provider.config.get_value.return_value = api_url  # type: ignore[attr-defined]
+
+    await provider.handle_async_init()
+
+    assert provider.throttler.throttler.rate_limit == 1
+    assert provider.throttler.throttler.period == period
+    assert provider.throttler.low_priority_retry_attempts == 1

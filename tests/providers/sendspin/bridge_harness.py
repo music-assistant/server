@@ -576,6 +576,9 @@ class BridgedDevice:
         provider = MagicMock(mass=self.mass, domain=domain, instance_id=domain)
         provider.logger = logging.getLogger(f"test.{domain}")
         protocol = MagicMock(protocol_id=protocol_id, provider=provider, player=None)
+        # an AirPlay protocol that plays on one device, in time with its group
+        protocol.endpoints, protocol.silent_member = [protocol], None
+        protocol.sync_offset_ms = 0
         protocol.display_name = f"Den ({domain})"
         protocol._on_detach_callbacks = []
         provider.protocols = [protocol]

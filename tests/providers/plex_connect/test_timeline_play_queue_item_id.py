@@ -1,4 +1,4 @@
-"""Tests that Plex timeline reports never fabricate playQueueItemIDs."""
+"""Tests of the track that Plex timeline reports name, and its playQueueItemID."""
 
 from __future__ import annotations
 
@@ -6,6 +6,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+import pytest
+from music_assistant_models.enums import PlaybackState, RepeatMode
+
+from music_assistant.constants import ATTR_SHOWN_AS
 from music_assistant.providers.plex_connect.timeline import TimelineMixin
 from tests.common import use_queue_id_binding
 
@@ -111,3 +115,29 @@ def test_server_timeline_without_play_queue() -> None:
     handler.play_queue_id = None
     handler.play_queue_item_ids = {0: 900000}
     assert _play_queue_params(handler, current_index=0) == {}
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+async def test_a_controller_is_not_told_the_key_of_a_hidden_track(hidden: bool) -> None:
+    """A track that is hidden on displays plays without its Plex key in the timeline."""
+    handler = _TimelineHandler()
+    mapping = SimpleNamespace(provider_instance="plex--instance1", item_id="/library/metadata/1234")
+    current_item = SimpleNamespace(
+        media_item=SimpleNamespace(duration=180, provider_mappings=[mapping]),
+        extra_attributes={ATTR_SHOWN_AS: "Music Quiz"} if hidden else {},
+    )
+    players = cast("Mock", handler.provider.mass.players)
+    players.get_player.return_value = Mock(group_volume=50, playback_state=PlaybackState.PLAYING)
+    players.get_active_queue.return_value = SimpleNamespace(
+        current_index=0,
+        current_item=current_item,
+        shuffle_enabled=False,
+        repeat_mode=RepeatMode.OFF,
+        corrected_elapsed_time=1,
+        state=PlaybackState.PLAYING,
+    )
+
+    timeline = await handler._build_timeline_xml()
+
+    assert 'state="playing"' in timeline
+    assert ("1234" in timeline) is not hidden

@@ -41,6 +41,9 @@ async def run_setup(session: SetupSession) -> None:
                     required=not bool(data.get("password"))
                     if entry.key == "password"
                     else entry.required,
+                    translation_key="password_saved"
+                    if entry.key == "password" and data.get("password")
+                    else None,
                 )
                 for entry in _ENTRIES
             ],

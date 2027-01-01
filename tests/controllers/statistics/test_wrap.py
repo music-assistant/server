@@ -28,6 +28,7 @@ from music_assistant.controllers.statistics.wrap import (
     _longest_streak,
     _season_bounds,
 )
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.json import serialize_to_json
 from music_assistant.mass import MusicAssistant
@@ -480,6 +481,27 @@ async def test_wrap_is_cached_per_user(mass: MusicAssistant) -> None:
     assert cached is not None
     assert cached.summary.total_plays == first.summary.total_plays == 50
     assert other is None
+
+
+async def test_cached_wrap_localizes_genre_names(mass: MusicAssistant) -> None:
+    """A client gets the library's name of a genre everywhere in a cached wrap."""
+    user = await mass.webserver.auth.create_user("wrap-genre-names")
+    await _add_library_track(mass, "track-1", 200, 1995, "rock")
+    # history that covers the season before, so the wrap compares with it
+    await _insert_plays(mass, user, "track-1", "2026-09-01T00:00:00")
+    await _insert_plays(mass, user, "track-1", "2027-01-15T12:00:00", 50)
+
+    with _as_user(user), _frozen_now("2027-03-10T12:00:00"):
+        await mass.statistics.get_seasonal_wrap()
+        await _wait_for_cached(mass, f"_get_seasonal_wrap.{user.user_id}.2026-12-01.UTC")
+        wrap = await mass.statistics.get_seasonal_wrap()
+
+    assert wrap is not None
+    with api_output_context(mass, "en"):
+        received = wrap.to_dict()
+    assert received["genres"] == [{"name": "Rock", "value": 50}]
+    assert received["summary"]["top_genre"] == "Rock"
+    assert received["previous_summary"]["top_genre"] == "Rock"
 
 
 async def test_cached_wrap_shows_current_availability(mass: MusicAssistant) -> None:

@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.announcements import (
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import Download
 
 PCM_FORMAT = AudioFormat(
@@ -392,7 +393,7 @@ def _rendering_through(protocol: MagicMock) -> MagicMock:
 
 def _protocol_requiring_content_length(required: bool) -> MagicMock:
     """Return a protocol double that tells whether it needs a content length."""
-    return MagicMock(requires_content_length=required)
+    return MagicMock(playback_quirks={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if required else set())
 
 
 ANNOUNCEMENT_AUDIO = b"announcement-audio"

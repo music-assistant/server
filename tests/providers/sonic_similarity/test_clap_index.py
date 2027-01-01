@@ -149,17 +149,18 @@ async def test_save_does_not_leave_tmp_file_behind(tmp_path: Path, logger: loggi
 
 
 @pytest.mark.asyncio
-async def test_save_writes_keys_before_index_so_a_crash_doesnt_orphan_labels(
+async def test_failed_index_save_leaves_the_keys_as_they_were(
     tmp_path: Path,
     logger: logging.Logger,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """If the binary index save fails mid-flight, the keys file is already up-to-date."""
+    """If the index save fails, the keys file does not claim the embedding that was not saved."""
     idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
     await idx.load()
-    await idx.add("spotify", "track1", _unit_vec(1))
+    await idx.add("spotify", "track1", _unit_vec(1), 1)
+    await idx.save()
+    await idx.add("spotify", "track1", _unit_vec(2), 2)
 
-    # Force the index save to fail after the keys file has already been written.
     def _boom() -> Any:
         raise RuntimeError("disk full mid-save")
 
@@ -168,11 +169,12 @@ async def test_save_writes_keys_before_index_so_a_crash_doesnt_orphan_labels(
     with pytest.raises(RuntimeError, match="disk full"):
         await idx.save()
 
-    # Keys file was renamed in before the index step blew up; no .tmp lingers.
-    keys_path = tmp_path / "sonic_similarity_clap_keys.json"
-    assert keys_path.exists()
-    assert "track1" in keys_path.read_text(encoding="utf-8")
-    assert not (tmp_path / "sonic_similarity_clap_keys.json.tmp").exists()
+    reloaded = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    await reloaded.load()
+    assert reloaded.get_analysis_id("spotify", "track1") == 1
+    stored = reloaded.get_embedding("spotify", "track1")
+    assert stored is not None
+    np.testing.assert_allclose(stored, _unit_vec(1), atol=1e-3)
 
 
 @pytest.mark.asyncio

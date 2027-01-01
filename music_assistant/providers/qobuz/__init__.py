@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
+import html
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
@@ -184,6 +185,11 @@ class QobuzProvider(MusicProvider):
     # Class-level throttler shared across all instances of this provider.
     # This ensures a single rate limit even if multiple Qobuz accounts are configured.
     throttler = ThrottlerManager(rate_limit=2, period=1)
+
+    @property
+    def library_tracks_are_likes(self) -> bool:
+        """Return True: the library tracks of a Qobuz account are its favorite tracks."""
+        return True
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -563,7 +569,7 @@ class QobuzProvider(MusicProvider):
         if item.media_type == MediaType.ARTIST:
             if not _is_qobuz_artist_id(item.item_id):
                 return False
-            result = await self._get_data("favorite/create", artist_id=item.item_id)
+            result = await self._get_data("favorite/create", artist_ids=item.item_id)
         elif item.media_type == MediaType.ALBUM:
             result = await self._get_data("favorite/create", album_ids=item.item_id)
         elif item.media_type == MediaType.TRACK:
@@ -806,7 +812,8 @@ class QobuzProvider(MusicProvider):
                 )
             )
         if biography := artist_obj.get("biography"):
-            artist.metadata.description = biography.get("content")
+            if content := biography.get("content"):
+                artist.metadata.description = html.unescape(content)
             artist.metadata.description_language = biography.get("language")
         if favorited_at := artist_obj.get("favorited_at"):
             artist.date_added = datetime.datetime.fromtimestamp(favorited_at, tz=datetime.UTC)
@@ -883,7 +890,7 @@ class QobuzProvider(MusicProvider):
         if album_obj.get("copyright"):
             album.metadata.copyright = album_obj["copyright"]
         if album_obj.get("description"):
-            album.metadata.description = album_obj["description"]
+            album.metadata.description = html.unescape(album_obj["description"])
         if album_obj.get("parental_warning"):
             album.metadata.explicit = True
         if favorited_at := album_obj.get("favorited_at"):

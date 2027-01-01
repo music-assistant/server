@@ -477,7 +477,7 @@ async def devices(e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> 
         return get_stream(self, *args, **kwargs)
 
     monkeypatch.setattr(AudioBuffer, "get_stream", read_buffer)
-    # smart fades can be chosen, as on a server that has the provider for it
+    # smart fades use the analysis, as on a server that has the provider for it
     monkeypatch.setattr(type(mass.streams.audio_analysis), "smart_fades_provider_available", True)
     for protocol_id in ("demo_0", "demo_1", "demo_2"):
         # WAV, of which the start of a stream decodes as it is

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
@@ -19,7 +20,7 @@ from music_assistant.helpers.external_ids import (
     is_valid_isrc,
     normalize_external_id,
 )
-from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT
+from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT, ARTIST_TRACKS_LIMIT
 
 from .constants import FAVORITE_TRACKS_PLAYLIST_ID, PAGES_MIX, PLAYLISTS, SKIPPABLE_ITEM_ERRORS
 from .parsers import (
@@ -43,7 +44,13 @@ from .parsers_v2 import (
 from .parsers_v2 import (
     parse_track as parse_track_v2,
 )
-from .quality_variants import Variant, album_variant_key, group_quality_variants, track_variant_key
+from .quality_variants import (
+    Variant,
+    album_variant_key,
+    group_quality_variants,
+    split_atmos_edition,
+    track_variant_key,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import Album, Artist, Playlist, Track
@@ -274,28 +281,23 @@ class TidalMediaManager:
             groups = group_quality_variants(pages, album_variant_key)
             if len(groups) >= ARTIST_ALBUMS_LIMIT:
                 break
-        albums: list[Album] = []
-        for group in groups[:ARTIST_ALBUMS_LIMIT]:
-            if (album := _parse_first_variant(parse_album_v2, self.provider, group)) is not None:
-                albums.append(album)
-        return albums
+        return await _parse_groups(parse_album_v2, self.provider, groups[:ARTIST_ALBUMS_LIMIT])
 
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
-        """Get all artist tracks."""
-        pages = [
-            doc
-            async for doc in self.api.paginate_jsonapi(
-                f"artists/{prov_artist_id}/relationships/tracks",
-                params={"collapseBy": "FINGERPRINT"},
-                include=["tracks.artists", "tracks.albums.coverArt"],
-                replace_media="tracks",
-            )
-        ]
-        tracks: list[Track] = []
-        for group in group_quality_variants(pages, track_variant_key):
-            if (track := _parse_first_variant(parse_track_v2, self.provider, group)) is not None:
-                tracks.append(track)
-        return tracks
+        """Get artist tracks."""
+        pages: list[JsonApiDocument] = []
+        groups: list[list[Variant]] = []
+        async for doc in self.api.paginate_jsonapi(
+            f"artists/{prov_artist_id}/relationships/tracks",
+            params={"collapseBy": "FINGERPRINT"},
+            include=["tracks.artists", "tracks.albums.coverArt"],
+            replace_media="tracks",
+        ):
+            pages.append(doc)
+            groups = group_quality_variants(pages, track_variant_key)
+            if len(groups) >= ARTIST_TRACKS_LIMIT:
+                break
+        return await _parse_groups(parse_track_v2, self.provider, groups[:ARTIST_TRACKS_LIMIT])
 
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
         """Get artist top tracks."""
@@ -306,11 +308,8 @@ class TidalMediaManager:
             include=["tracks.artists", "tracks.albums.coverArt"],
             replace_media="tracks",
         )
-        tracks: list[Track] = []
-        for group in group_quality_variants([doc], track_variant_key):
-            if (track := _parse_first_variant(parse_track_v2, self.provider, group)) is not None:
-                tracks.append(track)
-        return tracks
+        groups = group_quality_variants([doc], track_variant_key)
+        return await _parse_groups(parse_track_v2, self.provider, groups)
 
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
         """Get similar tracks."""
@@ -460,6 +459,22 @@ class TidalMediaManager:
                 if key in module:
                     return cast("dict[str, Any]", module)
         return None
+
+
+async def _parse_groups[ItemT](
+    parser: Callable[[TidalProvider, JsonApiDocument, dict[str, Any]], ItemT],
+    provider: TidalProvider,
+    groups: list[list[Variant]],
+) -> list[ItemT]:
+    """Return the item of each variant group, with Dolby Atmos on followed by its Atmos edition."""
+    items: list[ItemT] = []
+    for group in groups:
+        editions = split_atmos_edition(group) if provider.dolby_atmos_enabled else [group]
+        for edition in editions:
+            if (item := _parse_first_variant(parser, provider, edition)) is not None:
+                items.append(item)
+        await asyncio.sleep(0)  # yield to eventloop
+    return items
 
 
 def _parse_first_variant[ItemT](

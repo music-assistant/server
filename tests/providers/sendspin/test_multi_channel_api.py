@@ -7,6 +7,7 @@ clock of the other multi-channel tests.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -17,7 +18,9 @@ from .test_multi_channel import (
     CENTER,
     DEN,
     LEFT,
+    MONO_FORMAT,
     RIGHT,
+    SPEAKER_FORMAT,
     SUB,
     _add_speaker,
     _compose,
@@ -67,7 +70,7 @@ async def test_a_set_is_combined_through_the_websocket_api(mass: MusicAssistant)
     player = mass.players.get_player(answer["result"]["player_id"])
     assert player is not None
     await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(_set_of(sendspin, player)))
-    assert sendspin.speaker_output(RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
+    assert sendspin.speaker_output(RIGHT).channels == (SpeakerChannel.FRONT_RIGHT,)
 
 
 async def test_the_layouts_are_listed_through_the_websocket_api(mass: MusicAssistant) -> None:
@@ -86,8 +89,35 @@ async def test_the_layouts_are_listed_through_the_websocket_api(mass: MusicAssis
         "stereo": ["front_left", "front_right"],
         "2.1": ["front_left", "front_right", "lfe"],
         "1.1": ["front_center", "lfe"],
+        "3.0": ["front_left", "front_right", "front_center"],
+        "3.1": ["front_left", "front_right", "front_center", "lfe"],
+        "4.0": ["front_left", "front_right", "side_left", "side_right"],
+        "4.1": ["front_left", "front_right", "lfe", "side_left", "side_right"],
+        "5.0": ["front_left", "front_right", "front_center", "side_left", "side_right"],
+        "5.1": ["front_left", "front_right", "front_center", "lfe", "side_left", "side_right"],
+        "7.1": [
+            "front_left",
+            "front_right",
+            "front_center",
+            "lfe",
+            "side_left",
+            "side_right",
+            "back_left",
+            "back_right",
+        ],
     }
-    assert list(answer["result"]) == ["stereo", "2.1", "1.1"]
+    assert list(answer["result"]) == [
+        "stereo",
+        "2.1",
+        "1.1",
+        "3.0",
+        "3.1",
+        "4.0",
+        "4.1",
+        "5.0",
+        "5.1",
+        "7.1",
+    ]
 
 
 async def test_the_candidates_are_listed_through_the_websocket_api(mass: MusicAssistant) -> None:
@@ -108,6 +138,39 @@ async def test_the_candidates_are_listed_through_the_websocket_api(mass: MusicAs
     assert sorted(answer["result"]) == sorted(
         [_player_id(sendspin, LEFT), _player_id(sendspin, RIGHT)]
     )
+
+
+async def test_the_channel_counts_are_listed_through_the_websocket_api(
+    mass: MusicAssistant,
+) -> None:
+    """A client gets how many channels each speaker plays together, one channel for any of them."""
+    sendspin = _sendspin(mass)
+    six_channels = replace(SPEAKER_FORMAT, channels=6)
+    await _add_speaker(sendspin, LEFT, "Kitchen left")
+    await _add_speaker(sendspin, RIGHT, "Kitchen right", formats=[MONO_FORMAT])
+    await _add_speaker(
+        sendspin,
+        CENTER,
+        "Kitchen bar",
+        formats=[six_channels, replace(six_channels, bit_depth=16), SPEAKER_FORMAT],
+    )
+    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
+    token = await mass.webserver.auth.create_token(user, "test")
+
+    async with mass.http_session_no_ssl.ws_connect(
+        f"{mass.webserver.internal_base_url}/ws"
+    ) as client:
+        await client.receive_json(timeout=10)
+        assert "result" in await _send(client, "auth", token=token)
+        answer = await _send(
+            client, "players/multi_channel_candidate_channel_counts", provider="sendspin"
+        )
+
+    assert answer["result"] == {
+        _player_id(sendspin, LEFT): [1, 2],
+        _player_id(sendspin, RIGHT): [1],
+        _player_id(sendspin, CENTER): [1, 2, 6],
+    }
 
 
 async def test_a_subwoofer_goes_in_and_out_of_a_set_through_the_websocket_api(
@@ -194,7 +257,7 @@ async def test_a_speaker_gets_one_channel_or_a_list_of_channels_through_the_webs
     assert created["result"]["channel_layout"] == "2.1"
     set_id = sendspin.multi_channel_player_of(CENTER)
     assert set_id is not None
-    assert sendspin.speaker_output(SUB)[1] == SpeakerChannel.LFE
+    assert sendspin.speaker_output(SUB).channels == (SpeakerChannel.LFE,)
     values = (mass.config.get_protocol_record(set_id) or {})["values"]
     assert values["speaker_1_channel"] == ["front_left", "front_right"]
     # a second speaker on left and right makes up no layout with the speakers of the set
@@ -229,7 +292,7 @@ async def test_a_second_speaker_is_named_in_the_same_request_through_the_websock
             speaker=_player_id(sendspin, SUB),
             channel="lfe",
             second_speaker=_player_id(sendspin, DEN),
-            second_channel="front_center",
+            second_channel="side_left",
         )
         assert sendspin.multi_channel_player_of(SUB) is None
         # the subwoofer alone goes in, which a removal then names with a speaker that has to stay
@@ -249,7 +312,8 @@ async def test_a_second_speaker_is_named_in_the_same_request_through_the_websock
             second_number=1,
         )
 
-    # a pair has no layout with two more speakers, and a 2.1 set none with two speakers gone
+    # a pair has no layout with a subwoofer and one surround speaker, and a 2.1 set none with
+    # two speakers gone
     assert added["details"] == (
         "These speakers make up none of the layouts a multi-channel player can have."
     )

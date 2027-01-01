@@ -93,7 +93,8 @@ FAHRENHEIT_COUNTRY_CODES = frozenset(
 )
 # last-resort guard so a wedged engine fails the clip instead of hanging the session.
 # Kept above the deadlines the engines apply themselves (120s in the OpenAI-compatible
-# providers), so their own, more specific error is the one that surfaces.
+# providers), so an engine that gives up by itself counts as failed, which a passed deadline
+# does not.
 AI_QUERY_TIMEOUT_SECONDS = 180
 
 # ffprobe reports no status code, so its message is all we have to spot a failed render
