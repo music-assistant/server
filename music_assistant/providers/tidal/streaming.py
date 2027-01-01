@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 # a live route, even when the old ffmpeg process has been dead for
 # minutes before the new one starts fetching.
 _DASH_ROUTE_IDLE_BUFFER: int = 300
+# Leave the route time to receive its first request after a queue reuses the URL.
+_DASH_ROUTE_START_MARGIN = 30
 
 # manifestMimeType values Tidal's playbackinfopostpaywall endpoint returns.
 _MANIFEST_DASH = "application/dash+xml"
@@ -99,8 +101,9 @@ class TidalStreamingManager:
 
         # 4. Parse stream URL
         manifest_type = stream_data.get("manifestMimeType", "")
+        dash_route_lifetime = None
         if manifest_type == _MANIFEST_DASH and "manifest" in stream_data:
-            url = self._register_dash_route(track, stream_data["manifest"])
+            url, dash_route_lifetime = self._register_dash_route(track, stream_data["manifest"])
             bts_codec = None
         else:
             url, bts_codec = self._get_direct_url(stream_data)
@@ -151,7 +154,7 @@ class TidalStreamingManager:
                 )
             )
 
-        return StreamDetails(
+        streamdetails = StreamDetails(
             item_id=stream_item_id,
             provider=self.provider.instance_id,
             audio_format=resolved_audio_format,
@@ -163,6 +166,11 @@ class TidalStreamingManager:
             loudness=loudness,
             loudness_album=loudness_album,
         )
+        if dash_route_lifetime is not None:
+            streamdetails.expiration = min(
+                streamdetails.expiration, int(dash_route_lifetime) - _DASH_ROUTE_START_MARGIN
+            )
+        return streamdetails
 
     async def _fetch_playback_info(self, track_id: str, quality: Any) -> dict[str, Any]:
         """Fetch the (unofficial) playback info for a track."""
@@ -194,8 +202,8 @@ class TidalStreamingManager:
         )
         return stream_data
 
-    def _register_dash_route(self, track: Track, manifest_b64: str) -> str:
-        """Serve a DASH manifest and its segments on the stream server, return the manifest URL."""
+    def _register_dash_route(self, track: Track, manifest_b64: str) -> tuple[str, float]:
+        """Serve a DASH manifest and its segments, returning its URL and idle lifetime."""
         # Tidal returns a DASH manifest (MPD) as a base64 data: URI.
         # ffmpeg re-fetches the MPD during playback to read the
         # segment timeline, but a data: URI can only be read
@@ -268,7 +276,7 @@ class TidalStreamingManager:
         # set, even when reusing a pre-registered route.
         _schedule_cleanup()
 
-        return f"{self.mass.streams.base_url}{route_dir}/{_DASH_MANIFEST_NAME}"
+        return f"{self.mass.streams.base_url}{route_dir}/{_DASH_MANIFEST_NAME}", cleanup_ttl
 
     async def _fetch_dash_segment(self, url: str, name: str) -> bytes:
         """Fetch a whole DASH segment from Tidal's CDN, retrying transient failures."""

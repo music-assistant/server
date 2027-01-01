@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator
 from functools import partial
 from unittest.mock import AsyncMock, MagicMock
@@ -193,6 +194,48 @@ async def test_reselects_another_mapping_after_a_capacity_failure(
     assert audio.get_stream_details.await_args.kwargs["excluded_provider_instances"] == {
         BUSY_INSTANCE
     }
+
+
+@pytest.mark.parametrize(
+    ("expired", "buffer_valid"), [(False, None), (True, None), (True, False), (True, True)]
+)
+async def test_buffering_rechecks_expired_preloaded_stream_details(
+    monkeypatch: pytest.MonkeyPatch, expired: bool, buffer_valid: bool | None
+) -> None:
+    """Start the next track with a live source URL or audio that was already buffered."""
+    provider = _music_provider(BUSY_INSTANCE, has_slot=True)
+    audio = StreamsAudio(_mass({BUSY_INSTANCE: provider}, {BUSY_INSTANCE: None}))
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE))
+    cached = _streamdetails(BUSY_INSTANCE)
+    cached.path = "http://test.invalid/preloaded.mp3"
+    if expired:
+        cached.created_at = time.time() - cached.expiration - 1
+    queue_item.streamdetails = cached
+    expected_buffer = MagicMock(spec=AudioBuffer)
+    existing_buffer = MagicMock(spec=AudioBuffer) if buffer_valid is not None else None
+    if existing_buffer is not None:
+        existing_buffer.has_error = False
+        existing_buffer.is_valid.return_value = buffer_valid
+        cached.buffer = existing_buffer
+        if buffer_valid:
+            expected_buffer = existing_buffer
+
+    async def open_source(*, streamdetails: StreamDetails, **_kwargs: object) -> AudioBuffer:
+        if expired and not buffer_valid and streamdetails.path == cached.path:
+            raise AudioError("HTTP error 404 Not Found")
+        return expected_buffer
+
+    monkeypatch.setattr(AudioBuffer, "get_buffer", open_source)
+
+    assert await audio.get_audio_buffer(queue_item, reason="prepare_next") is expected_buffer
+    if expired and not buffer_valid:
+        provider.get_stream_details.assert_awaited_once()
+        assert queue_item.streamdetails is not cached
+        if existing_buffer is not None:
+            existing_buffer.release_if_unneeded.assert_called_once_with()
+    else:
+        provider.get_stream_details.assert_not_awaited()
+        assert queue_item.streamdetails is cached
 
 
 async def test_falls_back_to_a_compatible_instance_of_the_same_mapping(

@@ -313,6 +313,24 @@ async def test_get_stream_details_with_dash_manifest(
     )
 
 
+async def test_preloaded_dash_details_expire_before_the_manifest_route(
+    streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock
+) -> None:
+    """A queued track must stop offering its manifest URL before the route is removed."""
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.return_value = {
+        "manifestMimeType": "application/dash+xml",
+        "manifest": _dash_manifest(),
+        "audioQuality": "LOSSLESS",
+    }
+    provider_mock.mass.streams.base_url = "http://localhost:8097"
+
+    details = await streaming_manager.get_stream_details("123")
+
+    cleanup_after = provider_mock.mass.call_later.call_args.args[0]
+    assert details.expiration < cleanup_after
+
+
 async def test_get_stream_details_with_dash_manifest_handler(
     streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock
 ) -> None:

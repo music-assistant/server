@@ -762,6 +762,11 @@ def bit_depth_of_source(streamdetails: StreamDetails) -> int:
     return decoded_pcm_format(streamdetails).bit_depth
 
 
+def _can_reuse_audio_buffer(buffer: AudioBuffer | None, seek_position_ms: int) -> bool:
+    """Return whether the buffer can serve the requested position."""
+    return buffer is not None and not buffer.has_error and buffer.is_valid(seek_position_ms)
+
+
 async def _incoming_overlap_stream(
     collected: bytes,
     stream: AsyncGenerator[bytes],
@@ -5157,10 +5162,8 @@ class StreamsAudio:
         allowed, preferred_providers = sources.allowed, sources.preferred
 
         # reuse if the buffer can serve this seek position (fast seek path)
-        buffered = bool(
-            queue_item.streamdetails
-            and queue_item.streamdetails.buffer
-            and queue_item.streamdetails.buffer.is_valid(int(seek_position * 1000))
+        buffered = queue_item.streamdetails is not None and _can_reuse_audio_buffer(
+            queue_item.streamdetails.buffer, int(seek_position * 1000)
         )
         if (
             queue_item.streamdetails
@@ -5404,8 +5407,17 @@ class StreamsAudio:
         last_capacity_error: ProviderStreamLimitError | None = None
         last_failed_streamdetails: StreamDetails | None = None
         while True:
-            if queue_item.streamdetails is None or (
-                queue_item.streamdetails.provider in busy_instances and not final_pass
+            cached = queue_item.streamdetails
+            # A preloaded HTTP source can expire while the preceding track is still playing.
+            expired_http_source = (
+                cached is not None
+                and cached.stream_type == StreamType.HTTP
+                and queue_item.media_item is not None
+                and cached.created_at + cached.expiration <= time.time()
+                and not _can_reuse_audio_buffer(cached.buffer, seek_position_ms)
+            )
+            if cached is None or (
+                not final_pass and (cached.provider in busy_instances or expired_http_source)
             ):
                 try:
                     queue_item.streamdetails = await self.get_stream_details(
@@ -5415,6 +5427,13 @@ class StreamsAudio:
                         prefer_album_loudness=prefer_album_loudness,
                         excluded_provider_instances=busy_instances,
                     )
+                    if (
+                        expired_http_source
+                        and cached is not None
+                        and cached is not queue_item.streamdetails
+                        and cached.buffer is not None
+                    ):
+                        cached.buffer.release_if_unneeded()
                 except (
                     AudioError,
                     MediaNotFoundError,
@@ -5442,12 +5461,7 @@ class StreamsAudio:
             assert streamdetails is not None  # for type checking
             # an item that resumes from its own buffer (the reuse check of get_buffer) opens
             # no new source, so a held slot is nothing to refuse it over
-            own_buffer = streamdetails.buffer
-            resumes = (
-                own_buffer is not None
-                and not own_buffer.has_error
-                and own_buffer.is_valid(seek_position_ms)
-            )
+            resumes = _can_reuse_audio_buffer(streamdetails.buffer, seek_position_ms)
             if not resumes:
                 # what holds a slot of this provider and is needed by nothing gives it up
                 # first. Everything below is decided after that wait, so it counts what is
