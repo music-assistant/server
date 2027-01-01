@@ -871,6 +871,8 @@ async def test_get_library_playlists_carries_date_added_across_catalog_fetch() -
 
     assert len(playlists) == 1
     assert playlists[0].date_added == datetime(2016, 1, 2, 3, 4, 5, tzinfo=UTC)
+    # at the top level, which the catalog does not know either
+    assert playlists[0].metadata.collections == []
 
 
 @pytest.mark.asyncio

@@ -329,7 +329,7 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         :param media_type: The media type of the library listing.
         """
         if media_type == MediaType.PLAYLIST:
-            # costs about as much as a marker, and a marker would miss playlist content changes
+            # a marker would miss playlist content changes and folder moves
             return None
         return await self.library_manager.get_sync_marker(media_type)
 
