@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -13,6 +14,10 @@ from aioaudiobookshelf.schema.user import User
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import ItemMapping, PodcastEpisode, ProviderMapping
 
+from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
+from music_assistant.helpers.datetime import utc_timestamp
+from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audiobookshelf import Audiobookshelf
 from music_assistant.providers.audiobookshelf.helpers import ProgressGuard
 
@@ -170,9 +175,9 @@ def _install_dict_backed_cache(provider: Audiobookshelf) -> list[asyncio.Future[
     return tasks
 
 
-def _episode() -> PodcastEpisode:
+def _episode(item_id: str = "pod1 ep1") -> PodcastEpisode:
     return PodcastEpisode(
-        item_id="pod1 ep1",
+        item_id=item_id,
         provider="audiobookshelf--test123",
         name="Episode",
         position=1,
@@ -185,7 +190,7 @@ def _episode() -> PodcastEpisode:
         ),
         provider_mappings={
             ProviderMapping(
-                item_id="pod1 ep1",
+                item_id=item_id,
                 provider_domain="audiobookshelf",
                 provider_instance="audiobookshelf--test123",
             )
@@ -231,3 +236,64 @@ async def test_progress_of_a_deleted_podcast_is_skipped(playlog_provider: Audiob
     await playlog_provider._update_playlog_episode(_episode_progress())
 
     cast("AsyncMock", playlog_provider.mass.music.mark_item_played).assert_not_called()
+
+
+async def _sync_library(provider: Audiobookshelf, play: Callable[[], Awaitable[None]]) -> None:
+    async def _get_my_user() -> User:
+        # played while abs answers
+        await play()
+        return _user("user1", [])
+
+    with (
+        patch.object(provider._client, "get_all_libraries", AsyncMock(return_value=[])),
+        patch.object(provider._client, "get_my_user", _get_my_user),
+        patch.object(MusicProvider, "sync_library", AsyncMock()),
+    ):
+        await provider.sync_library(MediaType.PODCAST)
+
+
+async def _update_user(provider: Audiobookshelf, play: Callable[[], Awaitable[None]]) -> None:
+    provider.abs_user_id = "user1"
+    with patch("music_assistant.providers.audiobookshelf.USER_UPDATED_DEBOUNCE_SECONDS", 0):
+        await provider._socket_abs_user_updated(_user("user1", []))
+        # played while the update waits for others
+        await play()
+        await _drain(provider)
+
+
+@pytest.mark.parametrize("sync", [_sync_library, _update_user])
+async def test_episode_played_during_a_sync_stays_played(
+    playlog_provider: Audiobookshelf,
+    music_mass: MusicAssistant,
+    sync: Callable[[Audiobookshelf, Callable[[], Awaitable[None]]], Awaitable[None]],
+) -> None:
+    """Only a progress abs discarded is removed, not one made after abs sent its progresses."""
+    playlog_provider.mass = music_mass
+    music_mass.cache = AsyncMock()
+    music_mass.webserver = Mock(
+        auth=Mock(list_users=AsyncMock(return_value=[Mock(user_id="user1")]))
+    )
+
+    async def _play(item_id: str, timestamp: float) -> None:
+        await music_mass.music.database.insert(
+            DB_TABLE_MEDIA_PROGRESS,
+            {
+                "item_id": item_id,
+                "provider": "audiobookshelf--test123",
+                "media_type": MediaType.PODCAST_EPISODE.value,
+                "name": "Episode",
+                "userid": "user1",
+                "seconds_played": 600,
+                "fully_played": True,
+                "timestamp": timestamp,
+            },
+        )
+
+    await _play("pod1 discarded", 1000)
+    with patch.object(
+        playlog_provider, "_get_playlog_podcast_episode", AsyncMock(side_effect=_episode)
+    ):
+        await sync(playlog_provider, lambda: _play("pod1 played", utc_timestamp()))
+
+    rows = await music_mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS)
+    assert [row["item_id"] for row in rows] == ["pod1 played"]
