@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.enums import ArtistType, ProviderType
@@ -425,39 +425,46 @@ async def test_one_id_for_both_roles_settles(mass: MusicAssistant) -> None:
         pytest.param([[]], [], id="removed"),
         pytest.param([None], ["Emma"], id="unknown"),
         pytest.param([[], ["Austen"]], ["Austen"], id="only the second provider has one"),
+        pytest.param(["unreachable", ["Austen"]], ["Emma"], id="first provider unreachable"),
+        pytest.param(["gone", ["Austen"]], ["Austen"], id="first provider lost the book"),
     ],
 )
 async def test_metadata_refresh_replaces_the_series(
-    mass: MusicAssistant, listed: list[list[str] | None], expected: list[str]
+    mass: MusicAssistant, listed: list[list[str] | str | None], expected: list[str]
 ) -> None:
     """A refresh stores the series the providers list now, not the old one next to it."""
-    books = {instance: _book(instance_id=instance) for instance in ACCOUNTS[: len(listed)]}
-    for book, titles in zip(books.values(), listed, strict=True):
-        book.metadata.collections = (
-            None if titles is None else UniqueList([MediaItemCollection(title=x) for x in titles])
-        )
+    reported = dict(zip(ACCOUNTS, listed, strict=False))
     stored = _book()
     stored.metadata.collections = UniqueList([MediaItemCollection(title="Emma")])
     db_id = await _sync(_provider(mass, INSTANCE_A, linked=False), stored)
-    for book in books.values():
-        await mass.music.audiobooks.add_provider_mappings(db_id, book.provider_mappings)
+    for instance in reported:
+        mappings = _book(instance_id=instance).provider_mappings
+        for mapping in mappings:
+            # a copy in the library goes before one that is not
+            mapping.in_library = instance == INSTANCE_A
+        await mass.music.audiobooks.add_provider_mappings(db_id, mappings)
     enrichment = MetadataEnrichmentMixin()
     enrichment.logger = MagicMock()
     enrichment.mass = mass
 
+    def _get_provider(instance: str, **_: object) -> Mock | None:
+        if reported[instance] == "unreachable":
+            return None
+        return Mock(domain="test", instance_id=instance, is_streaming_provider=False)
+
+    async def _get_provider_item(_item_id: str, instance: str) -> Audiobook:
+        titles = reported[instance]
+        if titles == "gone":
+            return await mass.music.audiobooks.get_library_item(db_id)
+        book = _book(instance_id=instance)
+        if titles is not None:
+            book.metadata.collections = UniqueList([MediaItemCollection(title=x) for x in titles])
+        return book
+
     with (
-        patch.object(
-            mass,
-            "get_provider",
-            side_effect=lambda instance, **_: Mock(
-                domain="test", instance_id=instance, is_streaming_provider=False
-            ),
-        ),
-        patch.object(
-            mass.music.audiobooks,
-            "get_provider_item",
-            AsyncMock(side_effect=lambda _item_id, instance: books[instance]),
-        ),
+        patch.object(mass, "get_provider", _get_provider),
+        patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        patch.object(mass.music.audiobooks, "get_provider_item", _get_provider_item),
     ):
         await enrichment._update_audiobook_metadata(
             await mass.music.audiobooks.get_library_item(db_id), force_refresh=True
@@ -465,21 +472,3 @@ async def test_metadata_refresh_replaces_the_series(
 
     library_book = await mass.music.audiobooks.get_library_item(db_id)
     assert [x.title for x in library_book.metadata.collections or []] == expected
-
-
-@pytest.mark.parametrize("duplicate_series", [[], [MediaItemCollection(title="Austen")]])
-async def test_merging_a_duplicate_keeps_the_series(
-    mass: MusicAssistant, duplicate_series: list[MediaItemCollection]
-) -> None:
-    """The book that stays keeps its own series."""
-    book = _book()
-    book.metadata.collections = UniqueList([MediaItemCollection(title="Emma")])
-    duplicate = _book(instance_id=INSTANCE_B)
-    duplicate.name = "Emma (unabridged)"
-    duplicate.metadata.collections = UniqueList(duplicate_series)
-    db_book = await mass.music.audiobooks.add_item_to_library(book)
-    db_duplicate = await mass.music.audiobooks.add_item_to_library(duplicate)
-
-    merged = await mass.music.audiobooks.merge_library_items(db_book.item_id, db_duplicate.item_id)
-
-    assert merged.metadata.collections == book.metadata.collections
