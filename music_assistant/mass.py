@@ -61,6 +61,7 @@ from music_assistant.constants import (
     CONF_PROVIDERS,
     CONF_SERVER_ID,
     CONFIGURABLE_CORE_CONTROLLERS,
+    DEFAULT_HOST,
     DEFAULT_PROVIDERS,
     MASS_LOGGER_NAME,
     MASS_VERSION,
@@ -104,6 +105,7 @@ from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver import WebserverController
+from music_assistant.controllers.webserver.controller import DEFAULT_SERVER_PORT
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
@@ -574,7 +576,9 @@ class MusicAssistant:
             await asyncio.to_thread(shutil.rmtree, runtime_path, ignore_errors=True)
         self._set_state(CoreState.STOPPED)
 
-    async def start_analysis_worker(self) -> None:
+    async def start_analysis_worker(
+        self, bind_ip: str = DEFAULT_HOST, port: int = DEFAULT_SERVER_PORT
+    ) -> None:
         """
         Start running as an analysis worker, in place of a server.
 
@@ -582,6 +586,10 @@ class MusicAssistant:
         players and no API, and announces nothing. It serves one page, on which it is paired
         with a server. It keeps its own files in a folder of its own inside the data and the
         cache folder, apart from those of a server.
+
+        :param bind_ip: The IP address the page listens on, every address by default.
+        :param port: The port of the page.
+        :raises OSError: When the page can not listen there, as when the port is in use.
         """
         # a server never imports the worker
         from music_assistant.controllers.streams.analysis_worker_mode import (  # noqa: PLC0415
@@ -613,7 +621,7 @@ class MusicAssistant:
         self.analysis_worker = AnalysisWorker(self)
         await self.analysis_worker.start()
         self.analysis_worker_page = AnalysisWorkerPage(self, self.analysis_worker)
-        await self.analysis_worker_page.start()
+        await self.analysis_worker_page.start(bind_ip, port)
         self._set_state(CoreState.RUNNING)
 
     async def stop_analysis_worker(self) -> None:

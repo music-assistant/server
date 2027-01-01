@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import re
 import socket
@@ -55,7 +56,6 @@ from tests.controllers.streams.test_analysis_worker_mode import (
     _Bench,
     _run_track,
     _wait_until,
-    page_on_a_free_port,
 )
 
 if TYPE_CHECKING:
@@ -661,8 +661,7 @@ async def page(bench: _Bench) -> AsyncIterator[_Page]:
     bench.loads[OTHER] = [UnsupportedSystemError("Needs 8 GB of memory")]
     await bench.worker.start()
     worker_page = AnalysisWorkerPage(bench.mass, bench.worker)
-    with page_on_a_free_port():
-        await worker_page.start()
+    await worker_page.start("127.0.0.1", 0)
     try:
         async with aiohttp.ClientSession() as session:
             yield _Page(worker_page, session, f"http://127.0.0.1:{worker_page.port}")
@@ -921,20 +920,17 @@ async def test_page_refuses_a_pair_request_it_can_not_read(
     assert len(rig.pool.pair_requests._recent) == 0
 
 
-async def test_page_listens_on_the_web_port_of_a_server(bench: _Bench) -> None:
-    """The page is on port 8095 of every address, unless the webserver settings name another."""
+async def test_page_listens_on_the_address_and_port_it_is_started_with(bench: _Bench) -> None:
+    """The page is served where the start of the worker says, and nowhere else."""
     worker_page = AnalysisWorkerPage(bench.mass, bench.worker)
-    assert worker_page._bind_address() == ("0.0.0.0", 8095)
-
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         free_port = probe.getsockname()[1]
-    bench.config.core[("webserver", "bind_ip")] = "127.0.0.1"
-    bench.config.core[("webserver", "bind_port")] = free_port
     bench.mass.version = WORKER_VERSION
-    await worker_page.start()
+    await worker_page.start("127.0.0.1", free_port)
     try:
         assert worker_page.port == free_port
+        assert worker_page._server.bind_ip == "127.0.0.1"
         async with (
             aiohttp.ClientSession() as session,
             session.get(f"http://127.0.0.1:{free_port}/status") as response,
@@ -942,3 +938,18 @@ async def test_page_listens_on_the_web_port_of_a_server(bench: _Bench) -> None:
             assert response.status == 200
     finally:
         await worker_page.close()
+
+
+async def test_page_does_not_start_on_a_port_that_is_in_use(bench: _Bench) -> None:
+    """A port that is taken fails the start with the error of the system, and leaves nothing."""
+    worker_page = AnalysisWorkerPage(bench.mass, bench.worker)
+    with socket.socket() as holder:
+        holder.bind(("0.0.0.0", 0))
+        holder.listen()
+        taken_port = holder.getsockname()[1]
+
+        with pytest.raises(OSError, match="in use") as refused:
+            await worker_page.start("0.0.0.0", taken_port)
+
+    assert refused.value.errno == errno.EADDRINUSE
+    await worker_page.close()

@@ -24,7 +24,6 @@ from music_assistant import providers as providers_package
 from music_assistant.constants import ENCRYPT_SUFFIX
 from music_assistant.controllers.streams import (
     analysis_worker_mode,
-    analysis_worker_page,
     analysis_worker_servers,
     analysis_workers,
 )
@@ -65,7 +64,6 @@ from tests.controllers.streams.analysis_server_rig import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
-    from contextlib import AbstractContextManager
 
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.streamdetails import StreamDetails
@@ -96,17 +94,11 @@ class _WorkerConfig(_Config):
         # whether each save was to be written at once
         self.saves: list[bool] = []
 
-        # the raw values of the core controllers, by controller and key
-        self.core: dict[tuple[str, str], Any] = {}
-
     def remove(self, key: str) -> None:
         self.data.pop(key, None)
 
     def save(self, immediate: bool = False) -> None:
         self.saves.append(immediate)
-
-    def get_raw_core_config_value(self, core_module: str, key: str, default: Any = None) -> Any:
-        return self.core.get((core_module, key), default)
 
 
 class _FoundServers:
@@ -391,11 +383,6 @@ def fixture_providers() -> Iterator[None]:
     for provider_dir in FIXTURE_PROVIDERS.iterdir():
         if f"music_assistant.providers.{provider_dir.name}" not in imported_before:
             purge_provider_modules(provider_dir.name)
-
-
-def page_on_a_free_port() -> AbstractContextManager[object]:
-    """Let the page of a worker listen on a free port of this machine only, not on port 8095."""
-    return patch.multiple(analysis_worker_page, DEFAULT_HOST="127.0.0.1", DEFAULT_SERVER_PORT=0)
 
 
 async def _wait_until(condition: Callable[[], bool], what: str) -> None:
@@ -1086,7 +1073,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
     async def _started_worker() -> MusicAssistant:
         mass = MusicAssistant(str(data), str(cache))
         try:
-            await mass.start_analysis_worker()
+            # the page on a free port of this machine only
+            await mass.start_analysis_worker("127.0.0.1", 0)
         except BaseException:
             await mass.stop_analysis_worker()
             raise
@@ -1097,7 +1085,6 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
             "music_assistant.controllers.discovery.controller.AsyncZeroconf", side_effect=_zeroconf
         ),
         patch.object(analysis_worker_servers, "AsyncServiceBrowser", autospec=True) as browser,
-        page_on_a_free_port(),
         patch("torch.set_num_threads"),
         patch("torch.set_num_interop_threads"),
         patch("torch.backends.nnpack.set_flags"),

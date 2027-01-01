@@ -10,16 +10,8 @@ from typing import TYPE_CHECKING, Any, Final
 from aiohttp import web
 from music_assistant_models.errors import ActionUnavailable
 
-from music_assistant.constants import (
-    CONF_BIND_IP,
-    CONF_BIND_PORT,
-    DEFAULT_HOST,
-    MASS_LOGGER_NAME,
-    MASS_LOGO,
-    RESOURCES_DIR,
-)
+from music_assistant.constants import MASS_LOGGER_NAME, MASS_LOGO, RESOURCES_DIR
 from music_assistant.controllers.streams.analysis_worker_mode import PairState
-from music_assistant.controllers.webserver.controller import DEFAULT_SERVER_PORT
 from music_assistant.helpers.webserver import Webserver
 
 if TYPE_CHECKING:
@@ -67,12 +59,17 @@ class AnalysisWorkerPage:
         self._worker = worker
         self._server = Webserver(LOGGER)
 
-    async def start(self) -> None:
-        """Start serving the page."""
-        bind_ip, bind_port = self._bind_address()
+    async def start(self, bind_ip: str, port: int) -> None:
+        """
+        Start serving the page.
+
+        :param bind_ip: The IP address to listen on.
+        :param port: The port to listen on.
+        :raises OSError: When the page can not listen there, as when the port is in use.
+        """
         await self._server.setup(
             bind_ip,
-            bind_port,
+            port,
             static_routes=[
                 ("GET", "/", self._handle_page),
                 ("GET", "/logo.png", partial(self._server.serve_static, MASS_LOGO)),
@@ -92,13 +89,6 @@ class AnalysisWorkerPage:
     def port(self) -> int | None:
         """Return the port the page is served on, None before it is."""
         return self._server.port
-
-    def _bind_address(self) -> tuple[str, int]:
-        """Return the address and port the page listens on: those of the web port of a server."""
-        config = self.mass.config
-        bind_ip = config.get_raw_core_config_value("webserver", CONF_BIND_IP, None)
-        bind_port = config.get_raw_core_config_value("webserver", CONF_BIND_PORT, None)
-        return str(bind_ip or DEFAULT_HOST), int(bind_port or DEFAULT_SERVER_PORT)
 
     async def _handle_page(self, request: web.Request) -> web.FileResponse:
         """Serve the page."""
