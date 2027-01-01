@@ -839,11 +839,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         is_playing: bool = False,
     ) -> None:
         """
-        Handle callback when an audiobook, podcast or podcast episode has been played.
+        Handle callback when an audiobook or podcast episode has been played.
 
         Syncs progress back to the Plex server using the timeline/progress API.
 
-        :param media_type: The media type (AUDIOBOOK, PODCAST or PODCAST_EPISODE).
+        :param media_type: The media type (AUDIOBOOK or PODCAST_EPISODE).
         :param prov_item_id: The provider-specific item id.
         :param fully_played: True when the item has been played to the end.
         :param position: Last known position in seconds.
@@ -851,16 +851,15 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         :param is_playing: True when currently playing.
         """
         library_type = self._get_library_type()
-        # an audiobook or podcast is an album in Plex, an episode is one of its tracks
+        # an audiobook is an album in Plex, an episode is a track
         plex_type: type[PlexAlbum | PlexTrack] = PlexAlbum
         if media_type == MediaType.AUDIOBOOK and library_type == LIBRARY_TYPE_AUDIOBOOKS:
             plex_key = prov_item_id.removeprefix(AUDIOBOOK_PREFIX)
-        elif media_type == MediaType.PODCAST and library_type == LIBRARY_TYPE_PODCASTS:
-            plex_key = prov_item_id.removeprefix(PODCAST_PREFIX)
         elif media_type == MediaType.PODCAST_EPISODE and library_type == LIBRARY_TYPE_PODCASTS:
             plex_key = prov_item_id.removeprefix(PODCAST_EPISODE_PREFIX)
             plex_type = PlexTrack
         else:
+            # a podcast is reported as played when it starts, only its episodes tell the progress
             return
 
         try:

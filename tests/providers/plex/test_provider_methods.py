@@ -1025,6 +1025,22 @@ class TestOnPlayed:
         assert updates == {("/library/metadata/3", expected_call): expected_args}
 
     @pytest.mark.asyncio
+    async def test_starting_a_podcast_marks_nothing(self, podcast_provider: Any) -> None:
+        """A podcast counts as played when it starts, which says nothing about its episodes."""
+        podcast = MagicMock()
+        call_log = self._setup_call_log(podcast_provider, podcast)
+
+        await podcast_provider.on_played(
+            MediaType.PODCAST,
+            "podcast:/library/metadata/100",
+            fully_played=True,
+            position=0,
+            media_item=MagicMock(),
+        )
+
+        assert call_log == []
+
+    @pytest.mark.asyncio
     async def test_an_unreachable_server_is_raised(self, podcast_provider: Any) -> None:
         """A report that can not reach the server fails, so further ones are not tried."""
         podcast_provider._run_async = AsyncMock(side_effect=ProviderUnavailableError("gone"))
