@@ -539,7 +539,12 @@ class SqueezelitePlayer(PlayerProtocol):
                 "queue_item_id": media.queue_item_id,
             },
         )
-        queue = self.mass.player_queues.get(media.source_id) if media.source_id else None
+        # a live source plays outside the queue, its source id is the id of the player
+        queue = (
+            self.mass.player_queues.get(media.source_id)
+            if media.source_id and media.media_type != MediaType.AUDIO_SOURCE
+            else None
+        )
         # live streams and announcements start on a smaller output buffer (tenths of a second)
         # to cut latency; a short announcement would never fill the default 2 second one
         low_latency_stream = media.media_type in (

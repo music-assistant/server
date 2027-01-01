@@ -195,13 +195,11 @@ class SqueezelitePlayerProvider(PlayerProvider):
         slimclient = self.slimproto.get_player(player_id) if self.slimproto else None
         media = slimclient.current_media if slimclient else None
         if media and (source_id := media.metadata.get("source_id")):
-            queue = self.mass.player_queues.get(cast("str", source_id))
+            queue_item_id = media.metadata.get("queue_item_id")
+            # a live source has no queue item, its source id is the id of the player
+            queue = self.mass.player_queues.get(cast("str", source_id)) if queue_item_id else None
             # the end of the previous track can still play while the queue is on the next one
-            if (
-                queue
-                and queue.current_item
-                and queue.current_item.queue_item_id == media.metadata.get("queue_item_id")
-            ):
+            if queue and queue.current_item and queue.current_item.queue_item_id == queue_item_id:
                 return queue.corrected_elapsed_time
             # a live source reports the position in its track, its stream plays on across them
             player = self.mass.players.get_player_by_protocol(player_id)

@@ -254,16 +254,17 @@ def _player_set_to(method: PlaybackMethod | None) -> tuple[SqueezelitePlayer, Ma
 
 
 @pytest.mark.parametrize(
-    ("media_type", "expected"),
+    ("media_type", "expected", "repeated"),
     [
-        (MediaType.RADIO, (64, 1)),
-        (MediaType.AUDIO_SOURCE, (64, 1)),
-        (MediaType.ANNOUNCEMENT, (64, 1)),
-        (MediaType.TRACK, (64, 20)),
+        (MediaType.RADIO, (64, 1), True),
+        # an AudioSource plays outside the queue, whose repeat is not for it
+        (MediaType.AUDIO_SOURCE, (64, 1), False),
+        (MediaType.ANNOUNCEMENT, (64, 1), True),
+        (MediaType.TRACK, (64, 20), True),
     ],
 )
 async def test_live_streams_start_on_a_smaller_buffer(
-    media_type: MediaType, expected: tuple[int, int]
+    media_type: MediaType, expected: tuple[int, int], repeated: bool
 ) -> None:
     """Radio, AudioSource and announcement streams start on a smaller buffer, also when repeated."""
     player, mass = _player_set_to(None)
@@ -277,10 +278,11 @@ async def test_live_streams_start_on_a_smaller_buffer(
         url="http://127.0.0.1:8097/stream.flac",
         media=PlayerMedia(uri="fake://x", media_type=media_type, source_id="queue_1"),
     )
-    # the repeat-one re-enqueue is scheduled, not awaited here
-    mass.call_later.call_args.args[1].close()
+    if repeated:
+        # the repeat-one re-enqueue is scheduled, not awaited here
+        mass.call_later.call_args.args[1].close()
 
-    assert slimplayer.play_url.call_count == 2
+    assert slimplayer.play_url.call_count == (2 if repeated else 1)
     for play_call in slimplayer.play_url.call_args_list:
         thresholds = (play_call.kwargs["stream_threshold"], play_call.kwargs["output_threshold"])
         assert thresholds == expected
