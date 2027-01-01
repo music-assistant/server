@@ -1323,6 +1323,111 @@ class TestStalePositionOnNewStream:
         assert player._attr_elapsed_time_last_updated > 1000.0
 
 
+class TestPositionOnNextStream:
+    """The stream enqueued on the device starts at its own position."""
+
+    FIRST_URL = "http://192.168.1.80:8097/single/abc/queue/first/uuid:test.flac"
+    NEXT_URL = "http://192.168.1.80:8097/single/abc/queue/next/uuid:test.flac"
+
+    def _play_first(self, provider: MagicMock, device: MagicMock) -> WiimPlayer:
+        """Return a player whose device is 58 s into the first stream."""
+        provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        provider.mass.streams.publish_ip = "192.168.1.80"
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+        device.play_mode = SOURCE_NETWORK
+        device.playing_status = PlayingStatus.PLAYING
+        device.event_data = {}
+        self._load(device, self.FIRST_URL, position=58)
+        player._update_ma_state_from_sdk_cache()
+        player._attr_elapsed_time = 58
+        player._attr_elapsed_time_last_updated = 1000.0
+        return player
+
+    @staticmethod
+    def _load(device: MagicMock, uri: str, position: int) -> None:
+        device.current_media = MagicMock(uri=uri, title="Song", duration=60, position=position)
+
+    async def test_the_next_stream_is_published_at_its_start(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The event that names the next stream does not show it at the previous position."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+        published: list[tuple[str | None, float | None]] = []
+
+        def _publish(**_kwargs: Any) -> None:
+            media = player._attr_current_media
+            published.append((media.uri if media else None, player._attr_elapsed_time))
+
+        player.update_state = MagicMock(side_effect=_publish)  # type: ignore[misc,method-assign]
+        self._load(mock_wiim_device, self.NEXT_URL, position=58)
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+
+        assert published == [(self.NEXT_URL, 0)]
+        assert player._attr_elapsed_time_last_updated is not None
+        assert player._attr_elapsed_time_last_updated > 1000.0
+
+    async def test_a_read_that_still_has_the_previous_position_is_ignored(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, clock: _FakeClock
+    ) -> None:
+        """Only a position the next stream can have reached is taken."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+        self._load(mock_wiim_device, self.NEXT_URL, position=58)
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+
+        clock.advance(0.5)
+        await player._sync_position()
+        assert player._attr_elapsed_time == 0
+
+        clock.advance(4.5)
+        mock_wiim_device.current_media.position = 5
+        await player._sync_position()
+        assert player._attr_elapsed_time == 5
+
+    async def test_an_event_of_the_same_stream_keeps_the_position(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A pause or a seek of the stream that plays does not start its position over."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+
+        assert player._attr_elapsed_time == 58
+        assert player._attr_elapsed_time_last_updated == 1000.0
+
+    async def test_a_session_of_an_app_keeps_its_position(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A stream that is not ours can start anywhere, so its position is left to the read."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+
+        self._load(mock_wiim_device, "http://192.168.1.99/app.flac", position=120)
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 120
+
+    async def test_a_handed_over_file_keeps_its_start_check(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A file of play_media is still checked when the device first reports the old stream."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+        mock_provider.mass.streams.resolve_stream_url = AsyncMock(return_value=self.NEXT_URL)
+        mock_provider.mass.streams.stream_url_serves_as_file = MagicMock(return_value=True)
+
+        await player.play_media(PlayerMedia(uri="library://track/2", title="Song"))
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        self._load(mock_wiim_device, self.NEXT_URL, position=58)
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await player._sync_position()
+
+        # the device loads the file at 58 s, so it gets the file a second time
+        assert mock_wiim_device.async_play.await_count == 2
+
+
 class TestPollRefreshesTransportState:
     """Polling must correct state the device stopped pushing events for."""
 

@@ -156,7 +156,8 @@ class WiimPlayer(PlayerProtocol):
         self._last_logged_sdk_uri: str | None = None
         self._last_logged_sdk_status: PlayingStatus | None = None
         self._ma_stream_uri: str | None = None
-        # the stream URL MA last handed the device and the monotonic time it did so
+        # the stream URL MA last handed the device, or the enqueued one it went on to, and the
+        # monotonic time of that
         self._ma_stream_sent: tuple[str, float] | None = None
         # the vendor the device names while it plays a stream of ours, None while it plays none
         self._ma_session_vendor: str | None = None
@@ -581,6 +582,7 @@ class WiimPlayer(PlayerProtocol):
         self, service: UpnpService, state_variables: list[UpnpStateVariable[typing.Any]]
     ) -> None:
         """Handle AVTransport events from the SDK."""
+        self._restart_position_on_next_stream()
         event_data = self.device.event_data
         if transport_state := event_data.get("TransportState"):
             try:
@@ -909,6 +911,23 @@ class WiimPlayer(PlayerProtocol):
             self.logger.debug("Failed to refresh status for %s: %s", self._attr_name, err)
             return
         self._update_ma_state_from_sdk_cache()
+
+    def _restart_position_on_next_stream(self) -> None:
+        """Start the position over once the device went on to the stream enqueued on it."""
+        uri = self._loaded_uri()
+        played = self._attr_current_media
+        if (
+            # play_media sets the position of a stream it hands over
+            self._ma_stream_uri is not None
+            or played is None
+            or uri == played.uri
+            or not is_own_stream(uri, self._own_stream_hosts)
+        ):
+            return
+        # the event brings no position, so the one of the previous stream would count on
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        self._ma_stream_sent = (uri, time.monotonic())
 
     async def _sync_position(self) -> None:
         """Fetch fresh position from the device and update state."""

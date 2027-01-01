@@ -252,7 +252,8 @@ would take it apart.
   on therefore also sends a play. Bluetooth is left out, because a play there can start the phone.
 - **Stale position on a new stream.** Right after a handover the device can report the new stream at
   its end, or at the position the previous content was at. A position is only taken once it fits
-  the time since the handover, with 2 seconds of slack, for at most 10 seconds.
+  the time since the handover, with 2 seconds of slack, for at most 10 seconds. The same goes for
+  the enqueued stream: the event that names it brings no position, so its position starts at 0 then.
 - **File loaded past its start.** The firmware loads a new file where an earlier seek on the device
   went, and drops it when that is past the end. It does this once, so the file is handed over a
   second time when its first position read is too far in.
