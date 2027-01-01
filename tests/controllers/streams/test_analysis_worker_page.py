@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import socket
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -256,6 +257,29 @@ async def test_a_pair_request_only_goes_to_a_music_assistant_server(
     assert other_site.asked == ["/info"]
 
 
+@pytest.mark.parametrize(
+    "other_site",
+    [(200, '{"server_id": "some-id", "server_version": "2.11.0"}')],
+    ids=["a server that takes no pair requests"],
+    indirect=True,
+)
+async def test_a_failed_pair_request_keeps_its_cause_for_the_log(
+    bench: _Bench, other_site: _OtherSite, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The reason of a pair request that failed is in plain words, its cause is in the log."""
+    caplog.set_level(logging.WARNING, "music_assistant.analysis_worker")
+    await bench.worker.start()
+
+    await bench.worker.request_pairing(other_site.url, "Mac mini")
+
+    attempt = _attempt(bench)
+    assert (attempt.state, attempt.reason) == (PairState.FAILED, "Could not reach the server")
+    [logged] = [text for text in caplog.messages if text.startswith("The pair request to")]
+    assert logged.startswith(
+        f"The pair request to {other_site.url} failed: Could not reach the server (404, "
+    )
+
+
 async def test_a_pair_request_the_server_has_no_room_for_fails(rig: _Rig, bench: _Bench) -> None:
     """A server that takes no more pair requests tells the worker why."""
     others = [await PairRequest.open(rig.http_session, rig.url, f"Other {n}") for n in range(3)]
@@ -400,9 +424,10 @@ async def test_worker_stays_at_its_address_without_its_server_elsewhere(
 
 
 async def test_a_refusal_at_an_announced_address_does_not_unpair_the_worker(
-    rig: _Rig, bench: _Bench
+    rig: _Rig, bench: _Bench, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Only the address a worker was paired at can tell it that it is not paired any more."""
+    caplog.set_level(logging.WARNING, "music_assistant.analysis_worker")
     bench.found.append(FoundServer(SERVER_ID, SERVER_NAME, SERVER_VERSION, rig.url))
     await bench.worker.start()
 
@@ -414,7 +439,11 @@ async def test_a_refusal_at_an_announced_address_does_not_unpair_the_worker(
     )
 
     assert bench.worker.pairing == stale
-    assert (bench.worker.link_problem or "").startswith("Could not reach the server")
+    # in plain words: what the network said is for the log
+    assert bench.worker.link_problem == "Could not reach the server"
+    [logged] = [text for text in caplog.messages if text.startswith("No link to the server")]
+    assert logged.startswith("No link to the server: Could not reach the server (")
+    assert "server.invalid" in logged
 
 
 async def test_a_server_that_answers_is_not_looked_for_elsewhere(bench: _Bench) -> None:
@@ -707,6 +736,7 @@ async def test_page_sends_the_pair_request_and_shows_its_code(
     shown = await page.status()
     assert shown["view"] == "paired"
     assert shown["pairing"] == {
+        "server_name": None,
         "server_url": rig.url.rstrip("/"),
         "connected": True,
         "problem": None,
@@ -716,7 +746,7 @@ async def test_page_sends_the_pair_request_and_shows_its_code(
     # a worker with a link is not paired again from its page
     assert await page.post("pair", server=rig.url, name="Mac mini") == (
         409,
-        "This analysis worker can not send a pair request now",
+        "This worker can not send a pair request now.",
     )
     assert _pending(rig) == []
     # what the page gets never holds the key, and nothing names the track
@@ -727,6 +757,29 @@ async def test_page_sends_the_pair_request_and_shows_its_code(
     assert pairing.key.hex() not in text
     assert "key" not in text
     assert "secret" not in text
+
+
+async def test_page_answers_a_pair_request_it_refuses_in_its_own_words(
+    bench: _Bench, page: _Page
+) -> None:
+    """Nothing of an error of the worker reaches the answer of the page."""
+    refusal = ActionUnavailable("What went wrong inside")
+    with patch.object(bench.worker, "request_pairing", AsyncMock(side_effect=refusal)):
+        answer = await page.post("pair", server=NO_SERVER, name="Mac mini")
+
+    assert answer == (409, "This worker can not send a pair request now.")
+
+
+async def test_page_names_the_server_the_worker_is_paired_with(bench: _Bench, page: _Page) -> None:
+    """The page shows the name its server announces, which no other server stands in for."""
+    pairing = bench.pair()
+    bench.found.append(FoundServer("id-other", "Attic", "2.12.1", pairing.server_url))
+    assert (await page.status())["pairing"]["server_name"] is None
+
+    bench.found.append(FoundServer(SERVER_ID, "Living room", "2.12.0", pairing.server_url))
+
+    shown = (await page.status())["pairing"]
+    assert (shown["server_name"], shown["server_url"]) == ("Living room", pairing.server_url)
 
 
 async def test_page_suggests_the_name_of_this_machine(rig: _Rig, page: _Page) -> None:
@@ -778,7 +831,7 @@ async def test_page_of_a_paired_worker_without_a_link_offers_to_pair_again(
     assert (shown["view"], shown["can_pair"]) == ("pair", True)
     assert shown["pairing"]["server_url"] == stale.server_url
     assert shown["pairing"]["connected"] is False
-    assert shown["pairing"]["problem"].startswith("Could not reach the server")
+    assert shown["pairing"]["problem"] == "Could not reach the server"
 
 
 @pytest.mark.parametrize("path", ["pair", "cancel"])
@@ -796,7 +849,11 @@ async def test_page_refuses_a_change_that_is_not_its_own(
 
     status, text = await page.post(path, origin, server=rig.url, name="Mac mini")
 
-    assert (status, text) == (403, "Only the page of this worker may do this")
+    assert (status, text) == (
+        403,
+        "The worker only takes this from its own page. Open this page at the address of the "
+        "machine the worker runs on, and try again.",
+    )
     # no pair request was sent, and the one that waited was not taken back
     assert len(_pending(rig)) == (1 if path == "cancel" else 0)
     assert len(rig.pool.pair_requests._recent) == (1 if path == "cancel" else 0)
@@ -845,11 +902,22 @@ async def test_page_refuses_a_pair_request_it_can_not_read(
 
 async def test_page_listens_on_the_web_port_of_a_server(bench: _Bench) -> None:
     """The page is on port 8095 of every address, unless the webserver settings name another."""
-    page = AnalysisWorkerPage(bench.mass, bench.worker)
+    worker_page = AnalysisWorkerPage(bench.mass, bench.worker)
+    assert worker_page._bind_address() == ("0.0.0.0", 8095)
 
-    assert page._bind_address() == ("0.0.0.0", 8095)
-
-    bench.config.core[("webserver", "bind_port")] = 8123
-    assert page._bind_address() == ("0.0.0.0", 8123)
-    bench.config.core[("webserver", "bind_ip")] = "192.0.2.7"
-    assert page._bind_address() == ("192.0.2.7", 8123)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+    bench.config.core[("webserver", "bind_ip")] = "127.0.0.1"
+    bench.config.core[("webserver", "bind_port")] = free_port
+    bench.mass.version = WORKER_VERSION
+    await worker_page.start()
+    try:
+        assert worker_page.port == free_port
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(f"http://127.0.0.1:{free_port}/status") as response,
+        ):
+            assert response.status == 200
+    finally:
+        await worker_page.close()

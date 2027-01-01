@@ -40,6 +40,13 @@ _PAGE_HEADERS: Final = {
     ),
 }
 
+# what the page shows when the worker refuses what it asked
+_NOT_NOW: Final = "This worker can not send a pair request now."
+_NOT_OWN_PAGE: Final = (
+    "The worker only takes this from its own page. Open this page at the address of the "
+    "machine the worker runs on, and try again."
+)
+
 
 class AnalysisWorkerPage:
     """
@@ -110,7 +117,7 @@ class AnalysisWorkerPage:
         try:
             await self._worker.request_pairing(address, name.strip() or _default_name())
         except ActionUnavailable as err:
-            raise web.HTTPConflict(text=str(err)) from err
+            raise web.HTTPConflict(text=_NOT_NOW) from err
         return web.json_response(self._status())
 
     async def _handle_cancel(self, request: web.Request) -> web.Response:
@@ -159,6 +166,15 @@ class AnalysisWorkerPage:
             },
             "pairing": pairing
             and {
+                # as the server announces it, which it only does while it runs
+                "server_name": next(
+                    (
+                        server.name
+                        for server in worker.servers
+                        if server.server_id == pairing.server_id
+                    ),
+                    None,
+                ),
                 "server_url": pairing.server_url,
                 "connected": worker.connected,
                 "problem": worker.link_problem,
@@ -178,7 +194,7 @@ async def _body_of_own_page(request: web.Request) -> dict[str, Any]:
     # a page elsewhere in the browser of the user could post to this worker too; the scheme
     # is left out, as a proxy in front of the worker may have changed it
     if request.headers.get("Origin", "").partition("://")[2] != request.host:
-        raise web.HTTPForbidden(text="Only the page of this worker may do this")
+        raise web.HTTPForbidden(text=_NOT_OWN_PAGE)
     # which a form of another page can not send
     if request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType(text="Send JSON")

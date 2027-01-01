@@ -276,6 +276,7 @@ class AnalysisWorker:
             request = await PairRequest.open(self._http_session, attempt.server.url, name)
         except (ServerNotFoundError, AnalysisLinkError) as err:
             attempt.state, attempt.reason = PairState.FAILED, str(err)
+            LOGGER.warning("The pair request to %s failed: %s", address, _with_cause(err))
             return
         if self._pair_attempt is not attempt:
             # cancelled while it was opened
@@ -468,11 +469,10 @@ class AnalysisWorker:
             moved = self._servers.with_id(pairing.server_id)
             if err.close_code is not None or moved is None or moved.url == pairing.server_url:
                 raise
-            try:
+            with suppress(AnalysisLinkError):
                 return await AnalysisLink.connect(self._http_session, moved.url, *hello), moved.url
-            except AnalysisLinkError:
-                # only the address this worker was paired at tells why it has no link
-                raise err from None
+            # only the address this worker was paired at tells why it has no link
+            raise
         return link, pairing.server_url
 
     def _link_failed(self, err: AnalysisLinkError) -> None:
@@ -485,7 +485,7 @@ class AnalysisWorker:
             return
         if (problem := str(err)) != self._link_problem:
             self._link_problem = problem
-            LOGGER.warning("No link to the server: %s", problem)
+            LOGGER.warning("No link to the server: %s", _with_cause(err))
         now = self.mass.loop.time()
         if self._retry_at > now:
             # links that end together are one failure
@@ -644,6 +644,11 @@ async def _queued_audio(queue: _AudioQueue) -> AsyncIterator[bytes]:
     """Yield the audio of a session as it comes in, up to its end."""
     while (chunk := await queue.get()) is not None:
         yield chunk
+
+
+def _with_cause(err: Exception) -> str:
+    """Return an error for the log: with what caused it, which its own text leaves out."""
+    return f"{err} ({err.__cause__})" if err.__cause__ else str(err)
 
 
 def _session_count() -> int:

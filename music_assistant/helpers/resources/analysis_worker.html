@@ -47,6 +47,12 @@
             margin-bottom: 12px;
         }
 
+        h3 {
+            font-size: 15px;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+
         section p,
         ol,
         .notice {
@@ -105,7 +111,8 @@
         }
 
         .servers button span,
-        li span {
+        li span,
+        #paired-address {
             display: block;
             color: var(--text-secondary);
             font-size: 13px;
@@ -171,6 +178,7 @@
         </div>
 
         <p id="offline" class="notice problem" hidden>This page can not reach the worker. Check that it is still running.</p>
+        <p id="refused" class="notice problem" hidden></p>
 
         <section id="view-request" hidden>
             <h2>Approve this worker on your server</h2>
@@ -187,7 +195,7 @@
 
         <section id="view-paired" hidden>
             <h2>Paired with your server</h2>
-            <p><strong id="paired-server"></strong></p>
+            <p><strong id="paired-server"></strong><span id="paired-address" hidden></span></p>
             <p id="paired-connected" class="notice success">Connected. This worker analyzes the tracks the server sends it.</p>
             <p id="paired-connecting" class="notice">Connecting to the server…</p>
             <dl class="counts">
@@ -205,7 +213,11 @@
 
         <section id="view-pair" hidden>
             <h2 id="pair-title">Pair this worker with your server</h2>
-            <p id="pair-problem" class="notice problem" hidden>This worker is paired with the server at <strong id="problem-server"></strong> but has no connection to it: <span id="problem-reason"></span>. It keeps trying. If that server is gone, or you removed this worker there, pair it again below.</p>
+            <p id="pair-problem" class="notice problem" hidden>This worker is paired with the server at <strong id="problem-server"></strong> but has no connection to it: <span id="problem-reason"></span>. It keeps trying, so a server that restarts or is switched off for a while needs nothing from you.</p>
+            <div id="pair-again" hidden>
+                <h3>Pair this worker again</h3>
+                <p class="hint">Only when that server is gone for good, or was set up anew.</p>
+            </div>
             <p id="outcome-refused" class="notice problem" hidden>The server rejected the pair request.</p>
             <p id="outcome-expired" class="notice problem" hidden>The pair request expired before it was approved. Send a new one.</p>
             <p id="outcome-failed" class="notice problem" hidden>The pair request failed: <span id="failed-reason"></span>. <span id="failed-versions" hidden>A worker and its server need about the same version of Music Assistant: the server runs <span id="failed-server-version"></span>, this worker <span id="failed-worker-version"></span>.</span></p>
@@ -290,14 +302,19 @@
 
             const pairing = status.pairing;
             const problem = pairing && pairing.problem;
-            setText("pair-title", pairing ? "Pair this worker again" : "Pair this worker with your server");
+            const nothingRuns = status.providers.length > 0 && status.providers.every((provider) => provider.problem);
+            setText("pair-title", problem ? "No connection to your server" : "Pair this worker with your server");
             show("pair-problem", problem);
+            show("pair-again", problem);
             if (pairing) {
-                setText("paired-server", pairing.server_url);
+                setText("paired-server", pairing.server_name || pairing.server_url);
+                setText("paired-address", pairing.server_url);
+                show("paired-address", pairing.server_name);
                 setText("problem-server", pairing.server_url);
                 setText("problem-reason", problem || "");
                 show("paired-connected", pairing.connected);
-                show("paired-connecting", !pairing.connected);
+                // a worker on which nothing runs opens no link
+                show("paired-connecting", !pairing.connected && !nothingRuns);
             }
             setText("tracks-in-progress", status.tracks_in_progress);
             setText("tracks-analysed", status.tracks_analysed);
@@ -315,7 +332,7 @@
             element("send").disabled = sending || !status.can_pair;
             element("cancel").disabled = sending;
 
-            show("no-providers", status.providers.length > 0 && status.providers.every((provider) => provider.problem));
+            show("no-providers", nothingRuns);
             listOf("providers", status.providers, "li", (provider) => {
                 if (provider.version !== null) return [provider.name, `Runs here, version ${provider.version}`];
                 return [provider.name, provider.problem || "Loading…"];
@@ -334,13 +351,20 @@
 
         async function post(path, body) {
             sending = true;
+            show("refused", false);
             element("send").disabled = element("cancel").disabled = true;
             try {
-                await fetch(path, {
+                const response = await fetch(path, {
                     method: "POST",
                     headers: {"Content-Type": "application/json"},
                     body: JSON.stringify(body),
                 });
+                if (!response.ok) {
+                    // the worker answers in plain text, what stands in front of it may not
+                    const plain = (response.headers.get("Content-Type") || "").startsWith("text/plain");
+                    setText("refused", plain ? await response.text() : `The worker did not take this (error ${response.status}).`);
+                    show("refused", true);
+                }
             } catch {
                 show("offline", true);
             }

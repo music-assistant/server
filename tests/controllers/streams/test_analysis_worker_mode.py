@@ -688,7 +688,7 @@ async def test_a_link_that_fails_is_opened_again_after_a_growing_wait(
 
     monkeypatch.setattr("random.uniform", _spread)
     spread = 1.25 if most_spread else 1.0
-    down = AnalysisLinkError("Could not reach the server: down")
+    down = AnalysisLinkError("Could not reach the server")
     first, second = _ScriptedLink(), _ScriptedLink()
     links = bench.script_links(*[down] * 8, first, second, down)
     await bench.worker.start()
@@ -721,13 +721,13 @@ async def test_the_reason_of_a_missing_link_is_kept_while_the_worker_has_none(
     bench: _Bench,
 ) -> None:
     """The worker tells why it has no link to its server, until it has one again."""
-    links = bench.script_links(*[AnalysisLinkError("Could not reach the server: down")] * 3)
+    links = bench.script_links(*[AnalysisLinkError("Could not reach the server")] * 3)
     await bench.worker.start()
     bench.pair()
 
     await asyncio.sleep(2)
     assert len(links.asked_at) == 2
-    assert bench.worker.link_problem == "Could not reach the server: down"
+    assert bench.worker.link_problem == "Could not reach the server"
 
     await asyncio.sleep(100)
     assert len(links.opened) == 2
@@ -781,7 +781,7 @@ async def test_a_refused_protocol_is_told_as_the_reason(
     """The reason a server gives for its refusal is what the worker tells."""
     reason = "Unsupported link protocol 99, this server speaks 1: update Music Assistant"
     refused = [_ScriptedLink(), _ScriptedLink()]
-    links = bench.script_links(*refused, AnalysisLinkError("Could not reach the server: down"))
+    links = bench.script_links(*refused, AnalysisLinkError("Could not reach the server"))
     await bench.worker.start()
     bench.pair()
     for link in refused:

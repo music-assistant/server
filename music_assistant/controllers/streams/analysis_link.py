@@ -515,7 +515,7 @@ async def _open_websocket(
     except TimeoutError as err:
         raise AnalysisLinkError("Could not reach the server: it did not answer in time") from err
     except (ClientError, OSError) as err:
-        raise AnalysisLinkError(f"Could not reach the server: {err}") from err
+        raise AnalysisLinkError("Could not reach the server") from err
 
 
 @asynccontextmanager
