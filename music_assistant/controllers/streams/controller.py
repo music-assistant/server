@@ -486,8 +486,8 @@ class StreamsController(CoreController):
         Return whether smart crossfade uses the analysis of the tracks on this server.
 
         Requires a large-enough audio buffer (at least balanced) and a loaded
-        smart fades audio analysis provider. Otherwise smart crossfade only follows
-        how a track ends.
+        smart fades audio analysis provider. Otherwise smart crossfade only listens
+        to how a track ends and the next one starts.
         """
         buffer_size = BufferSize(
             self.mass.config.get_raw_core_config_value(
@@ -525,17 +525,25 @@ class StreamsController(CoreController):
         """
         Return whether the smart crossfades of a queue are planned from the analysis of the tracks.
 
-        Otherwise they only follow how a track ends: always without the analysis, and with it on
-        a queue that is set to radio style. Says nothing of the crossfade mode of the queue.
+        They are not without the analysis, nor on a queue that is set to radio style. Says
+        nothing of the crossfade mode of the queue.
 
         :param queue_id: The queue to return it for.
         """
+        return self.smart_fades_use_analysis and not self.plays_radio_style(queue_id)
+
+    def plays_radio_style(self, queue_id: str | None) -> bool:
+        """
+        Return whether the smart crossfades of a queue are in radio style.
+
+        :param queue_id: The queue to return it for, None for audio that plays without one.
+        """
         return (
-            self.smart_fades_use_analysis
+            queue_id is not None
             and self.mass.config.get_effective_player_queue_config_value(
                 queue_id, CONF_SMART_CROSSFADE_STYLE, SmartCrossfadeStyle.AUTOMATIC
             )
-            != SmartCrossfadeStyle.RADIO
+            == SmartCrossfadeStyle.RADIO
         )
 
     def source_normalizes_audio(self, streamdetails: StreamDetails) -> bool:
