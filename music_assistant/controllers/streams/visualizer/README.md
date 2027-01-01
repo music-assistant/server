@@ -58,6 +58,14 @@ Beats are the exception. They come from the smart fades analysis, which is ready
 
 Someone who joins while something plays gets the frames that are still ahead right away. Spectrum, loudness and onsets are only computed while someone asks for them, so whoever is the first to do so on a player that is watched already gets those up to 5 seconds later.
 
+## One Level for Every Track
+
+The buffer holds a track as it was mastered, and a quiet master is easily 10 dB below a loud one: a sixth of the height of the spectrum. So every item is brought to the same loudness before it is drawn (`DRAWING_LOUDNESS`), and a visualizer needs no automatic level of its own for that.
+
+It takes the loudness that volume normalization plays the item at: the measured one, or the estimate its gain is based on while there is none. What nobody knows the loudness of is drawn as it is. Peaks that no longer fit are cut off.
+
+The level is not the target the user listens at. That one is lower, and would leave part of the 8 bits of the waveform unused. At -9 LUFS, a common modern master stays as it is.
+
 ## Wire Format
 
 The reference for apps that draw. The WebSocket is `/visualizer` on the webserver (the port of the app and the API). Over remote access it is the data channel `visualizer`, or `ws:visualizer:<unique id>` for more than one at a time. The MilkDrop provider serves the same under the address `/milkdrop_visualizer` (channel `milkdrop_visualizer`) while it is loaded.
@@ -107,4 +115,4 @@ From the viewer:
 | peak | 20 | uint8, the strength of an onset (1 to 255). Only sent when there is one. |
 | waveform | 22 | 1024 mono samples as uint8, 128 is zero. The windows follow each other without a gap or an overlap, and the timestamp is the end of the window. |
 
-Spectrum and loudness come 30 times a second of audio. Frames of one type come in the order they are heard, which does not hold between types.
+The levels are those the audio is [drawn at](#one-level-for-every-track), not those of the file or of what the player plays. Spectrum and loudness come 30 times a second of audio. Frames of one type come in the order they are heard, which does not hold between types.
