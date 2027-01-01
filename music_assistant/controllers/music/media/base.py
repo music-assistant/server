@@ -1030,7 +1030,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         items below it.
 
         :param item_id: The collection ID.
-        :param search: Only include items whose name contains this text.
+        :param search: Only include items whose name contains this text, also those in a
+            subfolder, and subfolders whose own name does.
         :param limit: Maximum number of items to return; omitted or 0 returns them all.
         :param offset: Number of items to skip.
         :param favorite: Only include the items the current user likes (True) or dislikes (False).
@@ -1061,6 +1062,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             raise MediaNotFoundError(f"Collection {path.titles[-1]} not found.")
 
         hidden_sources = self._hidden_sources()
+        normalized_search = create_safe_string(search or "", True, True)
         items: UniqueList[ItemCls | MediaCollection[ItemCls]] = UniqueList()
         metadata = MediaCollectionMetadata()
         collection_type = CollectionType(db_rows[0]["collection_type"])
@@ -1071,6 +1073,15 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             row_items = self._parse_collection_items(db_row, hidden_sources, summary=False)
             if favorite is not None:
                 row_items = UniqueList(x for x in row_items if x.favorite is favorite)
+            # a subfolder found by its own name keeps all of its items
+            if search and normalized_search not in create_safe_string(
+                db_row["name"] or "", True, True
+            ):
+                row_items = UniqueList(
+                    x
+                    for x in row_items
+                    if normalized_search in create_safe_string(x.name, True, True)
+                )
             if db_row["name"] is None:
                 items.extend(row_items)
             elif row_items:
@@ -1079,13 +1090,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                         db_row, row_items, hidden_sources, parents=path.titles
                     )
                 )
-        if search:
-            normalized_search = create_safe_string(search, True, True)
-            items = UniqueList(
-                item
-                for item in items
-                if normalized_search in create_safe_string(item.name, True, True)
-            )
         if offset or limit:
             items = UniqueList(items[offset : offset + limit] if limit else items[offset:])
         return MediaCollection[ItemCls | MediaCollection[ItemCls]](
