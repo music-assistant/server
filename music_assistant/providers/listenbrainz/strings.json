@@ -1,13 +1,18 @@
 {
   "config_entries": {
     "user_token": {
-      "label": "User token",
-      "description": "Your personal ListenBrainz token. You find it on listenbrainz.org, under Settings."
+      "label": "User token"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Enter your ListenBrainz token",
+      "description": "ListenBrainz recognizes you by a personal token.\n\n1. Open your [ListenBrainz settings](https://listenbrainz.org/settings/) and sign in. An account is free.\n\n2. Copy the user token you see there and paste it below."
     }
   },
   "errors": {
     "connection_failed": "Could not connect to ListenBrainz. Please try again later.",
-    "token_invalid": "ListenBrainz does not accept your user token. Copy it again from listenbrainz.org and reconfigure this provider."
+    "token_invalid": "ListenBrainz does not accept your user token. Copy it again from your ListenBrainz settings."
   },
   "manifest": {
     "description": "Shows the most played tracks of an artist, as counted by ListenBrainz, when none of your music services ranks them."

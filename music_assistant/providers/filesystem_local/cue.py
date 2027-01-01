@@ -455,6 +455,7 @@ class CueSheetHandler:
             bit_depth=tags.bits_per_sample,
             channels=tags.channels,
             bit_rate=tags.bit_rate,
+            spatial_format=tags.spatial_format,
         )
 
     @staticmethod

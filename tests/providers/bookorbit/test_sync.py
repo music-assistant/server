@@ -613,6 +613,7 @@ def _sync_details_without_mapping_details(provider: BookOrbitProvider) -> Audiob
         item_id=1,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
         images=[],
+        rating=None,
         provider_mappings={
             ProviderMapping(
                 item_id="1",
@@ -625,7 +626,6 @@ def _sync_details_without_mapping_details(provider: BookOrbitProvider) -> Audiob
         artist_links=frozenset(),
         authors=(),
         narrators=(),
-        collections=[],
         fully_played=None,
         resume_position_ms=None,
         resume_position_timestamp=None,
@@ -794,6 +794,7 @@ async def test_sync_library_keeps_fingerprint_when_library_write_fails(
         item_id=10,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
         images=[],
+        rating=None,
         provider_mappings={
             ProviderMapping(
                 item_id=book_id,
@@ -806,7 +807,6 @@ async def test_sync_library_keeps_fingerprint_when_library_write_fails(
         artist_links=frozenset(),
         authors=(),
         narrators=(),
-        collections=[],
         fully_played=None,
         resume_position_ms=None,
         resume_position_timestamp=None,

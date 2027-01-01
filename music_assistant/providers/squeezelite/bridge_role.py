@@ -9,7 +9,7 @@ session, as it does for a Sendspin player that follows the sample rate of what i
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from aiosendspin.server.roles.registry import register_role
 
@@ -29,6 +29,8 @@ class SlimprotoBridgeRole(SelectableFormatBridgeRole):
     The delay of a slimproto player is the sync delay setting of that player, which its bridge
     applies.
     """
+
+    follows_underlying_quality: ClassVar[bool] = True
 
     # returns the most bits a sample of the next stream has, None when that is not known
     _bit_depth_limit: Callable[[], int | None] | None = None

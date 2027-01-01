@@ -1,4 +1,4 @@
-"""The handshake of the websocket routes that a client streams audio to."""
+"""The handshake of the websocket routes that carry audio, or what a visualizer draws of it."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ REJECTED_CLOSE_CODE = 4001
 
 
 class WebsocketHandshake:
-    """Logs the client of an audio websocket route in and reads its first messages."""
+    """Logs the client of a websocket route in and reads its first messages."""
 
     def __init__(
         self,
@@ -58,7 +58,7 @@ class WebsocketHandshake:
         self, request: web.Request, ws: web.WebSocketResponse, scope: Scope, refusal: str
     ) -> User | None:
         """
-        Authenticate a client connection, mirroring the visualizer relay handshake.
+        Authenticate a client connection.
 
         Ingress requests are authenticated by Home Assistant via headers; everything
         else must send `{"type": "auth", "token": ...}` first.
@@ -69,6 +69,23 @@ class WebsocketHandshake:
         :param refusal: The reason a user without the scope is rejected with.
         :return: The user, None when the connection was rejected.
         """
+        signed_in = await self.sign_in(request, ws, scope, refusal)
+        return signed_in[0] if signed_in else None
+
+    async def sign_in(
+        self, request: web.Request, ws: web.WebSocketResponse, scope: Scope, refusal: str
+    ) -> tuple[User, dict[str, object]] | None:
+        """
+        Authenticate a client connection whose auth message says more than its token.
+
+        :param request: The incoming HTTP request.
+        :param ws: The prepared WebSocket response.
+        :param scope: The scope the user needs.
+        :param refusal: The reason a user without the scope is rejected with.
+        :return: The user and the auth message, which is empty for an Ingress request as
+            that sends none. None when the connection was rejected.
+        """
+        message: dict[str, object] | None = None
         if is_request_from_ingress_proxy(request):
             user = await get_authenticated_user(request)
         elif (message := await self.read_message(request, ws, "auth")) is None:
@@ -91,7 +108,7 @@ class WebsocketHandshake:
         if not has_scope(user, scope):
             await self.reject(request, ws, refusal)
             return None
-        return user
+        return user, message or {}
 
     async def read_message(
         self, request: web.Request, ws: web.WebSocketResponse, expected_type: str

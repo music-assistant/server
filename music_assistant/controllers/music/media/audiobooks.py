@@ -38,7 +38,11 @@ from music_assistant.controllers.music.constants import (
     MATCH_SEARCH_LIMIT,
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
-from music_assistant.controllers.music.helpers import ResumePoint, select_resume_point
+from music_assistant.controllers.music.helpers import (
+    ResumePoint,
+    is_only_source,
+    select_resume_point,
+)
 from music_assistant.controllers.music.listing_cache import Listing
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
@@ -581,12 +585,19 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         """Update existing record in the database."""
         db_id = int(item_id)  # ensure integer
         cur_item = await self.get_library_item(db_id)
+        # plain names and series are shared by all providers of the book,
+        # so only a sole one replaces them
+        sole_provider = is_only_source(update.provider, cur_item.provider_mappings)
         metadata = update.metadata if overwrite else cur_item.metadata.update(update.metadata)
         if not overwrite and update.metadata.images is not None:
             # audiobooks have no image picker, so keep the cover in sync with the
             # provider instead of accumulating merged entries
             metadata.images = update.metadata.images
-        metadata = await self._metadata_with_merged_collections(db_id, metadata, update)
+        # a metadata refresh passes the book itself, with the series to keep
+        refreshed = update.provider == "library" and int(update.item_id) == db_id
+        metadata = await self._metadata_with_merged_collections(
+            db_id, metadata, update, replace_series=overwrite or sole_provider or refreshed
+        )
         cur_item.external_ids.update(update.external_ids)
         name = update.name if overwrite else cur_item.name
         sort_name = update.sort_name if overwrite else cur_item.sort_name or update.sort_name
@@ -595,8 +606,6 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         _update_narrators = [narrator for narrator in update.narrators if isinstance(narrator, str)]
         _cur_authors = [author for author in cur_item.authors if isinstance(author, str)]
         _cur_narrators = [narrator for narrator in cur_item.narrators if isinstance(narrator, str)]
-        # plain names are shared by all providers of the book, so only a sole one replaces them
-        owns_names = {x.provider_instance for x in cur_item.provider_mappings} == {update.provider}
         await self.mass.music.database.update(
             self.db_table,
             {"item_id": db_id},
@@ -608,12 +617,12 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
                 "publisher": cur_item.publisher or update.publisher,
                 "authors": serialize_to_json(
                     _update_authors
-                    if overwrite or (owns_names and _update_authors)
+                    if overwrite or (sole_provider and _update_authors)
                     else _cur_authors or _update_authors
                 ),
                 "narrators": serialize_to_json(
                     _update_narrators
-                    if overwrite or (owns_names and _update_narrators)
+                    if overwrite or (sole_provider and _update_narrators)
                     else _cur_narrators or _update_narrators
                 ),
                 "duration": update.duration if overwrite else cur_item.duration or update.duration,
@@ -636,7 +645,9 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         )
         await self.set_provider_mappings(db_id, provider_mappings, overwrite)
         self.logger.debug("updated %s in database: (id %s)", update.name, db_id)
-        if set_playlog:
+        # setting the playlog drops the progress stored for the provider's own item, so only do
+        # that when the update brings a resume point to replace it
+        if set_playlog and ResumePoint.from_item(update) is not None:
             await self._set_playlog(db_id, update)
         await self._set_artist_mappings(update, db_id, overwrite=overwrite)
 
@@ -729,7 +740,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         self, provider_mappings: Iterable[ProviderMapping]
     ) -> tuple[str, str, dict[str, Any]]:
         """Return extra (columns, joins, params) for the audiobooks sync-details query."""
-        # the sync loop needs the stored authors/narrators (linked and plain) and collections
+        # the sync loop needs the stored authors/narrators (linked and plain)
         # plus the user-scoped resume state to detect changes on the provider side
         params: dict[str, Any] = {}
         # scope the playlog lookup to the user _set_playlog writes for (if any) and
@@ -751,7 +762,9 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             ) AS artist_links
             , audiobooks.authors AS stored_authors
             , audiobooks.narrators AS stored_narrators
-            , json_extract(audiobooks.metadata, '$.collections') AS collections
+            , json_extract(audiobooks.metadata, '$.collections') AS stored_collections
+            , json_extract(audiobooks.metadata, '$.description') IS NOT NULL AS has_description
+            , audiobooks.duration > 0 AS has_duration
             , playlog.fully_played AS fully_played
             , playlog.seconds_played * 1000 AS resume_position_ms
             , playlog.timestamp AS resume_position_timestamp
@@ -780,6 +793,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
             images=self._parse_sync_details_images(db_row),
+            rating=db_row["rating"],
             artist_links=frozenset(
                 (int(artist_id), artist_type, inst, item_id)
                 for artist_id, artist_type, inst, item_id in json_loads(db_row["artist_links"])
@@ -790,9 +804,12 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             narrators=tuple(
                 x for x in json_loads(db_row["stored_narrators"] or "[]") if isinstance(x, str)
             ),
-            collections=[
-                MediaItemCollection.from_dict(x) for x in json_loads(db_row["collections"] or "[]")
-            ],
+            collections=frozenset(
+                MediaItemCollection.from_dict(collection)
+                for collection in json_loads(db_row["stored_collections"] or "[]")
+            ),
+            has_description=bool(db_row["has_description"]),
+            has_duration=bool(db_row["has_duration"]),
             fully_played=parse_optional_bool(db_row["fully_played"]),
             resume_position_ms=int(resume_position_ms) if resume_position_ms is not None else None,
             resume_position_timestamp=from_utc_timestamp(resume_position_timestamp)

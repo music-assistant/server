@@ -119,6 +119,7 @@ def _audio(
     providers: dict[str, MagicMock],
     owned: list[str] | None = None,
     mode: StreamSourceMode = StreamSourceMode.BEST_QUALITY,
+    channels: int = 2,
 ) -> StreamsAudio:
     """
     Build a StreamsAudio whose mass resolves the given provider instances.
@@ -128,8 +129,10 @@ def _audio(
         other instances stay household sources, so they are usable but not preferred. Omit
         for no playback user at all.
     :param mode: The source selection mode of the streams settings.
+    :param channels: The most channels the player of the queue plays a track in.
     """
     mass = MagicMock()
+    mass.streams.audio.queue_channel_count.side_effect = {"q1": channels}.__getitem__
     for instance_id, provider in providers.items():
         if isinstance(provider, MusicProvider):
             provider.instance_id = instance_id
@@ -329,6 +332,30 @@ async def test_the_pinned_copy_is_tried_before_a_better_one() -> None:
 
     assert streamdetails.provider == pinned_instance
     other.get_stream_details.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("channels", "surround_type", "stereo_type", "plays"),
+    [
+        (6, ContentType.EAC3, ContentType.FLAC, "surround"),
+        (2, ContentType.FLAC, ContentType.MP3, "stereo"),
+    ],
+    ids=["a surround player", "a stereo player"],
+)
+async def test_the_copy_whose_channels_fit_the_player_plays(
+    channels: int, surround_type: ContentType, stereo_type: ContentType, plays: str
+) -> None:
+    """A track plays from the copy that fits the player of its queue, over a better copy."""
+    providers = {name: _music_provider(name) for name in ("tidal--surround", "qobuz--stereo")}
+    surround = _mapping("tidal--surround", content_type=surround_type)
+    surround.audio_format.channels = 6
+    audio = _audio(providers, channels=channels)
+
+    streamdetails = await audio.get_stream_details(
+        queue_item=_queue_item(surround, _mapping("qobuz--stereo", content_type=stereo_type))
+    )
+
+    assert streamdetails.provider.endswith(plays)
 
 
 async def test_an_excluded_pinned_instance_is_passed_over() -> None:

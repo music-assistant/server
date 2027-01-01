@@ -9,7 +9,6 @@ from music_assistant_models.media_items import (
     MediaCollection,
     MediaItem,
     MediaItemCollection,
-    ProviderMapping,
     UniqueList,
 )
 
@@ -72,48 +71,51 @@ def get_collection_item_media_type_from_item_id(collection_item_id: str) -> Medi
 def merge_collections(
     stored: Iterable[MediaItemCollection] | None,
     update: MediaItem,
+    *,
+    replace_series: bool = True,
 ) -> UniqueList[MediaItemCollection] | None:
     """
     Return the collections of a library item after an update.
 
-    An update replaces the series and the folders of its own account, and leaves the folders of
-    other accounts alone.
+    An update replaces the folders of its own account and leaves those of other accounts alone.
 
     :param stored: The collections stored for the library item.
     :param update: The item to update from, with None as collections when it does not know them.
+    :param replace_series: Whether the update may replace the stored series, which all providers
+        of the item share. Without a stored series, the one of the update is always taken.
     """
     if update.metadata.collections is None:
         return UniqueList(stored) if stored is not None else None
-    other_accounts = {x.provider_instance for x in stored or ()} - {None, update.provider}
+    stored = list(stored or ())
+    kept: set[str | None] = {x.provider_instance for x in stored} - {update.provider}
+    if replace_series:
+        kept.discard(None)
     return UniqueList(
         [
-            *(x for x in stored or () if x.provider_instance in other_accounts),
-            *(x for x in update.metadata.collections if x.provider_instance not in other_accounts),
+            *(x for x in stored if x.provider_instance in kept),
+            *(x for x in update.metadata.collections if x.provider_instance not in kept),
         ]
     )
 
 
 def collections_changed(
     stored: Iterable[MediaItemCollection] | None,
-    provider_mappings: Iterable[ProviderMapping],
     prov_item: MediaItem,
+    *,
+    replace_series: bool = True,
 ) -> bool:
     """
-    Return True when the provider's collections differ from the ones stored for a library item.
+    Return True when an update from the provider would change the stored collections.
 
     :param stored: The collections stored for the library item.
-    :param provider_mappings: The provider mappings of the library item.
     :param prov_item: The item as the provider currently reports it.
+    :param replace_series: Whether the provider may replace the stored series.
     """
     if prov_item.metadata.collections is None:
         return False
-    # a series is shared by all providers of the item, so only a sole one owns it
-    owned: set[str | None] = {prov_item.provider}
-    if {x.provider_instance for x in provider_mappings} == owned:
-        owned.add(None)
-    return [x for x in stored or () if x.provider_instance in owned] != [
-        x for x in prov_item.metadata.collections if x.provider_instance in owned
-    ]
+    # compared without their order, which can differ per request to the provider
+    merged = merge_collections(stored, prov_item, replace_series=replace_series)
+    return frozenset(merged or ()) != frozenset(stored or ())
 
 
 def flatten_collection[ItemT: MediaItem](

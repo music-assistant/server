@@ -63,6 +63,7 @@ async def run_setup(session: SetupSession) -> None:
                     ConfigValueOption(value=METHOD_GPODDER),
                     ConfigValueOption(value=METHOD_NEXTCLOUD),
                 ],
+                expanded_options=True,
             )
         ],
         step_id="user",
@@ -99,6 +100,7 @@ async def _run_gpodder(session: SetupSession) -> None:
                     type=ConfigEntryType.BOOLEAN,
                     required=False,
                     default_value=True,
+                    advanced=True,
                     value=prefill.get(CONF_VERIFY_SSL),
                 ),
             ],
@@ -138,6 +140,7 @@ async def _run_nextcloud(session: SetupSession) -> None:
                     type=ConfigEntryType.BOOLEAN,
                     required=False,
                     default_value=True,
+                    advanced=True,
                     value=prefill.get(CONF_VERIFY_SSL),
                 ),
             ],

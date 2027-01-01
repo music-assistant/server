@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 from weakref import WeakKeyDictionary
 
+import pytest
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.providers.airplay_receiver import AirPlayReceiverProvider
@@ -26,15 +27,33 @@ async def _received_audio(
     yield b"\x00" * 400
 
 
-def _provider() -> AirPlayReceiverProvider:
+def _provider(lip_sync_correction_ms: int = 0) -> AirPlayReceiverProvider:
     """Return a provider with one running receiver, without starting any daemon."""
     provider = object.__new__(AirPlayReceiverProvider)
     provider._stream_timings = WeakKeyDictionary()
-    daemon = MagicMock()
+    daemon = MagicMock(lip_sync_correction_ms=lip_sync_correction_ms)
     daemon.audio_stream = None
     daemon.audio_reader.iter_audio = _received_audio
     provider._daemons = {"receiver": daemon}
     return provider
+
+
+@pytest.mark.parametrize(("lip_sync_correction_ms", "max_lead"), [(0, 1.5), (500, 1.2), (700, 1.0)])
+async def test_a_stream_tells_how_early_its_audio_comes(
+    lip_sync_correction_ms: int, max_lead: float
+) -> None:
+    """A large lip sync correction leaves the player less time."""
+    provider = _provider(lip_sync_correction_ms)
+    streamdetails = MagicMock(
+        item_id="receiver",
+        decoded_audio_format=AudioFormat(sample_rate=1000, bit_depth=16, channels=2),
+    )
+
+    await anext(provider.get_audio_stream(streamdetails))
+
+    timing = provider.get_audio_source_timing(streamdetails)
+    assert timing is not None
+    assert timing.max_lead == max_lead
 
 
 async def test_silence_of_a_superseded_stream_stays_with_it() -> None:

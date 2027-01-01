@@ -1178,7 +1178,7 @@ async def _run_real_session(provider: SendspinCalibration, player_ids: list[str]
         :func:`_stub_sendspin`.
     """
     mass = _mock_mass(provider)
-    for command in ("cmd_volume_mute", "cmd_volume_set", "cmd_set_members", "cmd_power"):
+    for command in ("cmd_volume_mute", "set_volume_instantly", "cmd_set_members", "cmd_power"):
         setattr(mass.players, command, AsyncMock())
     mass.players.cmd_play = AsyncMock()
     mass.players.cmd_resume = AsyncMock()

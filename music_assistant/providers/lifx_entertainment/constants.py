@@ -6,7 +6,6 @@ from typing import Final
 
 from music_assistant.providers.sendspin_lights.analyzer import COLOR_MODES as ANALYZER_COLOR_MODES
 
-CONF_BROADCAST: Final[str] = "broadcast_address"
 CONF_EXTRA_HOSTS: Final[str] = "extra_hosts"
 CONF_DEVICES: Final[str] = "devices"
 CONF_LIGHTS: Final[str] = "lights"
@@ -24,7 +23,6 @@ DEFAULT_COLOR_MODE: Final[str] = COLOR_MODES[0]
 GROUPINGS: Final[tuple[str, ...]] = ("group", "all", "light")
 DEFAULT_GROUPING: Final[str] = GROUPINGS[0]
 
-DEFAULT_BROADCAST: Final[str] = "255.255.255.255"
 DEFAULT_BRIGHTNESS: Final[int] = 100
 # Wi-Fi round trip plus the per-frame transition.
 DEFAULT_LIGHT_LATENCY_MS: Final[int] = 100

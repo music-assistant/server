@@ -15,6 +15,7 @@ from music_assistant.helpers.provider_access import (
     access_allows,
     derived_provider_filter,
     hidden_music_sources,
+    may_write_to_source,
     own_music_sources,
     playback_instance_for,
     playback_sources,
@@ -480,6 +481,38 @@ def test_own_music_sources_and_source_owner() -> None:
     assert source_owner(mass, "builtin") is None
     assert source_access(mass, "spotify--aaaa") == access
     assert source_access(mass, "builtin") is None
+
+
+@pytest.mark.parametrize(
+    ("access", "user", "expected"),
+    [
+        pytest.param(ProviderAccess(owner=OWNER), _user(OWNER), True, id="owner"),
+        pytest.param(
+            ProviderAccess(owner=OWNER, sharing=ProviderSharing.EVERYONE),
+            _user(MEMBER),
+            False,
+            id="shared-with-everyone",
+        ),
+        pytest.param(
+            ProviderAccess(owner=OWNER, sharing=ProviderSharing.EVERYONE),
+            _user("user-admin", UserRole.ADMIN),
+            False,
+            id="administrator",
+        ),
+        pytest.param(None, _user(MEMBER), True, id="without-owner"),
+        pytest.param(
+            ProviderAccess(sharing=ProviderSharing.MEMBERS),
+            _user(GUEST, UserRole.GUEST),
+            False,
+            id="without-owner-but-hidden",
+        ),
+    ],
+)
+def test_may_write_to_source(access: ProviderAccess | None, user: User, expected: bool) -> None:
+    """A user may change their own source and a visible one without an owner, nothing else."""
+    mass = _mass()
+    set_music_source_access(mass, {"spotify--aaaa": access})
+    assert may_write_to_source(mass, "spotify--aaaa", user) is expected
 
 
 def test_visible_provider_checks_the_account_that_serves() -> None:

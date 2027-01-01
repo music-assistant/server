@@ -28,7 +28,7 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import Player, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     BACKEND_OFFICIAL,
@@ -191,9 +191,10 @@ class WiimPlayer(PlayerProtocol):
         return self._attr_supported_features
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: the device pauses, resumes and seeks by asking for a part of a track."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the device in how it wants its audio delivered."""
+        # the device pauses, resumes and seeks by asking for a part of a track
+        return {PlaybackQuirk.FETCHES_FILES}
 
     @property
     def can_seek_in_file(self) -> bool:
@@ -1113,10 +1114,12 @@ class WiimPlayer(PlayerProtocol):
                 queue = self.mass.player_queues.get(watch.queue_id)
                 if queue is None or queue.current_item is None:
                     return
-                # a seek would go to the device, which is reloading the file from its start
-                await self.mass.player_queues.play_index(
-                    watch.queue_id, queue.current_item.queue_item_id, seek_position=position
-                )
+                # a seek would go to the device, which is reloading the file from its start;
+                # restarted by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.player_queues.play_index(
+                        watch.queue_id, queue.current_item.queue_item_id, seek_position=position
+                    )
         except MusicAssistantError as err:
             self.logger.warning(
                 "Failed to resume %s after the stream restart: %s", self._attr_name, err

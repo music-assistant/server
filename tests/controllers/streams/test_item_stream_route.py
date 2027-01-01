@@ -28,6 +28,7 @@ from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.webserver import REDACTED_HEADER_VALUE
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import (
     ITEM_ID,
     PCM_16,
@@ -74,8 +75,7 @@ async def _encoded(audio_input: AsyncGenerator[bytes], **_kwargs: Any) -> AsyncG
 def rig() -> Iterator[SingleItemRig]:
     """Return a rig of a track for a player that takes it as a stream, without an encoder."""
     rig = SingleItemRig(b"", duration=180)
-    rig.player.fetches_files = False
-    rig.player.requires_content_length = False
+    rig.player.playback_quirks = set()
     rig.player.icy_metadata = IcyMetadata.DISABLED
     rig.player.player.stop_called = False
     rig.queue_data.queue.overlay_enabled = False
@@ -150,7 +150,7 @@ async def test_a_failed_stream_to_a_player_that_needs_a_length_is_closed_at_once
     rig: SingleItemRig,
 ) -> None:
     """The player is not left waiting for the rest of a length the stream will never reach."""
-    rig.player.requires_content_length = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_CONTENT_LENGTH)
     rig.ctrl._queue_stream_requests.finish_item_stream = AsyncMock()
 
     async def _broken_off(**_kwargs: Any) -> AsyncGenerator[bytes]:

@@ -59,7 +59,7 @@ from .test_paused_queue import (
 from .test_stopped_queue import _DynamicSource, _other_track
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
 
     from music_assistant_models.queue_item import QueueItem
 
@@ -70,6 +70,7 @@ GROUPS = {
     "dynamic sync group": ("sync_group", True),
     "fixed sync group": ("sync_group", False),
     "universal group": ("universal_group", True),
+    "fixed universal group": ("universal_group", False),
 }
 
 # media that is not an item of a queue
@@ -734,8 +735,8 @@ async def test_a_start_of_a_group_that_plays_waits_for_its_members(
     The group plays on Kitchen and Office, without Den. A play, a resume or a play of an item
     of its queue, a play of other media, and a resume or a play of media through the player
     switch Den's plug on and wait, while Kitchen and Office play on. Once Den has started
-    up the group starts again, once, on all three. A sync group whose members can change
-    let Den go when it started without it: while it plays it has no member to switch on.
+    up the group starts again, once, on all three. A group whose members can change let Den
+    go when it started without it: while it plays it has no member to switch on.
 
     :param start: The command the group gets.
     """
@@ -755,7 +756,7 @@ async def test_a_start_of_a_group_that_plays_waits_for_its_members(
     command = await scenario.command(starts[start]())
     await scenario.advance(5)
 
-    if group == "dynamic sync group":
+    if GROUPS[group][1]:
         assert command.done()
         await command
         assert plug.commands == []
@@ -794,7 +795,7 @@ async def _bedroom(scenario: Scenario) -> str:
     return _player_id(scenario, bedroom)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 async def test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_members(
     scenario: Scenario, group: str
 ) -> None:
@@ -835,7 +836,7 @@ async def test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_m
         ("fixed sync group", "its members played out"),
         ("fixed sync group", "a member plays something else"),
         # a universal group whose members played out is idle at once
-        ("universal group", "a member plays something else"),
+        ("fixed universal group", "a member plays something else"),
     ],
 )
 async def test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members(
@@ -1067,7 +1068,7 @@ async def test_a_step_or_a_seek_on_a_paused_group_player_holds_no_lock_while_it_
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 @pytest.mark.parametrize("call_off", ["stop", "pause", "power off"])
 async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     scenario: Scenario, group: str, call_off: str, caplog: pytest.LogCaptureFixture
@@ -1078,7 +1079,8 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     The group played on Kitchen and Office, without Den, and is stopped. A next switches
     Den's plug on and waits. The user stops the group, pauses it or powers it off: nothing
     starts, also not when Den has started up, the plug stays on, and nothing is logged
-    above the debug level.
+    above the debug level. The track of the next is still to start: a play starts it from its
+    beginning, not from where the track before it was stopped.
 
     :param call_off: The command the group gets while the next waits.
     """
@@ -1086,6 +1088,7 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     if call_off == "power off":
         await scenario.configure_player(group_id, power_control=PLAYER_CONTROL_FAKE)
     plug = await _play_without_den(scenario, group, group_id, speakers[2])
+    await scenario.advance(7)
     await _stop(scenario, group_id)
     for speaker in speakers:
         speaker.commands.clear()
@@ -1118,6 +1121,47 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     assert queue is not None
     assert queue.current_index == 1
     assert plug.commands == [True]
+
+    play = await scenario.command(players.cmd_play(group_id))
+    await scenario.advance(5)
+    await play
+    assert queue.current_index == 1
+    assert queue.current_item is not None
+    assert queue.current_item.streamdetails is not None
+    assert queue.current_item.streamdetails.seek_position == 0
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+async def test_a_clear_during_the_wait_of_a_next_starts_nothing(
+    scenario: Scenario, group: str
+) -> None:
+    """
+    A clear ends the wait of a next for the members of a group, also on a stopped group.
+
+    The group played on Kitchen and Office, without Den, and is stopped. A next switches
+    Den's plug on and waits. The user clears the queue and adds two other tracks to it: they
+    do not start by themselves once Den has started up.
+    """
+    group_id, speakers, _player_ids, plug = await _playing_without_den(scenario, group)
+    queues = scenario.mass.player_queues
+    await _stop(scenario, group_id)
+    for speaker in speakers:
+        speaker.commands.clear()
+    await queues.next(group_id)
+    await scenario.advance(2)
+    assert plug.commands == [True]
+
+    queues.clear(group_id)
+    await queues.play_media(group_id, [THIRD_TRACK_URI, OTHER_TRACK_URI], QueueOption.ADD)
+    await _come_back(scenario, speakers[2])
+    await scenario.advance(5)
+
+    assert [_starts(speaker) for speaker in speakers] == [0, 0, 0]
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    queue = scenario.queue(group_id)
+    assert queue is not None
+    assert (queue.items, queue.current_index) == (2, 0)
 
 
 @pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
@@ -1329,7 +1373,7 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 @pytest.mark.parametrize("state", ["plays", "is idle"])
 @pytest.mark.parametrize("through", ["the player", "its queue"])
 async def test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_group(
@@ -1613,9 +1657,8 @@ def _take_over(
     return starts[start]()
 
 
-# how long after a next a start arrives: while the next still holds its item back for a second,
-# or while it waits for the members
-ARRIVES = {"in its debounce": 0.5, "in its wait": 2}
+# how long after a next a start arrives: right behind it, or well into its wait for the members
+ARRIVES = {"right behind it": 0.5, "in its wait": 2}
 
 
 @pytest.mark.parametrize(
@@ -1784,13 +1827,13 @@ async def test_a_play_right_after_a_next_on_a_paused_speaker_starts_the_next_tra
     scenario: Scenario, play: str
 ) -> None:
     """
-    A play in the second after a next on a paused speaker starts the next track, once.
+    A play in the second after a further next on a paused speaker starts that track, once.
 
-    Bedroom, which is in no group, holds two tracks and is paused on the first. A next moves
-    its queue to the second track and holds that back for a second, for a further press. A
-    play of the queue or of the speaker within that second takes the place of the next: the
-    second track starts from its beginning, once, and the speaker is not unpaused on the
-    first.
+    Bedroom, which is in no group, holds three tracks. A next plays the second one and
+    Bedroom is paused on it. A next soon after moves its queue to the third track and holds
+    that back for a second, for a further press. A play of the queue or of the speaker within
+    that second takes the place of the next: the third track starts from its beginning, once,
+    and the speaker is not unpaused on the second.
 
     :param play: Whether the queue or the speaker is played.
     """
@@ -1801,13 +1844,16 @@ async def test_a_play_right_after_a_next_on_a_paused_speaker_starts_the_next_tra
     # the speakers of a scenario take no next track, which the queue logs when it hands one over
     scenario.expect_log("does not support enqueueing")
     await scenario.play(bedroom_id)
-    await queues.play_media(bedroom_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await queues.play_media(bedroom_id, [OTHER_TRACK_URI, THIRD_TRACK_URI], option=QueueOption.ADD)
     await scenario.advance(7)
+    await queues.next(bedroom_id)
+    await scenario.advance(1)
     await _halt(scenario, bedroom_id, "paused")
     bedroom.commands.clear()
 
     await queues.next(bedroom_id)
     await scenario.advance(0.5)
+    assert bedroom.commands == []
     await (queues.play(bedroom_id) if play == "queue play" else players.cmd_play(bedroom_id))
     # what a next that was still there would play on top of it has started by now
     await scenario.advance(5)
@@ -1819,7 +1865,7 @@ async def test_a_play_right_after_a_next_on_a_paused_speaker_starts_the_next_tra
     assert queue is not None
     assert queue.current_item is not None
     assert queue.current_item.streamdetails is not None
-    assert queue.current_item.uri == OTHER_TRACK_URI
+    assert queue.current_item.uri == THIRD_TRACK_URI
     assert queue.current_item.streamdetails.seek_position == 0
     await _stop(scenario, bedroom_id)
 
@@ -1952,7 +1998,7 @@ def _play_on_office(scenario: Scenario, office_id: str, play: str) -> Coroutine[
     return plays[play]()
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 @pytest.mark.parametrize("play", MEMBER_PLAYS)
 async def test_a_play_on_a_member_that_goes_to_its_group_waits_for_the_members_of_the_group(
     scenario: Scenario, group: str, play: str
@@ -2718,11 +2764,32 @@ async def _announce(
     """
     Play an announcement on a player with the real controller, and let the clip play out.
 
-    Only the rendering of the audio is stubbed, and each speaker stops by itself a second after
-    it was told to play while the announcement of the group or of the player runs.
-
     :param player_id: The player the announcement is sent to.
     :param group_id: The group player of the speakers, None when they have none.
+    :param speakers: The speakers that may play the clip.
+    """
+    with _clips_play_out(scenario, group_id, speakers):
+        clip = await scenario.command(
+            scenario.mass.players.play_announcement(
+                player_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+            )
+        )
+        await scenario.advance(20)
+        assert clip.done()
+        await clip
+
+
+@contextlib.contextmanager
+def _clips_play_out(
+    scenario: Scenario, group_id: str | None, speakers: list[FakeProtocol]
+) -> Iterator[None]:
+    """
+    Stub the rendering of announcements, and let speakers stop by themselves after a clip.
+
+    Each speaker stops a second after it was told to play the clip, which members of a
+    universal group get as the stream of that group.
+
+    :param group_id: The group player that plays the clip as media, None when there is none.
     :param speakers: The speakers that may play the clip.
     """
 
@@ -2733,7 +2800,10 @@ async def _announce(
             await play_media(media)
             group = scenario.mass.players.get_player(group_id) if group_id else None
             if media.media_type == MediaType.ANNOUNCEMENT or (
-                group is not None and group.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+                media.media_type == MediaType.FLOW_STREAM
+                and group is not None
+                and group.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+                and any(f"/{protocol.protocol_id}." in media.uri for protocol in group.protocols)
             ):
                 asyncio.get_running_loop().call_later(
                     1, lambda: speaker._apply("stop", playback_state=PlaybackState.IDLE)
@@ -2747,14 +2817,7 @@ async def _announce(
             patches.enter_context(
                 patch.object(speaker, "play_media", side_effect=_stops_after(speaker))
             )
-        clip = await scenario.command(
-            scenario.mass.players.play_announcement(
-                player_id, url="http://clip.invalid/announcement.wav", pre_announce=False
-            )
-        )
-        await scenario.advance(20)
-        assert clip.done()
-        await clip
+        yield
 
 
 @pytest.mark.parametrize("group", GROUPS)

@@ -541,6 +541,7 @@ async def test_stream_details_record_the_relations_of_the_streamed_item() -> Non
     mass.webserver.auth.get_user = AsyncMock(return_value=None)
     set_music_source_access(mass, {"tidal--abc": None})
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     track = _track("79280548", album="10", provider="tidal--abc")
     track.provider_mappings = {
         ProviderMapping(

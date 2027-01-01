@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads, strip_code_fence
 from music_assistant.helpers.plugin_engines import resolve_ai_engine
@@ -66,9 +67,8 @@ async def request_ai_distractors(
     if engine is None:
         return None
     try:
-        async with asyncio.timeout(timeout):
-            return await engine.provider.ai_query(prompt, engine_id=engine.id)
-    except Exception as err:  # noqa: BLE001 - AI provider code, distractors are optional
+        return await mass.ai.query_text_engine(prompt, timeout=timeout, engine=engine)
+    except MusicAssistantError as err:
         LOGGER.debug(
             "Music Quiz AI distractor request failed via %s (%s)",
             engine.uid,

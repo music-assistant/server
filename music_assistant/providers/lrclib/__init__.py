@@ -70,10 +70,8 @@ class LrclibProvider(MetadataProvider):
         # Only use strict throttling if using the default API
         # Background scans get a single attempt: metadata enrichment retries the track later.
         if self.api_url == DEFAULT_API_URL:
-            self.throttler = ThrottlerManager(
-                rate_limit=1, period=30, low_priority_retry_attempts=1
-            )
-            self.logger.debug("Using default API with standard throttling (1 request per 30s)")
+            self.throttler = ThrottlerManager(rate_limit=1, period=2, low_priority_retry_attempts=1)
+            self.logger.debug("Using default API with standard throttling (1 request per 2s)")
         else:
             # Less strict throttling for custom API endpoint
             self.throttler = ThrottlerManager(rate_limit=1, period=1, low_priority_retry_attempts=1)

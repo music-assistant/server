@@ -362,6 +362,7 @@ async def test_post_analysis_writes_tag_when_path_writable_and_config_on(
     provider = _make_loudness_provider(write_replaygain_tags=True)
     streamdetails = MagicMock()
     streamdetails.path = "/music/test.flac"
+    streamdetails.decoded_audio_format = PCM_FORMAT
     analysis = AudioAnalysisData(loudness_integrated=-14.0)
 
     write_mock = AsyncMock(return_value=True)
@@ -951,6 +952,7 @@ async def test_replaygain_tag_waits_for_the_end_of_a_session_stored_at_the_cap(
     cast("MagicMock", provider.mass).streams.audio_analysis.set_audio_analysis = set_analysis
     session_data, streamdetails = _make_session_data()
     streamdetails.path = "/books/long.m4b"
+    streamdetails.decoded_audio_format = PCM_FORMAT
     session_data.chunks_received = MAX_DURATION_SECONDS - 1
     provider._data["sess"] = session_data
     provider._sessions["sess"] = AnalysisSessionData(
