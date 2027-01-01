@@ -110,12 +110,11 @@ def test_type_hints_of_a_method_are_resolved_once(monkeypatch: pytest.MonkeyPatc
     assert first == second == {"item_id": str, "return": list[ItemCls]}  # type: ignore[valid-type]
 
 
-@pytest.mark.parametrize("item_classes", [(int, str), (str, int)])
-def test_instances_of_a_method_get_their_own_item_type(
-    item_classes: tuple[type, type],
-) -> None:
+def test_instances_of_a_method_get_their_own_item_type() -> None:
     """Each instance gets its own item type in the type hints of a method they share."""
     controller_class = _create_controller_class()
+    # three, so that one follows an instance that got the kept hints
+    item_classes = (int, str, float)
 
     handlers = [
         APICommandHandler.parse("test/get_items", controller_class(item_cls).get_items)
@@ -130,7 +129,9 @@ def test_instances_of_a_method_get_their_own_item_type(
 
 def test_parsed_method_does_not_keep_its_instance_alive() -> None:
     """An instance is freed once its command handler is gone."""
-    controller = _create_controller_class()(int)
+    # the class outlives the instance, like that of a controller or provider
+    controller_class = _create_controller_class()
+    controller = controller_class(int)
     handler = APICommandHandler.parse("test/get_items", controller.get_items)
     controller_ref = weakref.ref(controller)
 
