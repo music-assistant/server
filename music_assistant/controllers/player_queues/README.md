@@ -706,7 +706,8 @@ Two refill paths share the same "running low" trigger:
   (genre-biased, least-played), a chosen playlist, similar artists, or an automatic mode that tries
   similar first and falls back to the library mix. The similar artists mode plays an artist similar
   to the last track's artist that has no track in the queue yet, the same way as playing that
-  artist. The mode is set per queue or follows the global one, and the playlist comes from the
+  artist, with its tracks mixed unless it plays its albums. The mode is set per queue or follows
+  the global one, and the playlist comes from the
   same level as the mode. `autoplay.py` resolves the mode and fetches the library, playlist and
   similar-artist candidates; `queue_loader.py` dispatches on it and fetches the similar tracks. A
   batch of the similar, library, playlist or automatic mode is recency-gated like the pool; the
@@ -1069,12 +1070,14 @@ its library tracks with the top tracks as fallback (`prefer_library`), or the tr
 albums; an album plays all of its tracks or only its library tracks. Like the artist setting,
 the album setting applies only to an album the user added to the library: any other album, such as
 one stored when it was opened from an artist's discography, plays all of its tracks. An album in
-the library none of whose tracks are in it fails with its own message. An artist plays its tracks
-shuffled, or its library albums in random or release order. An album played on its own goes
+the library none of whose tracks are in it fails with its own message. An artist plays its tracks,
+or its library albums in random or release order. Top tracks are queued in the order the music
+service ranks them, and only the queue's shuffle mixes them, as for a playlist. Tracks from the
+library have no rank, so they are queued in random order. An album played on its own goes
 through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
 Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing
 (`albums.tracks`, following the album selection), and each plays the best copy of that track.
-The album orders leave out singles. They fall back to shuffled tracks for the top tracks selection
+The album orders leave out singles. They fall back to playing tracks for the top tracks selection
 or an artist without library albums. An artist that is not in the library plays its top tracks.
 Playing an artist never lists or expands the albums a provider has of it, as that costs a request
 per release.
