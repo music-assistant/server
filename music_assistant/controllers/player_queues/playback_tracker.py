@@ -38,6 +38,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 
 from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
     DB_TABLE_LISTENING_SESSIONS,
     PLAYBACK_REPORT_INTERVAL_SECONDS,
     VERBOSE_LOG_LEVEL,
@@ -66,6 +67,7 @@ from music_assistant.controllers.player_queues.helpers import (
 from music_assistant.controllers.player_queues.state import (
     DetachedPosition,
     ListeningSession,
+    ReportedPosition,
     RunningPlay,
 )
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
@@ -148,6 +150,57 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if (running_play := self._running_play(queue_data)) is not None:
             return running_play.start
         return current_item.streamdetails.seek_position
+
+    def reported_position(self, queue_id: str) -> ReportedPosition | None:
+        """
+        Return where the player itself says it is in the queue's current item, as of now.
+
+        The position of the queue counts from the moment the player was asked to play, and only
+        follows the player once that is more than a second off. This is for what has to match the
+        sound. Right after a seek or a skip it can still be from before that.
+
+        :param queue_id: The queue.
+        :return: None while the player reports no position of its own in that item.
+        """
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
+        if (
+            player is None
+            or queue.state != PlaybackState.PLAYING
+            or queue.current_item is None
+            # the player still plays what came before the item, or an announcement
+            or queue_data.transitioning
+            or player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+        ):
+            return None
+        protocol = player.resolve_output_protocol()
+        # a group renders through the protocol of its leader
+        protocol = protocol.resolve_output_protocol() if protocol is not None else None
+        if (
+            protocol is None
+            or protocol.playback_state != PlaybackState.PLAYING
+            # zero is what a player is set to when it is asked to play, before it plays
+            or not protocol.elapsed_time
+            or (stream_time := protocol.corrected_elapsed_time) is None
+        ):
+            return None
+        speed = get_current_playback_speed(queue)
+        # a player that counts in whole seconds is somewhere within the one it reports
+        margin = 0.5 if float(protocol.elapsed_time).is_integer() else 0.0
+        stream_time += margin
+        if queue.flow_mode:
+            if queue_data.session_id is None:
+                return None
+            entry, index, position = self._find_in_flow_stream(queue, stream_time)
+            if entry is None or index != queue.current_index:
+                return None
+        else:
+            item_id = self._parse_player_current_item_id(queue_id, player)
+            if item_id != queue.current_item.queue_item_id:
+                return None
+            position = stream_time * speed + self.current_play_start(queue_id)
+        return ReportedPosition(position, margin * speed)
 
     def keep_play_start(self, queue_item: QueueItem, next_start: float) -> None:
         """
@@ -553,7 +606,27 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         elapsed_time_queue_total = _flow_stream_elapsed_time(queue_data, player)
         if queue.current_index is None and not queue_data.flow_mode_stream_log:
             return queue.current_index, queue.elapsed_time
+        playing_entry, queue_index, track_time = self._find_in_flow_stream(
+            queue, elapsed_time_queue_total
+        )
+        if not self._position_is_reliable(player):
+            # if the player is not playing, we can't be sure that the elapsed time is correct
+            # so we just return the queue index and the elapsed time
+            return queue.current_index, queue.elapsed_time
+        queue_data.flow_log_entry_playing = playing_entry
+        return queue_index, track_time
 
+    def _find_in_flow_stream(
+        self, queue: PlayerQueue, elapsed_time_queue_total: float
+    ) -> tuple[PlayLogEntry | None, int | None, float]:
+        """
+        Find the item that is heard at a moment of the queue's flow stream.
+
+        :param queue: The queue that plays the stream.
+        :param elapsed_time_queue_total: The moment, in seconds of the stream.
+        :return: The playlog entry, the index in the queue and the position in the item in
+            media-time.
+        """
         # For each track that has been streamed/buffered to the player,
         # a playlog entry will be created with the queue item id
         # and the amount of seconds streamed. We traverse the playlog to figure
@@ -564,7 +637,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         queue_index: int | None = queue.current_index or 0
         track_time = 0.0
         playing_entry: PlayLogEntry | None = None
-        flow_log = queue_data.flow_mode_stream_log
+        flow_log = self._queue_data[queue.queue_id].flow_mode_stream_log
         for log_index, play_log_entry in enumerate(flow_log):
             # seconds_streamed is bytes-derived stream-time, so the boundary check
             # doesn't need a speed factor. Normally only the still-streaming tail entry
@@ -622,12 +695,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 )
                 track_time = track_sec_skipped + stream_pos_in_item * entry_speed
                 break
-        if not self._position_is_reliable(player):
-            # if the player is not playing, we can't be sure that the elapsed time is correct
-            # so we just return the queue index and the elapsed time
-            return queue.current_index, queue.elapsed_time
-        queue_data.flow_log_entry_playing = playing_entry
-        return queue_index, track_time
+        return playing_entry, queue_index, track_time
 
     def _keep_detached_position(self, queue_data: PlayerQueueData, player: Player) -> None:
         """

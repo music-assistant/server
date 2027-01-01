@@ -406,6 +406,10 @@ within that play, the queue waits for the player to report the position the seek
 seconds at most, before it takes a report for that count back: until then a report can still be
 from before the seek.
 
+The position of a queue is good to about a second: it counts from the moment the player was asked to
+play, and only follows a report that is more than a second off. What has to match the sound asks for
+where the player itself says it is in the item that plays (`reported_position`).
+
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is
 refilled from its dynamic source when it has one, and marked as ended otherwise. A pause or a
