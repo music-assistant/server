@@ -1,4 +1,4 @@
-"""Test that nothing in the test process holds on to the server of a finished test."""
+"""Test that the server of a finished test is freed."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _server_kept_from_the_run_before(test: str, mass: MusicAssistant) -> MusicAs
 @pytest.mark.parametrize("_run", ["one server", "the next server"])
 async def test_the_server_of_a_finished_test_is_freed(mass: MusicAssistant, _run: str) -> None:
     """Verify the server of the run before this one is gone once this run has its own."""
-    # an HTTP session is what made a server stay for the rest of the test run
+    # opening an HTTP session puts the server in the DNS resolver cache of the HTTP client
     assert not mass.http_session.closed
 
     assert _server_kept_from_the_run_before("http session", mass) is None
