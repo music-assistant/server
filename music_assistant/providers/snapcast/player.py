@@ -576,6 +576,9 @@ class SnapCastPlayer(PlayerProtocol):
 
         :param ma_stream: The stream of the queue the group was stopped on.
         """
+        queue_id = ma_stream.source_id
+        assert queue_id is not None  # for type checking
+        queue_player_id = self.mass.player_queues.player_id_for(queue_id)
         await ma_stream.wait_until_idle()
         group = self.snap_client.group
         stream_id = ma_stream.stream_id
@@ -585,6 +588,9 @@ class SnapCastPlayer(PlayerProtocol):
             or group.name != self.protocol_id
             or group.stream != "default"
             or self.snap_provider.get_snap_ma_stream(stream_id) is not ma_stream
+            # a move of the queue stops this player first, and the clients of this group
+            # would then control the player that holds the queue by now
+            or self.mass.player_queues.player_id_for(queue_id) != queue_player_id
             # another player plays the queue by now
             or ma_stream.filter_settings_owner != self.protocol_id
         ):

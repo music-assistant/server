@@ -42,6 +42,8 @@ class _Setup:
         self.provider.get_snap_ma_stream = self.streams.get
         self.provider.ensure_player_owned_group = AsyncMock(return_value=self.group)
         self.provider._snapserver.groups = [self.group, *(other_groups or [])]
+        self.player_by_queue_id = {"queue-1": "room_1"}
+        mass.player_queues = MagicMock(player_id_for=self.player_by_queue_id.__getitem__)
         self.player = SnapCastPlayer.__new__(SnapCastPlayer)
         self.player.mass = mass
         self.player._protocol_id = "player_1"
@@ -121,6 +123,20 @@ async def test_group_stays_when_another_player_took_the_queue(mass_minimal: Musi
 
     await setup.player.stop()
     setup.ma_stream._filter_settings_owner = "player_2"
+    await setup.end_run()
+
+    assert setup.set_streams == ["default"]
+
+
+async def test_group_stays_when_the_queue_moved_to_another_player(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A client does not get the controls of a queue that plays on another speaker by now."""
+    setup = _Setup(mass_minimal)
+
+    await setup.player.stop()
+    # a player of another kind leaves the owner of the filter settings as it is
+    setup.player_by_queue_id["queue-1"] = "room_2"
     await setup.end_run()
 
     assert setup.set_streams == ["default"]
