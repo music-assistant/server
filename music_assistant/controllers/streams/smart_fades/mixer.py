@@ -79,8 +79,8 @@ class SmartFadesMixer:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
 
-        A smart crossfade that is not or can not be planned becomes a standard crossfade that is
-        fitted to both tracks. In radio style it becomes an ending fade, where that can be built.
+        A smart crossfade that is not or can not be planned becomes a crossfade that is fitted to
+        both tracks, and in radio style an ending fade where that can be built.
 
         For the standard crossfade path (explicit mode or smart-crossfade fallback)
         the trailing silence in ``fade_out_data`` is measured so that ``timing_info``
@@ -107,7 +107,7 @@ class SmartFadesMixer:
                 voice_over.timing_info.crossfade_duration,
             )
             return voice_over
-        # degradation chain: smart-crossfade → standard, or ending → standard in radio style
+        # degradation chain: smart-crossfade (ending in radio style) → fitted → standard
         smart_fade: SmartFade | None = None
         fade_out_analysis: AudioAnalysisData | None = None
         if mode == CrossfadeMode.SMART_CROSSFADE:
@@ -131,15 +131,22 @@ class SmartFadesMixer:
                     pcm_format=pcm_format,
                     fade_out_analysis=fade_out_analysis,
                 )
+            if smart_fade is None:
+                smart_fade = await self._build_fitted_crossfade(
+                    fade_in_streamdetails=fade_in_streamdetails,
+                    fade_out_streamdetails=fade_out_streamdetails,
+                    fade_out_data=fade_out_data,
+                    fade_in_bytes_len=fade_in_bytes_len,
+                    pcm_format=pcm_format,
+                    crossfade_duration=standard_crossfade_duration,
+                    fade_out_analysis=fade_out_analysis,
+                )
         if smart_fade is None:
             smart_fade = await self._build_standard_crossfade(
-                fade_in_streamdetails=fade_in_streamdetails,
-                fade_out_streamdetails=fade_out_streamdetails,
                 fade_out_data=fade_out_data,
                 fade_in_bytes_len=fade_in_bytes_len,
                 pcm_format=pcm_format,
                 standard_crossfade_duration=standard_crossfade_duration,
-                fitted=mode == CrossfadeMode.SMART_CROSSFADE,
                 fade_out_analysis=fade_out_analysis,
             )
         return smart_fade
@@ -196,13 +203,10 @@ class SmartFadesMixer:
 
     async def _build_standard_crossfade(
         self,
-        fade_in_streamdetails: StreamDetails,
-        fade_out_streamdetails: StreamDetails,
         fade_out_data: bytes,
         fade_in_bytes_len: int,
         pcm_format: AudioFormat,
         standard_crossfade_duration: int,
-        fitted: bool,
         fade_out_analysis: AudioAnalysisData | None = None,
     ) -> StandardCrossFade:
         """
@@ -211,13 +215,10 @@ class SmartFadesMixer:
         Measures the trailing silence here so timing_info reflects the audio that
         will actually be rendered; apply() executes the cut as a plain slice.
 
-        :param fade_in_streamdetails: Stream details for the incoming track.
-        :param fade_out_streamdetails: Stream details for the outgoing track.
         :param fade_out_data: PCM buffer of the outgoing track's tail.
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
         :param pcm_format: Audio format of both input buffers.
         :param standard_crossfade_duration: Duration in seconds for standard crossfade.
-        :param fitted: Whether the crossfade starts earlier where the music would fall away.
         :param fade_out_analysis: Outgoing analysis retained from a failed smart
             build, or ``None`` for the regular standard path.
         """
@@ -240,37 +241,15 @@ class SmartFadesMixer:
             # a failed measurement counts no trailing silence instead of killing
             # the stream
             self.logger.warning("Measuring trailing silence failed: %s", err)
-        fade_class = StandardCrossFade
-        crossfade_duration = float(standard_crossfade_duration)
-        if fitted:
-            try:
-                start, end = await self._fit_crossfade(
-                    fade_in_streamdetails=fade_in_streamdetails,
-                    fade_out_streamdetails=fade_out_streamdetails,
-                    fade_out_data=fade_out_data,
-                    pcm_format=pcm_format,
-                    end=(len(fade_out_data) - tail_trim_bytes) / pcm_format.pcm_sample_size,
-                    duration=crossfade_duration,
-                )
-                frame_size = pcm_format.channels * pcm_format.bit_depth // 8
-                tail_trim_bytes = max(
-                    tail_trim_bytes,
-                    len(fade_out_data) - round(end * pcm_format.sample_rate) * frame_size,
-                )
-                crossfade_duration = end - start
-                fade_class = FittedCrossFade
-            except Exception as err:  # noqa: BLE001 - the crossfade keeps its usual place
-                self.logger.warning("Fitting the crossfade failed: %s", err)
-        smart_fade = fade_class(
+        smart_fade = StandardCrossFade(
             logger=self.logger,
-            crossfade_duration=crossfade_duration,
+            crossfade_duration=standard_crossfade_duration,
             tail_trim_bytes=tail_trim_bytes,
         )
         smart_fade.build(len(fade_out_data) - tail_trim_bytes, fade_in_bytes_len, pcm_format)
         self.logger.debug(
-            "Built %s: tail=%.2fs trimmed=%.2fs usable=%.2fs fade_in=%.2fs "
+            "Built standard fade: tail=%.2fs silence=%.2fs usable=%.2fs fade_in=%.2fs "
             "requested=%.2fs applied=%.2fs",
-            fade_class.__name__,
             len(fade_out_data) / pcm_format.pcm_sample_size,
             tail_trim_bytes / pcm_format.pcm_sample_size,
             (len(fade_out_data) - tail_trim_bytes) / pcm_format.pcm_sample_size,
@@ -325,7 +304,7 @@ class SmartFadesMixer:
         except SmartFadeNotApplicable as e:
             self.logger.debug("Smart crossfade not applicable: %s", e)
             return None, fade_out_analysis
-        except Exception as e:  # noqa: BLE001 - falls back to a standard crossfade
+        except Exception as e:  # noqa: BLE001 - falls back to a fitted crossfade
             self.logger.warning("Smart crossfade build failed: %s", e)
             return None, fade_out_analysis
         return smart_fade, fade_out_analysis
@@ -366,7 +345,7 @@ class SmartFadesMixer:
         except SmartFadeNotApplicable as e:
             self.logger.debug("Ending fade not applicable: %s", e)
             return None
-        except Exception as e:  # noqa: BLE001 - falls back to a standard crossfade
+        except Exception as e:  # noqa: BLE001 - falls back to a fitted crossfade
             self.logger.warning("Ending fade build failed: %s", e)
             return None
         self.logger.debug(
@@ -379,44 +358,71 @@ class SmartFadesMixer:
         )
         return ending_fade
 
-    async def _fit_crossfade(
+    async def _build_fitted_crossfade(
         self,
         fade_in_streamdetails: StreamDetails,
         fade_out_streamdetails: StreamDetails,
         fade_out_data: bytes,
+        fade_in_bytes_len: int,
         pcm_format: AudioFormat,
-        end: float,
-        duration: float,
-    ) -> tuple[float, float]:
-        """
-        Return the start and end of a fitted crossfade, in seconds of the outgoing tail.
-
-        :param fade_in_streamdetails: Stream details for the incoming track.
-        :param fade_out_streamdetails: Stream details for the outgoing track.
-        :param fade_out_data: PCM buffer of the outgoing track's tail.
-        :param pcm_format: Audio format of the tail.
-        :param end: Second of the tail at which the outgoing track ends.
-        :param duration: Duration in seconds of the crossfade where it needs no fitting.
-        """
-        tail = TrackPart(
-            fade_out_data, pcm_format, self._get_played_loudness(fade_out_streamdetails, pcm_format)
-        )
-        head: TrackPart | None = None
-        audio_buffer = cast("AudioBuffer | None", fade_in_streamdetails.buffer)
-        if audio_buffer is not None and not fade_in_streamdetails.seek_position:
-            # only what is there already: a source can take as long as the audio plays
-            seconds = math.ceil(duration + MAX_EXTRA_SECONDS + ARRIVAL_SECONDS)
-            chunks = [
-                await audio_buffer.read_chunk_for_analysis(chunk_number)
-                for chunk_number in range(min(seconds, audio_buffer.seconds_available))
-            ]
-            head = TrackPart(
-                b"".join(chunks),
-                audio_buffer.pcm_format,
-                # the buffer holds the audio without the gain it plays at
-                self._get_source_loudness(fade_in_streamdetails, audio_buffer.pcm_format),
+        crossfade_duration: int,
+        fade_out_analysis: AudioAnalysisData | None,
+    ) -> FittedCrossFade | None:
+        """Attempt to build a FittedCrossFade, return ``None`` when that fails."""
+        try:
+            tail = TrackPart(
+                fade_out_data,
+                pcm_format,
+                self._get_played_loudness(fade_out_streamdetails, pcm_format),
             )
-        return await asyncio.to_thread(fit_crossfade, tail, head, end, duration)
+            retained_vocal = self._get_vocal_retention_bytes(
+                fade_out_analysis, len(fade_out_data), pcm_format
+            )
+            start, end = await asyncio.to_thread(
+                fit_crossfade,
+                tail,
+                await self._get_head(
+                    fade_in_streamdetails, crossfade_duration + MAX_EXTRA_SECONDS + ARRIVAL_SECONDS
+                ),
+                crossfade_duration,
+                fade_in_bytes_len / pcm_format.pcm_sample_size,
+                retained_vocal / pcm_format.pcm_sample_size,
+            )
+            fitted = FittedCrossFade(logger=self.logger, start=start, end=end)
+            fitted.build(len(fade_out_data), fade_in_bytes_len, pcm_format)
+        except Exception as err:  # noqa: BLE001 - falls back to a standard crossfade
+            self.logger.warning("Fitted crossfade build failed: %s", err)
+            return None
+        self.logger.debug(
+            "Built fitted crossfade: tail=%.2fs start=%.2fs end=%.2fs fade_in=%.2fs",
+            len(fade_out_data) / pcm_format.pcm_sample_size,
+            start,
+            end,
+            fade_in_bytes_len / pcm_format.pcm_sample_size,
+        )
+        return fitted
+
+    async def _get_head(self, streamdetails: StreamDetails, seconds: float) -> TrackPart | None:
+        """
+        Return the start of the incoming track, as far as it is in its buffer already.
+
+        :param streamdetails: Stream details for the incoming track.
+        :param seconds: The most seconds to return.
+        """
+        audio_buffer = cast("AudioBuffer | None", streamdetails.buffer)
+        if audio_buffer is None or streamdetails.seek_position:
+            return None
+        # what is not there yet is not waited for: a source can take as long as the audio plays
+        chunks = [
+            await audio_buffer.read_chunk_for_analysis(chunk_number)
+            for chunk_number in range(min(math.ceil(seconds), audio_buffer.seconds_available))
+        ]
+        return TrackPart(
+            b"".join(chunks),
+            audio_buffer.pcm_format,
+            # the buffer holds the audio without the gain it plays at
+            self._get_source_loudness(streamdetails, audio_buffer.pcm_format),
+        )
 
     def _get_source_loudness(
         self, streamdetails: StreamDetails, pcm_format: AudioFormat
@@ -464,7 +470,7 @@ class SmartFadesMixer:
         Load both tracks' analysis rows for a planned fade.
 
         Rows are returned independently so a failed smart build can still use a
-        valid outgoing row to protect vocals in the standard fallback.
+        valid outgoing row to protect vocals in the fallback.
         """
         return (
             await self._load_analysis(fade_out_streamdetails),

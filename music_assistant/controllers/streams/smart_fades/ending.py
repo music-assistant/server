@@ -8,6 +8,7 @@ from music_assistant.controllers.streams.smart_fades.fades import SmartFade
 from music_assistant.controllers.streams.smart_fades.levels import (
     DROP_DB,
     SILENCE_DB,
+    last_above,
     measure_levels,
     usual_level,
 )
@@ -96,19 +97,13 @@ def find_ending(
     :return: Both moments in seconds of the tail.
     :raises SmartFadeNotApplicable: When the tail holds no audio that is heard.
     """
-    import numpy as np  # noqa: PLC0415
-
     levels, hop_seconds = measure_levels(tail, pcm_format)
     usual = usual_level(levels, loudness)
     if usual is None or (loudness is not None and levels.max() <= loudness - UNHEARD_DB):
         raise SmartFadeNotApplicable("the outgoing tail is silent")
 
-    def _last_above(level: float) -> float:
-        above = np.nonzero(levels > level)[0]
-        return float(above[-1] + 1) * hop_seconds
-
-    end = _last_above(max(SILENCE_DB, usual - UNHEARD_DB))
-    start = max(_last_above(usual - DROP_DB), end - MAX_OVERLAP_SECONDS)
+    end = last_above(levels, max(SILENCE_DB, usual - UNHEARD_DB)) * hop_seconds
+    start = max(last_above(levels, usual - DROP_DB) * hop_seconds, end - MAX_OVERLAP_SECONDS)
     if start < vocal_end <= start + MAX_VOCAL_WAIT_SECONDS:
         start = vocal_end
         # a word can be softer than what is heard under the next track, and still plays out

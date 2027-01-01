@@ -40,6 +40,7 @@ from tests.controllers.streams.smart_fades.level_rig import (
     TRACK_SECONDS,
     USUAL,
     Part,
+    analysis_with_vocals,
     build_fade,
     fades_mixer,
     filled_buffer,
@@ -57,26 +58,6 @@ LONG_QUIET_OUTRO: tuple[Part, ...] = (
     (24, USUAL - 18, USUAL - 18),
     (2, SILENT, SILENT),
 )
-
-
-def _analysis_with_vocals(
-    tail_seconds: float, *sung: tuple[float, float], silent_from: float | None = None
-) -> AudioAnalysisData:
-    """Return an analysis without beats, of a track that is sung at the given seconds of its tail."""
-    bins = 1800
-    offset = TRACK_SECONDS - tail_seconds
-    scale = bins / TRACK_SECONDS
-    vocal_activity = np.full(bins, 0.05)
-    for first, last in sung:
-        vocal_activity[int((offset + first) * scale) : int((offset + last) * scale)] = 0.9
-    rms_energy = np.full(bins, 0.5)
-    if silent_from is not None:
-        rms_energy[int((offset + silent_from) * scale) :] = 0.0
-    return AudioAnalysisData(
-        duration=TRACK_SECONDS,
-        rms_energy=rms_energy.tolist(),
-        vocal_activity=vocal_activity.tolist(),
-    )
 
 
 @pytest.mark.parametrize("content_type", [ContentType.PCM_F32LE, ContentType.PCM_S16LE])
@@ -240,7 +221,7 @@ async def test_loudness_is_not_used_for_surround_audio(
 async def test_next_track_waits_for_the_last_word() -> None:
     """A last word that ends soon after the drop is not talked over."""
     tail = tone(*RECORDED_FADE_OUT)
-    mixer = fades_mixer(_analysis_with_vocals(22, (5, 13.5)))
+    mixer = fades_mixer(analysis_with_vocals(22, (5, 13.5)))
     fade = await build_fade(mixer, tail)
     assert isinstance(fade, EndingFade)
     assert fade.start == pytest.approx(13.5, abs=0.2)
@@ -253,7 +234,7 @@ async def test_next_track_waits_for_a_word_at_the_very_end(silence_after: float)
     # sung until 0.4 seconds before the audio ends
     quiet_word = (2, USUAL - 12, USUAL - 12)
     tail = tone((10, MUSIC, MUSIC), quiet_word, (silence_after, SILENT, SILENT))
-    analysis = _analysis_with_vocals(12 + silence_after, (5, 11.6), silent_from=12)
+    analysis = analysis_with_vocals(12 + silence_after, (5, 11.6), silent_from=12)
     fade = await build_fade(fades_mixer(analysis), tail)
     assert isinstance(fade, EndingFade)
     assert fade.start == pytest.approx(11.6, abs=0.15)
@@ -263,7 +244,7 @@ async def test_next_track_waits_for_a_word_at_the_very_end(silence_after: float)
 async def test_next_track_does_not_wait_for_a_singer_who_fades_out() -> None:
     """Singing that goes on in a recorded fade-out does not hold the next track up."""
     tail = tone(*RECORDED_FADE_OUT)
-    fade = await build_fade(fades_mixer(_analysis_with_vocals(22, (5, 22))), tail)
+    fade = await build_fade(fades_mixer(analysis_with_vocals(22, (5, 22))), tail)
     assert isinstance(fade, EndingFade)
     assert fade.start == pytest.approx(12.25, abs=0.06)
 
@@ -325,17 +306,15 @@ async def test_skipped_silence_costs_the_player_no_audio(mode: CrossfadeMode) ->
     assert handed_out >= expected
 
 
-async def test_unusable_boundary_gets_the_standard_crossfade(
+async def test_unusable_boundary_gets_the_fitted_crossfade(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A silent tail or an error leaves the boundary to the standard crossfade."""
-    assert isinstance(
-        await build_fade(fades_mixer(), tone((20, SILENT, SILENT))), StandardCrossFade
-    )
+    """A silent tail or an error leaves the boundary to the fitted crossfade."""
+    assert isinstance(await build_fade(fades_mixer(), tone((20, SILENT, SILENT))), FittedCrossFade)
     assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
 
     monkeypatch.setattr(mixer_module, "find_ending", MagicMock(side_effect=ValueError("broken")))
-    assert isinstance(await build_fade(fades_mixer(), tone(*HARD_STOP)), StandardCrossFade)
+    assert isinstance(await build_fade(fades_mixer(), tone(*HARD_STOP)), FittedCrossFade)
     assert "Ending fade build failed: broken" in caplog.text
 
 

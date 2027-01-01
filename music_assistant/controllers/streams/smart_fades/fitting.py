@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from music_assistant.controllers.streams.smart_fades.levels import (
     DROP_DB,
+    SILENCE_DB,
+    last_above,
     measure_levels,
     usual_level,
 )
@@ -15,6 +17,8 @@ if TYPE_CHECKING:
     import numpy.typing as npt
     from music_assistant_models.media_items import AudioFormat
 
+# A track has ended once it stays this far below its usual level
+ENDED_DB = 17.0
 # The mix is a lull while it is this far below the usual level of the tracks
 LULL_DB = 12.0
 # A longer lull than this is heard as the music falling away
@@ -45,32 +49,36 @@ class TrackPart(NamedTuple):
 
 
 def fit_crossfade(
-    tail: TrackPart, head: TrackPart | None, end: float, duration: float
+    tail: TrackPart,
+    head: TrackPart | None,
+    duration: float,
+    longest: float,
+    vocal_end: float = 0.0,
 ) -> tuple[float, float]:
     """
     Return where a crossfade starts and ends, in seconds of the tail of the outgoing track.
 
     That is where the outgoing track ends, unless the music would fall away there. Then the
     crossfade starts as much earlier as it takes, but it does not fade the outgoing track out
-    while that still plays at its usual level.
+    while that still plays at its usual level. A silent tail has no crossfade: both are zero.
 
     This is blocking work for a thread.
 
     :param tail: The tail of the outgoing track.
     :param head: The start of the incoming track, as much as is there. Beyond it, the
         incoming track counts as playing at its usual level.
-    :param end: Second of the tail at which the outgoing track ends.
     :param duration: Seconds a crossfade takes that does not start earlier.
+    :param longest: The most seconds of the incoming track a crossfade can take.
+    :param vocal_end: Second of the tail before which the crossfade does not end, if known.
     """
     import numpy as np  # noqa: PLC0415
 
-    start = max(0.0, end - duration)
     levels, hop_seconds = measure_levels(tail.pcm, tail.pcm_format)
     usual = usual_level(levels, tail.loudness)
     if usual is None:
-        return start, end
-    above = np.nonzero(levels > usual - DROP_DB)[0]
-    drop = float(above[-1] + 1) * hop_seconds if len(above) else 0.0
+        return 0.0, 0.0
+    drop = last_above(levels, usual - DROP_DB) * hop_seconds
+    end = max(vocal_end, last_above(levels, max(SILENCE_DB, usual - ENDED_DB)) * hop_seconds)
     outgoing = _weigh(levels, usual)
     incoming = np.empty(0)
     if head is not None:
@@ -79,7 +87,8 @@ def fit_crossfade(
         # a track of an unknown level that starts in silence can not be told to be quiet
         if usual is not None:
             incoming = _weigh(levels, usual)
-    return _find_start(outgoing, incoming, hop_seconds * _HOPS_PER_STEP, drop, end, duration)
+    step_seconds = hop_seconds * _HOPS_PER_STEP
+    return _find_start(outgoing, incoming, step_seconds, drop, end, duration, longest, vocal_end)
 
 
 def _weigh(levels: npt.NDArray[np.float64], usual: float) -> npt.NDArray[np.float64]:
@@ -99,6 +108,8 @@ def _find_start(
     drop: float,
     end: float,
     duration: float,
+    longest: float,
+    vocal_end: float,
 ) -> tuple[float, float]:
     """
     Return the crossfade closest to the end of the outgoing track that leaves no lull.
@@ -109,18 +120,21 @@ def _find_start(
     :param drop: Second of the tail after which the outgoing track stays below its usual level.
     :param end: Second of the tail at which the outgoing track ends.
     :param duration: Seconds a crossfade takes that does not start earlier.
+    :param longest: The most seconds of the incoming track a crossfade can take.
+    :param vocal_end: Second of the tail before which the crossfade does not end.
     """
-    start = max(0.0, end - duration)
+    start = max(0.0, end - min(duration, longest))
+    longest = min(duration + MAX_EXTRA_SECONDS, longest)
+    earliest_end = max(vocal_end, end - MAX_SKIPPED_SECONDS)
     found = start, end
     lull = _measure_lull(outgoing, incoming, step_seconds, drop, *found)
     if lull <= MAX_LULL_SECONDS:
         return found
-    # at least half of the fade comes after the drop
-    earliest_end = max(min(end, drop + duration / 2), end - MAX_SKIPPED_SECONDS)
     while lull > KEPT_LULL_SECONDS and start > 0:
         start = max(0.0, start - STEP_SECONDS)
-        fade_end = min(end, start + duration + MAX_EXTRA_SECONDS)
-        if fade_end < earliest_end:
+        fade_end = min(end, start + longest)
+        # a fade that ends earlier has at least half of it after the drop
+        if fade_end < end and (fade_end < earliest_end or drop > (start + fade_end) / 2):
             break
         left = _measure_lull(outgoing, incoming, step_seconds, drop, start, fade_end)
         if left <= lull - STEP_SECONDS:

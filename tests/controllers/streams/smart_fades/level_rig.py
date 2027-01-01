@@ -66,6 +66,26 @@ def track_details(item_id: str = "in", loudness: float | None = None) -> StreamD
     )
 
 
+def analysis_with_vocals(
+    tail_seconds: float, *sung: tuple[float, float], silent_from: float | None = None
+) -> AudioAnalysisData:
+    """Return an analysis without beats, of a track that is sung at the given seconds of its tail."""
+    bins = 1800
+    offset = TRACK_SECONDS - tail_seconds
+    scale = bins / TRACK_SECONDS
+    vocal_activity = np.full(bins, 0.05)
+    for first, last in sung:
+        vocal_activity[int((offset + first) * scale) : int((offset + last) * scale)] = 0.9
+    rms_energy = np.full(bins, 0.5)
+    if silent_from is not None:
+        rms_energy[int((offset + silent_from) * scale) :] = 0.0
+    return AudioAnalysisData(
+        duration=TRACK_SECONDS,
+        rms_energy=rms_energy.tolist(),
+        vocal_activity=vocal_activity.tolist(),
+    )
+
+
 def filled_buffer(*seconds: bytes) -> AudioBuffer:
     """Return an audio buffer that holds the given seconds and still waits for the rest."""
     audio_buffer = AudioBuffer(PCM)
@@ -99,8 +119,9 @@ async def build_fade(
     mode: CrossfadeMode = CrossfadeMode.SMART_CROSSFADE,
     with_analysis: bool = False,
     pcm_format: AudioFormat = PCM,
+    fade_in_seconds: float | None = None,
 ) -> SmartFade:
-    """Build the fade the mixer picks for a tail."""
+    """Build the fade the mixer picks for a tail, as long as the start of the next track by default."""
     return await mixer.build(
         fade_in_streamdetails=incoming or track_details(),
         fade_out_streamdetails=outgoing or track_details("out", USUAL),
@@ -109,7 +130,9 @@ async def build_fade(
         mode=mode,
         with_analysis=with_analysis,
         fade_out_data=tail,
-        fade_in_bytes_len=len(tail),
+        fade_in_bytes_len=len(tail)
+        if fade_in_seconds is None
+        else int(fade_in_seconds * pcm_format.pcm_sample_size),
     )
 
 

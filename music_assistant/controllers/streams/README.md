@@ -831,7 +831,7 @@ A worker is paired only by an approval. A pair request gives a peer nothing but 
 
 Smart fades mix the outgoing track's held-back tail with the incoming track's head in one ffmpeg process, in both flow mode (continuous stream) and per-item mode (gapless playback). A source that hands its audio over just-in-time (`StreamDetails.is_realtime`) holds that tail back out of what it banks ahead of playback, and the head start of the player comes out of the same bank: at the first track changes of a session on such a source there is less than the fade window left to hold back, or nothing, and the fade is shorter or left out. A player that reads far ahead of play time leaves the source room for that tail by reading ahead of it a little at first (the Sendspin provider does). `SmartFadesMixer.build()` picks the fade for each boundary from the crossfade mode:
 
-- `SMART_CROSSFADE`: `SmartCrossFade` plans the transition with `SmartCrossFadePlanner` and renders it with `TransitionRenderer`; `FittedCrossFade` takes over where it can not, and plays every transition on a server that does not use the analysis. In radio style every transition is an `EndingFade`
+- `SMART_CROSSFADE`: `SmartCrossFade` plans the transition with `SmartCrossFadePlanner` and renders it with `TransitionRenderer`; `FittedCrossFade` takes over where it can not, and plays every transition on a server that does not use the analysis. In radio style every transition is an `EndingFade`, with the `FittedCrossFade` for a track without a usable ending
 - `STANDARD_CROSSFADE`: `StandardCrossFade`, a fixed-length overlap after stripping trailing silence
 - `VOICE_OVER`: `VoiceOverFade`, a declared transition that plays as declared and is never planned
 
@@ -852,11 +852,13 @@ An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as 
 
 A planned smart crossfade falls back to the fitted crossfade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
 
-The fitted crossfade (`FittedCrossFade`, placed by `fit_crossfade()`) needs no analysis row. It is the standard crossfade, with the `crossfade_duration` of the server at the end of the outgoing track, and only leaves that place where the music would fall away for too long:
+The fitted crossfade (`FittedCrossFade`, placed by `fit_crossfade()`) needs no analysis row. It is a standard crossfade, with the `crossfade_duration` of the server at the end of the outgoing track, and only leaves that place where the music would fall away for too long:
 
-- It looks for a lull: the mix, at the level each track has at that moment of the crossfade, stays 12 dB or more under the usual level of the tracks. Up to 3 seconds of that is part of a normal crossfade, and nothing changes
+- The outgoing track has ended once it stays 17 dB under its usual level. That is where the standard crossfade finds silence in a track at the usual playback loudness, but it does not take a track that plays softer for silence
+- It looks for a lull: the mix, at the level each track has at that moment of the crossfade, stays 12 dB or more under the usual level of the tracks. Up to 3 seconds of that in all is part of a normal crossfade, and nothing changes
 - With a longer lull it starts earlier in steps of half a second, until at most 1.5 seconds is left or another step no longer helps. It first gets up to 4 seconds longer, so that the outgoing track still plays to its end, and then ends earlier as well
-- It never fades the outgoing track out before its own ending: half of the fade at least comes after the last moment the track is above 9 dB under its usual level. Of a quiet outro at most the last 12 seconds are left out
+- A crossfade that ends before the outgoing track does leaves out at most the last 12 seconds of it, and never music at its usual level: at least half of the fade comes after the last moment the track is above 9 dB under that level. Nor does it end before the last sung word, where an analysis row of the outgoing track tells where that is
+- It takes no more than half of a short incoming track
 - The start of the incoming track is listened to as far as its audio is in the buffer already. What is not there yet counts as heard, so a source that only just keeps up with playback has its crossfades placed by the outgoing track alone
 - The usual level of a track is its loudness, measured before or so far. Without one it comes from the audio itself, and a quiet start can then not be told from a quiet track
 
@@ -870,7 +872,7 @@ The ending fade (`EndingFade`) plays the radio style, and needs no analysis row 
 - Silence at the start of the next track is skipped, as far as its audio is in the buffer already and for no longer than the outgoing track plays by itself. The mix can then always hand out at least as much audio as was there before it waits for the source
 - Neither track is raised in level. The peaks of the overlap are limited like those of a segue
 
-When the tail holds nothing that is heard, or the ending fade can not be built, the boundary gets the standard crossfade.
+When the tail holds nothing that is heard, or the ending fade can not be built, the boundary gets the fitted crossfade.
 
 Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and accepts only a cut or a short segue. The overlap must be at most 8 seconds, with some quiet material and at least one track carrying the handover. The cue can skip at most one beat of the intro or the audible ending. Vocal and kick data must be reliable and free of detected clashes. Words must stay clear of the trims and the quietest third of each fade. A segue gets at most two outgoing bars, fades both sides and overlaps at most half a second of outgoing vocals. The mixer uses the fitted crossfade if any check fails.
 

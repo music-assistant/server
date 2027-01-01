@@ -61,3 +61,11 @@ def usual_level(levels: npt.NDArray[np.float64], loudness: float | None) -> floa
     if loudness is not None and loudest > loudness - DROP_DB:
         usual = max(usual, loudness)
     return float(usual)
+
+
+def last_above(levels: npt.NDArray[np.float64], level: float) -> int:
+    """Return how many of the levels there are up to the last one above a level, 0 without one."""
+    import numpy as np  # noqa: PLC0415
+
+    above = np.nonzero(levels > level)[0]
+    return int(above[-1]) + 1 if len(above) else 0

@@ -502,6 +502,30 @@ class StandardCrossFade(SmartFade):
 class FittedCrossFade(StandardCrossFade):
     """Standard crossfade whose place and length are fitted to the levels of both tracks."""
 
+    def __init__(self, logger: logging.Logger, start: float, end: float) -> None:
+        """
+        Initialize FittedCrossFade.
+
+        :param logger: Logger for debug output.
+        :param start: Second of the outgoing tail at which the crossfade starts.
+        :param end: Second of the outgoing tail at which the crossfade ends.
+        """
+        super().__init__(logger, crossfade_duration=end - start)
+        self.start = start
+        self.end = end
+
+    def build(
+        self,
+        fade_out_bytes_len: int,
+        fade_in_bytes_len: int,
+        pcm_format: AudioFormat,
+    ) -> None:
+        """Build the crossfade filter chain and assign ``self.timing_info``."""
+        frame_size = (pcm_format.bit_depth // 8) * pcm_format.channels
+        end_bytes = round(self.end * pcm_format.sample_rate) * frame_size
+        self.tail_trim_bytes = max(0, fade_out_bytes_len - end_bytes)
+        super().build(fade_out_bytes_len - self.tail_trim_bytes, fade_in_bytes_len, pcm_format)
+
 
 class VoiceOverFade(SmartFade):
     """
