@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from aioslimproto.cli import menu_item_from_media_details
 from aioslimproto.client import SlimClient
 from aioslimproto.models import (
     PCM_SAMPLE_RATE,
@@ -970,9 +972,9 @@ async def test_play_media_plays_the_stream_of_the_player_itself() -> None:
         metadata={
             "item_id": "library://track/1",
             "title": "Track",
-            "album": None,
-            "artist": None,
-            "image_url": None,
+            "album": "",
+            "artist": "",
+            "image_url": "",
             "duration": 198,
             "source_id": "queue_1",
             "queue_item_id": "q2",
@@ -1021,6 +1023,32 @@ async def test_play_media_reports_the_new_item_once_it_returns() -> None:
 
     assert player.current_media is not None
     assert player.current_media.queue_item_id == "q2"
+
+
+async def test_a_screen_gets_no_null_for_what_is_not_known() -> None:
+    """A SqueezePlay stops drawing its screen on a null album, artist or cover."""
+    player, mass = _connected_player()
+    client = cast("MagicMock", player.client)
+    mass.player_queues.get.return_value = None
+    url = "http://127.0.0.1:8097/single/s1/queue_1/q2/aa:bb:cc:dd:ee:ff.flac"
+    mass.streams.resolve_stream_url = AsyncMock(return_value=url)
+
+    async def _play_url(**kwargs: object) -> None:
+        client.current_media = MediaDetails(
+            url=url, metadata=cast("MediaMetadata", kwargs["metadata"])
+        )
+
+    client.play_url = AsyncMock(side_effect=_play_url)
+
+    await player.play_media(
+        PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO, title="Station")
+    )
+
+    item = cast("dict[str, Any]", menu_item_from_media_details(client.current_media))
+    assert (item["track"], item["album"], item["artist"], item["icon"]) == ("Station", "", "", "")
+    # the protocol itself still reports that they are not known
+    assert (media := player.current_media) is not None
+    assert (media.album, media.artist, media.image_url) == (None, None, None)
 
 
 # ---------------------------------------------------------------- Sendspin bridge
@@ -1754,3 +1782,133 @@ async def test_the_item_that_plays_next_gets_no_live_title() -> None:
     await asyncio.sleep(0)
 
     assert _sent_metadata(player)["title"] == LIVE_MEDIA.title
+
+
+# a track of a live source such as Spotify Connect, which is no queue item
+SOURCE_TRACK = PlayerMedia(
+    uri="spotify_connect://audio_source/main",
+    media_type=MediaType.AUDIO_SOURCE,
+    title="Child in Time",
+    artist="Deep Purple",
+    album="Deep Purple in Rock",
+    image_url="https://cdn.example/in-rock.jpg",
+    duration=617.6,
+    source_id="player_1",
+)
+# what the client holds of it once its stream is requested
+SOURCE_STREAM = {
+    "item_id": "spotify_connect://audio_source/main",
+    "title": "Spotify Connect",
+    "album": "",
+    "artist": "",
+    "image_url": "",
+    "duration": None,
+    "source_id": "player_1",
+    "queue_item_id": None,
+}
+
+
+async def test_a_live_source_hands_its_track_to_the_player() -> None:
+    """The stream of a live source plays on across its tracks: the player is told each one."""
+    player, _mass = _player_playing_a_radio(SOURCE_TRACK)
+    _client_of(player).current_media.metadata = dict(SOURCE_STREAM)
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    assert _sent_metadata(player) == {
+        **SOURCE_STREAM,
+        "title": "Child in Time",
+        "artist": "Deep Purple",
+        "album": "Deep Purple in Rock",
+        "image_url": PLAYER_ARTWORK_URL,
+        "duration": 618,
+    }
+
+
+async def test_a_live_source_clears_what_its_next_track_does_not_tell() -> None:
+    """A track without an artist, album or duration must not keep those of the one before it."""
+    player, _mass = _player_playing_a_radio(
+        replace(SOURCE_TRACK, title="Jingle", artist=None, album=None, duration=None)
+    )
+    _client_of(player).current_media.metadata = {
+        **SOURCE_STREAM,
+        "title": "Child in Time",
+        "artist": "Deep Purple",
+        "album": "Deep Purple in Rock",
+        "duration": 618,
+    }
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    sent = _sent_metadata(player)
+    assert (sent["title"], sent["artist"], sent["album"], sent["duration"]) == (
+        "Jingle",
+        "",
+        "",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        {"item_id": "http://streams:8097/announcement/player_1.mp3", "source_id": None},
+        {"item_id": "http://streams:8097/ugp/group_1.mp3", "source_id": "player_1"},
+        {"item_id": "airplay_receiver://audio_source/main", "source_id": "player_1"},
+        {"item_id": SOURCE_TRACK.uri},
+    ],
+    ids=["announcement", "group_stream", "other_source", "bridge_stream"],
+)
+async def test_a_stream_that_is_not_of_the_live_source_keeps_its_own_details(
+    held: dict[str, str | None],
+) -> None:
+    """None of these streams is a queue item either, so their lack of one tells nothing."""
+    player, _mass = _player_playing_a_radio(SOURCE_TRACK)
+    _client_of(player).current_media.metadata = {"title": "Something else", **held}
+    update_metadata = cast("AsyncMock", player.client.update_metadata)
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    update_metadata.assert_not_awaited()
+
+
+async def test_a_radio_keeps_the_album_and_duration_it_started_with() -> None:
+    """Only the title, artist and cover of a station follow what it plays."""
+    player, _mass = _player_playing_a_radio(replace(LIVE_MEDIA, album="Machine Head", duration=366))
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    assert _sent_metadata(player).keys() == {"title", "artist", "image_url", "queue_item_id"}
+
+
+async def test_a_live_source_that_resumes_shows_its_track_again() -> None:
+    """A resume starts a new stream under the name of the source, with no media update after it."""
+    player, mass = _player_playing_a_radio(SOURCE_TRACK)
+    cast("MagicMock", player.provider).mass = mass
+    client = _client_of(player)
+    mass.player_queues.get.return_value = None
+    mass.streams.resolve_stream_url = AsyncMock(
+        return_value="http://streams:8097/source/s2/player_1/p1.wav"
+    )
+
+    async def _play_url(**kwargs: object) -> None:
+        client.current_media.metadata = kwargs["metadata"]
+
+    client.play_url = AsyncMock(side_effect=_play_url)
+
+    await player.play_media(
+        PlayerMedia(
+            uri=SOURCE_TRACK.uri,
+            media_type=MediaType.AUDIO_SOURCE,
+            title="Spotify Connect",
+            source_id="player_1",
+        )
+    )
+    await asyncio.sleep(0)
+
+    assert client.play_url.await_args.kwargs["metadata"] == SOURCE_STREAM
+    assert _sent_metadata(player)["title"] == "Child in Time"

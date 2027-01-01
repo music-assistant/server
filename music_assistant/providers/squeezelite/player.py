@@ -363,6 +363,10 @@ class SqueezelitePlayer(PlayerProtocol):
             send_flush=True,
             auto_play=False,
         )
+        if media.media_type == MediaType.AUDIO_SOURCE:
+            # a live source is handed over under its own name, also when it resumes: the track
+            # it reported before that brings no new media update
+            self._sync_live_stream_metadata()
         self._sync_elapsed_after_flush()
         # the client's event for the new stream comes after the queue reads this media
         self._update_current_media()
@@ -471,10 +475,10 @@ class SqueezelitePlayer(PlayerProtocol):
         self._update_current_media()
 
     def _sync_live_stream_metadata(self) -> None:
-        """Hand the current title, artist and cover of a radio stream to the player."""
+        """Hand what a radio stream or a live source plays now to the player."""
         if (player := self.player) is None or (live := player.current_media) is None:
             return
-        if live.media_type != MediaType.RADIO:
+        if live.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
             # a track does not change what it carries while it plays, and the player may already hold the
             # next track in its buffering media — this must not write one item's data onto another
             return
@@ -483,6 +487,14 @@ class SqueezelitePlayer(PlayerProtocol):
         if media.metadata.get("queue_item_id") != live.queue_item_id:
             # the player holds the item that will play next (gapless buffering), not this one
             return
+        is_live_source = live.media_type == MediaType.AUDIO_SOURCE
+        if is_live_source and (
+            media.metadata.get("item_id") != live.uri
+            or cast("str | None", media.metadata.get("source_id")) != live.source_id
+        ):
+            # a live source is no queue item, and neither is an announcement, the stream of a
+            # group or the source that played before: only its own stream gets its details
+            return
         if not live.title:
             return
         metadata = dict(media.metadata)
@@ -490,6 +502,9 @@ class SqueezelitePlayer(PlayerProtocol):
         # written even when empty: a station that sends no ICY titles would otherwise keep the
         # artist of the one heard before it
         metadata["artist"] = live.artist or ""
+        if is_live_source:
+            metadata["album"] = live.album or ""
+            metadata["duration"] = None if live.duration is None else round(live.duration)
         if cover := self.player_artwork_url(live.image_url):
             metadata["image_url"] = cover
         if metadata == media.metadata:
@@ -515,9 +530,10 @@ class SqueezelitePlayer(PlayerProtocol):
             {
                 "item_id": media.uri,
                 "title": media.title,
-                "album": media.album,
-                "artist": media.artist,
-                "image_url": media.image_url,
+                # never None: a SqueezePlay stops drawing its screen on a null in these
+                "album": media.album or "",
+                "artist": media.artist or "",
+                "image_url": media.image_url or "",
                 "duration": None if duration is None else round(duration),
                 "source_id": media.source_id,
                 "queue_item_id": media.queue_item_id,
@@ -776,9 +792,10 @@ class SqueezelitePlayer(PlayerProtocol):
             self._attr_current_media = PlayerMedia(
                 uri=metadata.get("item_id"),
                 title=metadata.get("title"),
-                album=metadata.get("album"),
-                artist=metadata.get("artist"),
-                image_url=metadata.get("image_url"),
+                # the player is told an empty text for what is not known
+                album=metadata.get("album") or None,
+                artist=metadata.get("artist") or None,
+                image_url=metadata.get("image_url") or None,
                 duration=metadata.get("duration"),
                 source_id=cast("str | None", metadata.get("source_id")),
                 queue_item_id=cast("str | None", metadata.get("queue_item_id")),
