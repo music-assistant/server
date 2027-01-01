@@ -10,8 +10,8 @@ import pytest
 from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
-import music_assistant.providers.sonic_analysis as sonic_mod
-from music_assistant.providers.sonic_analysis import (
+import music_assistant.providers.sonic_analysis.provider as sonic_mod
+from music_assistant.providers.sonic_analysis.provider import (
     ANALYSIS_SAMPLE_RATE,
     SonicAnalysisProvider,
 )
@@ -104,7 +104,7 @@ def test_resample_extract_is_callable() -> None:
 
 def test_resample_extract_returns_two_tuple() -> None:
     """_resample_extract must return (post_resample, BlockFeatures|None)."""
-    from music_assistant.providers.sonic_analysis import _resample_extract  # noqa: PLC0415
+    from music_assistant.providers.sonic_analysis.provider import _resample_extract  # noqa: PLC0415
 
     audio = np.zeros(ANALYSIS_SAMPLE_RATE * 10, dtype=np.float32)
 

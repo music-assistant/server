@@ -36,7 +36,7 @@ from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.acoustid_lookup.provider import AcoustidLookupProvider
 from music_assistant.providers.loudness_analysis.provider import LoudnessAnalysisProvider
 from music_assistant.providers.smart_fades.provider import SmartFadesProvider
-from music_assistant.providers.sonic_analysis import SonicAnalysisProvider
+from music_assistant.providers.sonic_analysis.provider import SonicAnalysisProvider
 from tests.common import use_queue_id_binding
 
 PCM_FORMAT = AudioFormat(

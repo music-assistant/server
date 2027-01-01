@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,7 +13,8 @@ from music_assistant_models.errors import SetupFailedError, UnsupportedSystemErr
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_LOG_LEVEL
-from music_assistant.providers.sonic_analysis import (
+from music_assistant.providers import sonic_analysis
+from music_assistant.providers.sonic_analysis.provider import (
     CLAP_SAMPLING_FAST,
     SonicAnalysisProvider,
 )
@@ -103,16 +103,6 @@ def _make_streamdetails(item_id: str = "track-1", duration: float | None = 60.0)
     return sd
 
 
-@pytest.fixture(autouse=True)
-def _stub_ml_inference_gate() -> Generator[None]:
-    """Stub the hardware gate so these unit tests never spawn the real capability probe."""
-    with patch(
-        "music_assistant.providers.sonic_analysis.verify_system_meets_requirements",
-        new=AsyncMock(),
-    ):
-        yield
-
-
 # --- handle_async_init ---
 
 
@@ -152,7 +142,7 @@ async def test_load_is_offloaded_to_a_thread() -> None:
     provider = _make_provider()
 
     with patch(
-        "music_assistant.providers.sonic_analysis.asyncio.to_thread",
+        "music_assistant.providers.sonic_analysis.provider.asyncio.to_thread",
         new=AsyncMock(return_value=_fake_models()),
     ) as to_thread_mock:
         await provider.handle_async_init()
@@ -162,21 +152,46 @@ async def test_load_is_offloaded_to_a_thread() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unsupported_system_fails_before_any_download() -> None:
-    """An unsupported host must fail before the checkpoint is fetched."""
-    provider = _make_provider()
-
+async def test_unsupported_system_fails_before_the_provider_module_is_imported() -> None:
+    """An unsupported host must fail before the model libraries are imported."""
     with (
         patch(
             "music_assistant.providers.sonic_analysis.verify_system_meets_requirements",
             side_effect=UnsupportedSystemError("unsupported system"),
         ),
-        patch.object(SonicAnalysisProvider, "_load_clap") as load_clap_mock,
-        pytest.raises(UnsupportedSystemError),
+        patch(
+            "music_assistant.providers.sonic_analysis.import_module_in_thread", new=AsyncMock()
+        ) as import_module,
+        pytest.raises(UnsupportedSystemError, match="unsupported system"),
     ):
-        await provider.handle_async_init()
+        await sonic_analysis.setup(_FakeMass(), MagicMock(), MagicMock())  # type: ignore[arg-type]
 
-    load_clap_mock.assert_not_called()
+    import_module.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_supported_system_is_checked_once_and_gets_the_provider() -> None:
+    """A host that passes the hardware check gets the provider, which does not check again."""
+    manifest = MagicMock()
+    manifest.domain = "sonic_analysis"
+    config = MagicMock()
+    config.get_value = MagicMock(return_value="GLOBAL")
+
+    with patch(
+        "music_assistant.providers.sonic_analysis.verify_system_meets_requirements",
+        new=AsyncMock(),
+    ) as hardware_check:
+        provider = await sonic_analysis.setup(_FakeMass(), manifest, config)  # type: ignore[arg-type]
+        with patch.object(provider, "_load_clap", return_value=_fake_models()):
+            await provider.handle_async_init()
+
+    assert isinstance(provider, SonicAnalysisProvider)
+    hardware_check.assert_awaited_once_with(
+        feature_name="Sonic Analysis",
+        min_memory_gb=4.0,
+        min_cpu_cores=2,
+        require_ml_inference=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -186,9 +201,9 @@ async def test_slow_load_fails_setup_but_keeps_running() -> None:
     provider = _make_provider(mass)
 
     with (
-        patch("music_assistant.providers.sonic_analysis.MODEL_SETUP_GRACE_SECONDS", 0.05),
+        patch("music_assistant.providers.sonic_analysis.provider.MODEL_SETUP_GRACE_SECONDS", 0.05),
         patch(
-            "music_assistant.providers.sonic_analysis.asyncio.to_thread",
+            "music_assistant.providers.sonic_analysis.provider.asyncio.to_thread",
             new=lambda *_a: asyncio.Event().wait(),
         ),
         pytest.raises(SetupFailedError) as exc_info,
@@ -217,10 +232,14 @@ async def test_retry_joins_the_running_load_and_gets_its_result() -> None:
         await release.wait()
         return models
 
-    with patch("music_assistant.providers.sonic_analysis.asyncio.to_thread", new=_blocked_load):
+    with patch(
+        "music_assistant.providers.sonic_analysis.provider.asyncio.to_thread", new=_blocked_load
+    ):
         first = _make_provider(mass)
         with (
-            patch("music_assistant.providers.sonic_analysis.MODEL_SETUP_GRACE_SECONDS", 0.05),
+            patch(
+                "music_assistant.providers.sonic_analysis.provider.MODEL_SETUP_GRACE_SECONDS", 0.05
+            ),
             pytest.raises(SetupFailedError),
         ):
             await first.handle_async_init()
