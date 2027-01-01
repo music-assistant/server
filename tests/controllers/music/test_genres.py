@@ -3294,6 +3294,114 @@ class TestPropagateGenreMappings:
                 MediaType.ARTIST, artist.item_id
             )
 
+    async def test_has_propagatable_track_genres_combines_mapped_and_new_tags(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """
+        Counts mapped links and unscanned tags together (once per track) and sees new tags.
+
+        Covers both:
+        - A 4-track album where 1 track is already linked to a genre and 1 other track has
+          an unscanned tag for the same genre (reaches 2/4 = 50%, without double-counting
+          a track that has both).
+        - Tracks already linked to another (excluded) genre that receive a new unscanned tag
+          (for both albums and artists).
+        """
+        instance_id = "fs_local_instance_combined"
+        xmas_genre = await genre_ctrl.add_item_to_library(_make_genre("CombinedXmas"))
+        pop_genre = await genre_ctrl.add_item_to_library(_make_genre("CombinedPop"))
+        artist = await _add_test_artist(mass, "Combined Artist")
+        album = await _add_test_album(mass, "Combined Album")
+        album_id = int(album.item_id)
+        track_ids: list[int] = []
+        for idx in range(4):
+            track = await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id="0",
+                    provider="library",
+                    name=f"Combined Track {idx}",
+                    provider_mappings=set(),
+                    artists=UniqueList([artist]),
+                )
+            )
+            track_id = int(track.item_id)
+            track_ids.append(track_id)
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": album_id,
+                    "disc_number": 1,
+                    "track_number": idx + 1,
+                },
+            )
+            await mass.music.database.insert(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": "track",
+                    "item_id": track_id,
+                    "provider_domain": "filesystem_local",
+                    "provider_instance": instance_id,
+                    "provider_item_id": f"combined_track_{track_id}",
+                },
+            )
+        await mass.music.database.commit()
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            # Case 1a: Track 0 has BOTH an existing link AND raw tag for CombinedXmas -> only 1/4
+            await genre_ctrl.add_media_mapping(
+                xmas_genre.item_id, MediaType.TRACK, track_ids[0], "CombinedXmas"
+            )
+            await _set_track_genres(mass, track_ids[0], ["CombinedXmas"])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+            # Case 1b: Track 1 gets an unscanned CombinedXmas tag -> 1 mapped + 1 raw = 2/4 >= 50%
+            await _set_track_genres(mass, track_ids[1], ["CombinedXmas"])
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+            # Case 2: Tracks already linked to CombinedPop (excluded on album & artist) get a new
+            # unscanned CombinedXmas tag before the next scan -> still detected for both!
+            for track_id in track_ids:
+                await mass.music.database.delete(
+                    DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+                    {"media_type": "track", "media_id": track_id},
+                )
+                await _set_track_genres(mass, track_id, [])
+            await genre_ctrl.exclude_genre_from_media_item(
+                pop_genre.item_id, MediaType.ALBUM, album_id
+            )
+            await genre_ctrl.exclude_genre_from_media_item(
+                pop_genre.item_id, MediaType.ARTIST, artist.item_id
+            )
+            for track_id in track_ids[:2]:
+                await genre_ctrl.add_media_mapping(
+                    pop_genre.item_id, MediaType.TRACK, track_id, "CombinedPop"
+                )
+                await _set_track_genres(mass, track_id, ["CombinedPop"])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+            # Add an unscanned CombinedXmas tag onto those already-linked tracks
+            await _set_track_genres(mass, track_ids[0], ["CombinedPop", "CombinedXmas"])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+            await _set_track_genres(mass, track_ids[1], ["CombinedPop", "CombinedXmas"])
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
     async def test_propagation_deduplicates_multiple_provider_mappings_per_track(
         self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
@@ -3477,6 +3585,8 @@ class TestPropagateGenreMappings:
             },
         )
         await database.commit()
+        # Give the track an unscanned raw tag so the album's existing_mapped merge query runs too
+        await _set_track_genres(mass, track_id, ["PlanCheckUnscanned"])
 
         prop_plans: list[tuple[str, list[str]]] = []
         probe_plans: list[tuple[str, list[str]]] = []
@@ -3515,7 +3625,7 @@ class TestPropagateGenreMappings:
             patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._propagate_genre_mappings_to_parents()
-            # Unmapped track exercises both the mapped and raw-tag probe queries
+            # Unmapped tagged track exercises mapped, raw, and existing_mapped probe queries
             await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
             await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
 
@@ -3528,12 +3638,12 @@ class TestPropagateGenreMappings:
             assert f"{pm}_media_type_provider_instance_idx" in joined, details
             assert "SCAN provider_mappings" not in joined, details
 
-        # All 4 probe queries (album mapped+raw, artist mapped+raw) must drive from album_id /
-        # artist_id and probe provider_mappings by (media_type=? AND item_id=?)
-        assert len(probe_plans) == 4
+        # All 5 probe queries (album mapped+raw+existing_mapped, artist mapped+raw) must drive
+        # from album_id / artist_id and probe provider_mappings by (media_type=? AND item_id=?)
+        assert len(probe_plans) == 5
         album_probes = [(q, d) for q, d in probe_plans if DB_TABLE_ALBUM_TRACKS in q]
         artist_probes = [(q, d) for q, d in probe_plans if "track_artists" in q]
-        assert len(album_probes) == 2
+        assert len(album_probes) == 3
         assert len(artist_probes) == 2
         for _query, details in album_probes:
             joined = " | ".join(details)

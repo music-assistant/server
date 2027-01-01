@@ -758,16 +758,40 @@ class GenreController(MediaControllerBase[Genre]):
                 f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
                 f"  WHERE p.item_id = at.track_id AND p.media_type = 'track' "
                 f"    AND p.provider_instance IN ({inst_placeholders})"
+                f")",
+                params,
+                limit=0,
+            )
+            if not raw_rows:
+                return False
+            # Seed with existing non-excluded mapped (genre_id, track_id) pairs so a genre
+            # split across already-linked tracks and unscanned raw tags counts each track once.
+            existing_mapped = await db.get_rows_from_query(
+                f"SELECT m.genre_id, at.track_id "
+                f"FROM {DB_TABLE_ALBUM_TRACKS} at "
+                f"JOIN {gm} m ON m.media_id = at.track_id AND m.media_type = 'track' "
+                f"JOIN {DB_TABLE_GENRES} g ON g.item_id = m.genre_id AND g.is_excluded = 0 "
+                f"WHERE at.album_id = :media_id "
+                f"AND EXISTS ("
+                f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
+                f"  WHERE p.item_id = at.track_id AND p.media_type = 'track' "
+                f"    AND p.provider_instance IN ({inst_placeholders})"
                 f") "
                 f"AND NOT EXISTS ("
-                f"  SELECT 1 FROM {gm} m "
-                f"  WHERE m.media_id = at.track_id AND m.media_type = 'track'"
+                f"  SELECT 1 FROM {excl} e "
+                f"  WHERE e.genre_id = m.genre_id "
+                f"    AND e.media_id = at.album_id "
+                f"    AND e.media_type = 'album'"
                 f")",
                 params,
                 limit=0,
             )
             return await self._has_propagatable_raw_track_genres(
-                MediaType.ALBUM, media_id_int, raw_rows, (total_tracks + 1) // 2
+                MediaType.ALBUM,
+                media_id_int,
+                raw_rows,
+                (total_tracks + 1) // 2,
+                existing_mapped,
             )
         mapped_artist_hit = await db.get_rows_from_query(
             f"SELECT 1 "
@@ -803,10 +827,6 @@ class GenreController(MediaControllerBase[Genre]):
             f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
             f"  WHERE p.item_id = ta.track_id AND p.media_type = 'track' "
             f"    AND p.provider_instance IN ({inst_placeholders})"
-            f") "
-            f"AND NOT EXISTS ("
-            f"  SELECT 1 FROM {gm} m "
-            f"  WHERE m.media_id = ta.track_id AND m.media_type = 'track'"
             f")",
             params,
             limit=0,
@@ -2251,18 +2271,21 @@ class GenreController(MediaControllerBase[Genre]):
         media_id: int,
         track_rows: Sequence[Mapping[str, Any]],
         min_tracks: int,
+        existing_mapped: Sequence[Mapping[str, Any]] = (),
     ) -> bool:
         """
-        Return True if unmapped track tags resolve to a non-excluded genre on enough tracks.
+        Return True if mapped and unscanned track tags reach ``min_tracks`` for any genre.
 
         Reuses the scanner's name normalization and catalog lookup so global exclusions
         (including punctuation/spacing variants) as well as track-, album-, and artist-level
-        exclusions are respected before the first genre scan runs.
+        exclusions are respected before the next genre scan runs.
 
         :param media_type: Target parent type (album or artist).
         :param media_id: Database ID of the target album or artist.
         :param track_rows: Rows containing ``track_id`` and ``raw_genres`` JSON strings.
         :param min_tracks: Minimum distinct tracks that must resolve to the same genre.
+        :param existing_mapped: Existing non-excluded ``(genre_id, track_id)`` rows to merge
+            with the resolved raw tags so each track is counted once per genre.
         """
         if not track_rows:
             return False
@@ -2287,6 +2310,8 @@ class GenreController(MediaControllerBase[Genre]):
             track_excluded.setdefault(int(row["media_id"]), set()).add(int(row["genre_id"]))
 
         genre_tracks: dict[tuple[str, int | str], set[int]] = {}
+        for row in existing_mapped:
+            genre_tracks.setdefault(("id", int(row["genre_id"])), set()).add(int(row["track_id"]))
         for row in track_rows:
             raw_genres = row["raw_genres"]
             if not raw_genres:
