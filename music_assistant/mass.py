@@ -61,6 +61,7 @@ from music_assistant.constants import (
     CONF_PROVIDERS,
     CONF_SERVER_ID,
     CONFIGURABLE_CORE_CONTROLLERS,
+    DEFAULT_HOST,
     DEFAULT_PROVIDERS,
     MASS_LOGGER_NAME,
     MASS_VERSION,
@@ -104,6 +105,7 @@ from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver import WebserverController
+from music_assistant.controllers.webserver.controller import DEFAULT_SERVER_PORT
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
@@ -156,6 +158,7 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.community_catalog.models import CommunityProvider
     from music_assistant.controllers.streams.analysis_worker_mode import AnalysisWorker
+    from music_assistant.controllers.streams.analysis_worker_page import AnalysisWorkerPage
     from music_assistant.models.core_controller import CoreController
 
 isdir = wrap(os.path.isdir)
@@ -311,6 +314,7 @@ class MusicAssistant:
     room_correction: RoomCorrectionController
     # only on a Music Assistant that runs as an analysis worker
     analysis_worker: AnalysisWorker
+    analysis_worker_page: AnalysisWorkerPage
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -572,17 +576,27 @@ class MusicAssistant:
             await asyncio.to_thread(shutil.rmtree, runtime_path, ignore_errors=True)
         self._set_state(CoreState.STOPPED)
 
-    async def start_analysis_worker(self) -> None:
+    async def start_analysis_worker(
+        self, bind_ip: str = DEFAULT_HOST, port: int = DEFAULT_SERVER_PORT
+    ) -> None:
         """
         Start running as an analysis worker, in place of a server.
 
         A worker only analyses audio for the server it is paired with: it has no library, no
-        players and no API, and announces nothing. It keeps its own files in a folder of its
-        own inside the data and the cache folder, apart from those of a server.
+        players and no API, and announces nothing. It serves one page, on which it is paired
+        with a server. It keeps its own files in a folder of its own inside the data and the
+        cache folder, apart from those of a server.
+
+        :param bind_ip: The IP address the page listens on, every address by default.
+        :param port: The port of the page.
+        :raises OSError: When the page can not listen there, as when the port is in use.
         """
         # a server never imports the worker
         from music_assistant.controllers.streams.analysis_worker_mode import (  # noqa: PLC0415
             AnalysisWorker,
+        )
+        from music_assistant.controllers.streams.analysis_worker_page import (  # noqa: PLC0415
+            AnalysisWorkerPage,
         )
 
         self.loop = asyncio.get_running_loop()
@@ -594,7 +608,7 @@ class MusicAssistant:
         self.config = ConfigController(self)
         await self.config.setup()
         LOGGER.info("Starting Music Assistant as analysis worker, version %s", self.version)
-        # only started: it resolves the .local name of a server and registers no service
+        # only started: it finds the servers on the network and registers no service
         self.discovery = DiscoveryController(self)
         await self.discovery.start_zeroconf()
         await self.__load_provider_manifests()
@@ -606,6 +620,8 @@ class MusicAssistant:
         self.streams = StreamsController(self)
         self.analysis_worker = AnalysisWorker(self)
         await self.analysis_worker.start()
+        self.analysis_worker_page = AnalysisWorkerPage(self, self.analysis_worker)
+        await self.analysis_worker_page.start(bind_ip, port)
         self._set_state(CoreState.RUNNING)
 
     async def stop_analysis_worker(self) -> None:
@@ -616,6 +632,8 @@ class MusicAssistant:
             task.cancel()
         # a failed start may not have come to every part, so each one is closed independently
         closing: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        if (page := getattr(self, "analysis_worker_page", None)) is not None:
+            closing.append(("page of the analysis worker", page.close))
         if (analysis_worker := getattr(self, "analysis_worker", None)) is not None:
             closing.append(("analysis worker", analysis_worker.close))
         for provider in self._providers.values():

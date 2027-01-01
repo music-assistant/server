@@ -2,9 +2,9 @@
 The worker's end of the analysis links: what a Music Assistant runs as an analysis worker.
 
 An analysis worker only analyses audio for the server it is paired with. AnalysisWorker
-loads the analysis providers this machine can run, keeps links open to the server and runs
-the session each link carries. The README of this package describes the link and what a
-worker gets.
+loads the analysis providers this machine can run, sends the pair request that pairs it with
+a server, keeps links open to that server and runs the session each link carries. The README
+of this package describes the link and what a worker gets.
 """
 
 from __future__ import annotations
@@ -14,21 +14,35 @@ import logging
 import os
 import random
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import ContentType, ProviderType
-from music_assistant_models.errors import InvalidDataError, UnsupportedSystemError
+from music_assistant_models.errors import (
+    ActionUnavailable,
+    InvalidDataError,
+    UnsupportedSystemError,
+)
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import MASS_LOGGER_NAME
 from music_assistant.controllers.streams.analysis_link import (
     CLOSE_NOT_PAIRED,
+    CLOSE_PAIRING_EXPIRED,
+    CLOSE_PAIRING_REJECTED,
     CLOSE_UNSUPPORTED_PROTOCOL,
     AnalysisLink,
     AnalysisLinkError,
     MessageType,
+    PairRequest,
     message_fields,
+)
+from music_assistant.controllers.streams.analysis_worker_servers import (
+    FoundServer,
+    ServerFinder,
+    ServerNotFoundError,
+    server_at,
 )
 from music_assistant.controllers.streams.audio_analysis import MODEL_IDLE_UNLOAD_SECONDS
 from music_assistant.helpers.aiohttp_client import create_clientsession
@@ -79,6 +93,38 @@ class ServerPairing:
     key: bytes = field(repr=False)
 
 
+class PairState(StrEnum):
+    """Where a pair request of an analysis worker stands."""
+
+    WAITING = "waiting"
+    APPROVED = "approved"
+    REFUSED = "refused"
+    EXPIRED = "expired"
+    FAILED = "failed"
+
+
+@dataclass
+class PairAttempt:
+    """The pair request an analysis worker sent last."""
+
+    # the address of the server, as it was given
+    address: str
+    state: PairState = PairState.WAITING
+    # the server at that address, once it answered
+    server: FoundServer | None = None
+    # the six digits the settings of the server show too, once the request is open
+    code: str | None = None
+    # why the request failed
+    reason: str | None = None
+
+
+# the state of a pair request by the close code the server ends it with
+_PAIR_STATE_OF_CLOSE: Final[dict[int | None, PairState]] = {
+    CLOSE_PAIRING_REJECTED: PairState.REFUSED,
+    CLOSE_PAIRING_EXPIRED: PairState.EXPIRED,
+}
+
+
 class AnalysisWorker:
     """
     The analysis worker this Music Assistant runs as.
@@ -111,6 +157,12 @@ class AnalysisWorker:
         self._retry_timer: asyncio.TimerHandle | None = None
         # why the last link failed, reset by a link that got a track
         self._link_problem: str | None = None
+        self._servers = ServerFinder(mass)
+        self._pair_attempt: PairAttempt | None = None
+        self._pair_task: asyncio.Task[None] | None = None
+        # why each provider that a worker could run does not run here, None while it loads
+        self._provider_problems: dict[str, str | None] = {}
+        self._tracks_analysed = 0
 
     async def start(self) -> None:
         """Load the providers this machine can run and open the links of a stored pairing."""
@@ -123,16 +175,21 @@ class AnalysisWorker:
             LOGGER.info("Paired with the server at %s", self._pairing.server_url)
         for manifest in self.mass.get_provider_manifests():
             if manifest.type == ProviderType.AUDIO_ANALYSIS:
+                self._provider_problems[manifest.domain] = None
                 self._start_task(self._load_provider(manifest.domain), f"load_{manifest.domain}")
+        self._servers.start()
         self._start_task(self._keep_links_open(), "links")
 
     async def close(self) -> None:
         """Close every link, which ends its session, and stop loading providers."""
         tasks = [*self._tasks, *self._idle_links, *self._busy_links]
+        if self._pair_task is not None:
+            tasks.append(self._pair_task)
         self._tasks.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self._servers.close()
         if self._retry_timer is not None:
             self._retry_timer.cancel()
         self.mass.cancel_timer(_IDLE_UNLOAD_TIMER_ID)
@@ -150,9 +207,95 @@ class AnalysisWorker:
         return {domain: prov.analysis_version for domain, prov in self._providers.items()}
 
     @property
+    def provider_problems(self) -> dict[str, str | None]:
+        """
+        Return why each provider that a worker could run does not run here.
+
+        The reason per domain, None for a provider that still loads.
+        """
+        return dict(self._provider_problems)
+
+    @property
+    def connected(self) -> bool:
+        """Return whether this worker has a link to its server."""
+        return bool(self._idle_links or self._busy_links)
+
+    @property
     def link_problem(self) -> str | None:
         """Return why this worker has no link to the server, None while it has one."""
-        return None if self._idle_links or self._busy_links else self._link_problem
+        return None if self.connected else self._link_problem
+
+    @property
+    def tracks_in_progress(self) -> int:
+        """Return how many tracks this worker analyses right now."""
+        return len(self._busy_links)
+
+    @property
+    def tracks_analysed(self) -> int:
+        """Return how many tracks this worker analysed since it started."""
+        return self._tracks_analysed
+
+    @property
+    def servers(self) -> list[FoundServer]:
+        """Return the servers on the network of this machine, by name."""
+        return self._servers.servers
+
+    @property
+    def pair_attempt(self) -> PairAttempt | None:
+        """Return the pair request this worker sent last, None when it sent none."""
+        return self._pair_attempt
+
+    @property
+    def can_pair(self) -> bool:
+        """Return whether this worker may send a pair request now."""
+        attempt = self._pair_attempt
+        if attempt is not None and attempt.state is PairState.WAITING:
+            return False
+        # a worker with a link is unpaired in the settings of its server, while a server
+        # that is gone for good must not keep its worker
+        return self._pairing is None or self.link_problem is not None
+
+    async def request_pairing(self, address: str, name: str) -> None:
+        """
+        Send a pair request to a server, where it waits for its approval.
+
+        Returns once the request is open or has failed, which pair_attempt tells. An
+        approved request pairs this worker with the server.
+
+        :param address: The URL of the server, or its host with or without a port.
+        :param name: The name of this worker to show in the settings of the server.
+        :raises ActionUnavailable: When this worker may not send a pair request now.
+        """
+        if not self.can_pair:
+            raise ActionUnavailable("This analysis worker can not send a pair request now")
+        assert self._http_session is not None  # for type checking
+        attempt = self._pair_attempt = PairAttempt(address)
+        try:
+            # a pair request only goes to what answers as a Music Assistant server
+            attempt.server = await server_at(self._http_session, address)
+            request = await PairRequest.open(self._http_session, attempt.server.url, name)
+        except (ServerNotFoundError, AnalysisLinkError) as err:
+            attempt.state, attempt.reason = PairState.FAILED, str(err)
+            LOGGER.warning("The pair request to %s failed: %s", address, _with_cause(err))
+            return
+        if self._pair_attempt is not attempt:
+            # cancelled while it was opened
+            await request.close()
+            return
+        attempt.code = request.code
+        self._pair_task = self.mass.create_task(
+            self._await_approval(attempt, request), task_name="analysis_worker_pair_request"
+        )
+
+    def cancel_pair_request(self) -> None:
+        """Take back the pair request that waits for its approval, if there is one."""
+        attempt = self._pair_attempt
+        if attempt is None or attempt.state is not PairState.WAITING:
+            return
+        self._pair_attempt = None
+        if self._pair_task is not None:
+            # which closes the request at the server
+            self._pair_task.cancel()
 
     def store_pairing(self, pairing: ServerPairing) -> None:
         """
@@ -162,6 +305,32 @@ class AnalysisWorker:
 
         :param pairing: What the approval of a pair request gave this worker.
         """
+        self._save_pairing(pairing)
+        self._use_pairing(pairing)
+
+    def drop_pairing(self) -> None:
+        """Forget the server this worker is paired with and close its links."""
+        self.mass.config.remove(_PAIRING_CONFIG_KEY)
+        # at once: a crash before the save would bring back a key the server refuses
+        self.mass.config.save(immediate=True)
+        self._use_pairing(None)
+
+    async def _await_approval(self, attempt: PairAttempt, request: PairRequest) -> None:
+        """Wait until the server ends a pair request, and pair with it when it approved."""
+        assert attempt.server is not None  # for type checking
+        try:
+            key, server_id = await request.outcome()
+        except AnalysisLinkError as err:
+            attempt.state = _PAIR_STATE_OF_CLOSE.get(err.close_code, PairState.FAILED)
+            attempt.reason = str(err)
+            LOGGER.info("The pair request to %s ended: %s", attempt.server.url, err)
+            return
+        attempt.state = PairState.APPROVED
+        LOGGER.info("The server at %s approved the pair request", attempt.server.url)
+        self.store_pairing(ServerPairing(server_id, attempt.server.url, request.worker_id, key))
+
+    def _save_pairing(self, pairing: ServerPairing) -> None:
+        """Write a pairing to the settings."""
         config = self.mass.config
         config.set(
             _PAIRING_CONFIG_KEY,
@@ -174,14 +343,6 @@ class AnalysisWorker:
             # without the delay of a config change, in which a crash would lose the pairing
             immediate=True,
         )
-        self._use_pairing(pairing)
-
-    def drop_pairing(self) -> None:
-        """Forget the server this worker is paired with and close its links."""
-        self.mass.config.remove(_PAIRING_CONFIG_KEY)
-        # at once: a crash before the save would bring back a key the server refuses
-        self.mass.config.save(immediate=True)
-        self._use_pairing(None)
 
     def _use_pairing(self, pairing: ServerPairing | None) -> None:
         """Go on with another pairing, or with none: the open links are of the last one."""
@@ -220,24 +381,30 @@ class AnalysisWorker:
                 provider = await self.mass.load_worker_provider(domain)
             except UnsupportedSystemError as err:
                 LOGGER.info("Provider %s does not run on this machine: %s", domain, err)
+                self._provider_problems[domain] = str(err)
                 return
             except Exception as err:
                 # loading is provider code, with an open-ended failure surface
                 delay = PROVIDER_RETRY_DELAYS[min(attempt, len(PROVIDER_RETRY_DELAYS) - 1)]
                 attempt += 1
+                reason = str(err) or type(err).__name__
+                self._provider_problems[domain] = f"Could not load, trying again: {reason}"
                 LOGGER.warning(
                     "Provider %s failed to load, next try in %s seconds: %s",
                     domain,
                     delay,
-                    str(err) or type(err).__name__,
+                    reason,
                     exc_info=err if LOGGER.isEnabledFor(logging.DEBUG) else None,
                 )
                 await asyncio.sleep(delay)
                 continue
             if provider is None:
                 LOGGER.info("Provider %s does not run on this analysis worker", domain)
+                # by its design, which is no problem of this machine
+                del self._provider_problems[domain]
                 return
             LOGGER.info("Loaded provider %s", domain)
+            del self._provider_problems[domain]
             self._providers[domain] = provider
             self._models_are_idle()
             # a link that waits for a track said hello without this provider
@@ -268,13 +435,7 @@ class AnalysisWorker:
                 self._retry_timer = loop.call_at(self._retry_at, self._links_wanted.set)
                 return
             try:
-                link = await AnalysisLink.connect(
-                    self._http_session,
-                    pairing.server_url,
-                    pairing.worker_id,
-                    pairing.key,
-                    providers,
-                )
+                link, server_url = await self._connect(pairing, providers)
             except AnalysisLinkError as err:
                 # a failure of a pairing that was replaced meanwhile says nothing about this one
                 if self._pairing is pairing:
@@ -284,12 +445,35 @@ class AnalysisWorker:
                 # what the hello said is out of date already
                 await link.close()
                 continue
+            if server_url != pairing.server_url:
+                LOGGER.info("The server moved to %s", server_url)
+                self._pairing = replace(pairing, server_url=server_url)
+                self._save_pairing(self._pairing)
             self._retry_delay = _RETRY_SECONDS_MIN
             LOGGER.debug("Opened a link to the server")
             # started at once, so that the link counts before the next one is opened
             self.mass.create_task(
                 self._run_link(link), task_name="analysis_worker_link", eager_start=True
             )
+
+    async def _connect(
+        self, pairing: ServerPairing, providers: dict[str, int]
+    ) -> tuple[AnalysisLink, str]:
+        """Open a link to the server and return it with the address that answered."""
+        assert self._http_session is not None  # for type checking
+        hello = (pairing.worker_id, pairing.key, providers)
+        try:
+            link = await AnalysisLink.connect(self._http_session, pairing.server_url, *hello)
+        except AnalysisLinkError as err:
+            # a server that is not at its address may announce itself at another one
+            moved = self._servers.with_id(pairing.server_id)
+            if err.close_code is not None or moved is None or moved.url == pairing.server_url:
+                raise
+            with suppress(AnalysisLinkError):
+                return await AnalysisLink.connect(self._http_session, moved.url, *hello), moved.url
+            # only the address this worker was paired at tells why it has no link
+            raise
+        return link, pairing.server_url
 
     def _link_failed(self, err: AnalysisLinkError) -> None:
         """Take in why a link could not be opened, or was closed before it got a track."""
@@ -301,7 +485,7 @@ class AnalysisWorker:
             return
         if (problem := str(err)) != self._link_problem:
             self._link_problem = problem
-            LOGGER.warning("No link to the server: %s", problem)
+            LOGGER.warning("No link to the server: %s", _with_cause(err))
         now = self.mass.loop.time()
         if self._retry_at > now:
             # links that end together are one failure
@@ -353,7 +537,7 @@ class AnalysisWorker:
         # keeps the frames of two answers apart
         send_lock = asyncio.Lock()
         queues: list[_AudioQueue] = []
-        tasks: list[asyncio.Task[None]] = []
+        tasks: list[asyncio.Task[bool]] = []
         for domain, values in settings.items():
             queues.append(asyncio.Queue(_CHUNKS_AHEAD))
             answer = self._answer(
@@ -377,7 +561,9 @@ class AnalysisWorker:
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            answers = await asyncio.gather(*tasks, return_exceptions=True)
+            if any(answer is True for answer in answers):
+                self._tracks_analysed += 1
 
     async def _answer(
         self,
@@ -388,8 +574,12 @@ class AnalysisWorker:
         queue: _AudioQueue,
         audio_format: AudioFormat,
         duration: float | None,
-    ) -> None:
-        """Analyse the audio of a session with one provider and send its result or its error."""
+    ) -> bool:
+        """
+        Analyse the audio of a session with one provider and send its result or its error.
+
+        Returns whether the server got a result.
+        """
         kind = MessageType.RESULT
         answer: dict[str, Any] = {"provider": domain, "analysis": None}
         analysis: AudioAnalysisData | None = None
@@ -412,6 +602,8 @@ class AnalysisWorker:
         with suppress(AnalysisLinkError):
             async with send_lock:
                 await link.send(kind, answer)
+            return analysis is not None
+        return False
 
     def _models_are_idle(self) -> None:
         """Start the wait after which idle models are unloaded, unless a track is analysed."""
@@ -452,6 +644,11 @@ async def _queued_audio(queue: _AudioQueue) -> AsyncIterator[bytes]:
     """Yield the audio of a session as it comes in, up to its end."""
     while (chunk := await queue.get()) is not None:
         yield chunk
+
+
+def _with_cause(err: Exception) -> str:
+    """Return an error for the log: with what caused it, which its own text leaves out."""
+    return f"{err} ({err.__cause__})" if err.__cause__ else str(err)
 
 
 def _session_count() -> int:

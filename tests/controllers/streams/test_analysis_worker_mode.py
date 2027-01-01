@@ -22,7 +22,11 @@ from music_assistant_models.errors import UnsupportedSystemError
 from music_assistant import mass as mass_module
 from music_assistant import providers as providers_package
 from music_assistant.constants import ENCRYPT_SUFFIX
-from music_assistant.controllers.streams import analysis_worker_mode, analysis_workers
+from music_assistant.controllers.streams import (
+    analysis_worker_mode,
+    analysis_worker_servers,
+    analysis_workers,
+)
 from music_assistant.controllers.streams.analysis_link import (
     CLOSE_NOT_PAIRED,
     CLOSE_UNSUPPORTED_PROTOCOL,
@@ -35,6 +39,7 @@ from music_assistant.controllers.streams.analysis_worker_mode import (
     AnalysisWorker,
     ServerPairing,
 )
+from music_assistant.controllers.streams.analysis_worker_servers import FoundServer
 from music_assistant.controllers.streams.audio_analysis import MODEL_IDLE_UNLOAD_SECONDS
 from music_assistant.helpers.util import purge_provider_modules
 from music_assistant.mass import ANALYSIS_WORKER_DIR, PROVIDER_RETRY_DELAYS, MusicAssistant
@@ -94,6 +99,22 @@ class _WorkerConfig(_Config):
 
     def save(self, immediate: bool = False) -> None:
         self.saves.append(immediate)
+
+
+class _FoundServers:
+    """The servers a test puts on the network of the worker, in place of those mDNS finds."""
+
+    def __init__(self, _mass: MusicAssistant) -> None:
+        self.servers: list[FoundServer] = []
+
+    def start(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
+
+    def with_id(self, server_id: str) -> FoundServer | None:
+        return next((s for s in self.servers if s.server_id == server_id), None)
 
 
 class _WorkerProvider(_EchoProvider):
@@ -275,6 +296,8 @@ class _Bench:
         ]
         mass.load_worker_provider = self._load_provider
         self.worker = AnalysisWorker(mass)
+        # the servers on the network of the worker
+        self.found: list[FoundServer] = cast("_FoundServers", self.worker._servers).servers
 
     def pair(self, server: _Rig | None = None, key: bytes | None = None) -> ServerPairing:
         """Pair the worker with a server, or with an address where none is."""
@@ -337,6 +360,7 @@ async def bench(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Bench]:
         lambda _mass, verify_ssl: aiohttp.ClientSession(),  # noqa: ARG005
     )
     monkeypatch.setattr(analysis_worker_mode, "AnalysisLink", _WatchedLink)
+    monkeypatch.setattr(analysis_worker_mode, "ServerFinder", _FoundServers)
     monkeypatch.setattr(analysis_worker_mode, "_session_count", lambda: 2)
     monkeypatch.setattr(_WatchedLink, "opened", [])
     monkeypatch.setattr(_WatchedLink, "attempts", 0)
@@ -651,7 +675,7 @@ async def test_a_link_that_fails_is_opened_again_after_a_growing_wait(
 
     monkeypatch.setattr("random.uniform", _spread)
     spread = 1.25 if most_spread else 1.0
-    down = AnalysisLinkError("Could not reach the server: down")
+    down = AnalysisLinkError("Could not reach the server")
     first, second = _ScriptedLink(), _ScriptedLink()
     links = bench.script_links(*[down] * 8, first, second, down)
     await bench.worker.start()
@@ -684,13 +708,13 @@ async def test_the_reason_of_a_missing_link_is_kept_while_the_worker_has_none(
     bench: _Bench,
 ) -> None:
     """The worker tells why it has no link to its server, until it has one again."""
-    links = bench.script_links(*[AnalysisLinkError("Could not reach the server: down")] * 3)
+    links = bench.script_links(*[AnalysisLinkError("Could not reach the server")] * 3)
     await bench.worker.start()
     bench.pair()
 
     await asyncio.sleep(2)
     assert len(links.asked_at) == 2
-    assert bench.worker.link_problem == "Could not reach the server: down"
+    assert bench.worker.link_problem == "Could not reach the server"
 
     await asyncio.sleep(100)
     assert len(links.opened) == 2
@@ -744,7 +768,7 @@ async def test_a_refused_protocol_is_told_as_the_reason(
     """The reason a server gives for its refusal is what the worker tells."""
     reason = "Unsupported link protocol 99, this server speaks 1: update Music Assistant"
     refused = [_ScriptedLink(), _ScriptedLink()]
-    links = bench.script_links(*refused, AnalysisLinkError("Could not reach the server: down"))
+    links = bench.script_links(*refused, AnalysisLinkError("Could not reach the server"))
     await bench.worker.start()
     bench.pair()
     for link in refused:
@@ -1049,7 +1073,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
     async def _started_worker() -> MusicAssistant:
         mass = MusicAssistant(str(data), str(cache))
         try:
-            await mass.start_analysis_worker()
+            # the page on a free port of this machine only
+            await mass.start_analysis_worker("127.0.0.1", 0)
         except BaseException:
             await mass.stop_analysis_worker()
             raise
@@ -1059,6 +1084,7 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
         patch(
             "music_assistant.controllers.discovery.controller.AsyncZeroconf", side_effect=_zeroconf
         ),
+        patch.object(analysis_worker_servers, "AsyncServiceBrowser", autospec=True) as browser,
         patch("torch.set_num_threads"),
         patch("torch.set_num_interop_threads"),
         patch("torch.backends.nnpack.set_flags"),
@@ -1068,6 +1094,9 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
             worker = mass.analysis_worker
             states = [mass.state]
             assert worker.pairing is None
+            page = f"http://127.0.0.1:{mass.analysis_worker_page.port}"
+            async with rig.http_session.get(f"{page}/status") as response:
+                assert (await response.json())["view"] == "pair"
             await _wait_until(
                 lambda: (
                     worker.providers == {DOMAIN: 2}
@@ -1093,6 +1122,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
         assert [*states, mass.state] == [CoreState.RUNNING, CoreState.STOPPED]
         assert worker._http_session is not None
         assert worker._http_session.closed
+        with pytest.raises(aiohttp.ClientConnectorError):
+            await rig.http_session.get(f"{page}/status")
         await _wait_until(lambda: rig.pool.connections_of(WORKER_ID) == [], "the end of the links")
 
         # a worker that starts again is still paired, until the server removes it
@@ -1113,6 +1144,9 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
     for zeroconf in zeroconfs:
         zeroconf.async_register_service.assert_not_awaited()
         zeroconf.async_close.assert_awaited_once()
+    # it only looks for the servers it can be paired with
+    assert [call.args[1] for call in browser.call_args_list] == ["_mass._tcp.local."] * 2
+    assert browser.return_value.async_cancel.await_count == 2
     left = [t.name for t in set(threading.enumerate()) - threads_before if not t.daemon]
     # but for the threads of the process that outlive every Music Assistant in it
     assert [name for name in left if not name.startswith(("asyncio_", "module_import"))] == []

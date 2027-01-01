@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Final, Self
 
-from aiohttp import ClientError, WSCloseCode, WSMsgType
+from aiohttp import ClientError, WSCloseCode, WSMsgType, WSServerHandshakeError
 from cryptography.exceptions import InvalidTag
 from noise.connection import NoiseConnection
 from noise.exceptions import NoiseInvalidMessage, NoiseValueError
@@ -514,8 +514,13 @@ async def _open_websocket(
             )
     except TimeoutError as err:
         raise AnalysisLinkError("Could not reach the server: it did not answer in time") from err
+    except WSServerHandshakeError as err:
+        raise AnalysisLinkError(
+            "The server answered, but did not open the connection. It may run an older "
+            "Music Assistant, or a proxy in front of it may not pass WebSockets"
+        ) from err
     except (ClientError, OSError) as err:
-        raise AnalysisLinkError(f"Could not reach the server: {err}") from err
+        raise AnalysisLinkError("Could not reach the server") from err
 
 
 @asynccontextmanager
@@ -571,5 +576,6 @@ async def _receive_frame(websocket: web.WebSocketResponse | ClientWebSocketRespo
     if frame.type is WSMsgType.BINARY:
         return bytes(frame.data)
     if frame.type is WSMsgType.CLOSE:
-        raise AnalysisLinkError(f"Closed by the other end: {frame.extra}", frame.data)
+        reason = f": {frame.extra}" if frame.extra else ""
+        raise AnalysisLinkError(f"Closed by the other end{reason}", frame.data)
     raise AnalysisLinkError("The link is closed")

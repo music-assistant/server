@@ -102,6 +102,9 @@ controllers/streams/
   analysis_workers.py  - AnalysisWorkerPool, WorkerConnection: the paired analysis workers, their open links and the server end of the session of a track on one
   analysis_pairing.py  - PairRequests: the pair requests of analysis workers that wait for an approval
   analysis_worker_settings.py - the lines of the analysis workers in the settings of the streams controller: pair requests and paired workers
+  analysis_worker_mode.py - AnalysisWorker: what a Music Assistant runs as an analysis worker, which loads the providers, keeps the links open and runs the session of each
+  analysis_worker_servers.py - ServerFinder, server_at: the servers an analysis worker finds on its network, and the check that an address is a server
+  analysis_worker_page.py - AnalysisWorkerPage: the page an analysis worker serves, on which it is paired with a server
   announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants: buffer sizes, the pacing of streams to players (`PacingProfile`, head starts, `output_pacing_args`), timeouts and config keys
@@ -673,6 +676,8 @@ A provider that takes the analysis audio can run a session on an analysis worker
 - `analysis_pairing.py` holds the pair requests that wait for an approval (`PairRequests`, on the pool as `pair_requests`).
 - `analysis_worker_settings.py` makes the lines of the workers in the settings of the streams controller.
 - `analysis_worker_mode.py` is what a Music Assistant runs as a worker (`AnalysisWorker`): it loads the providers, keeps the links open and runs the session of each.
+- `analysis_worker_servers.py` finds the servers on the network of a worker (`ServerFinder`) and checks that an address is a server (`server_at()`).
+- `analysis_worker_page.py` serves the page of a worker (`AnalysisWorkerPage`), on which it is paired with a server.
 - `AudioAnalysisProvider` chooses between a worker and the server when a session starts, for every provider alike.
 
 **The link.** A worker opens a WebSocket to `LINK_PATH` on the web port of the server. The route asks for no sign-in: a worker has no user, and proves that it holds the key it was paired with. It sends its id in clear and starts a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) with that key as the pre-shared key. An id that is not paired and a wrong key fail the handshake the same way, and the server closes the WebSocket (`CLOSE_NOT_PAIRED`). Nothing else is read before the handshake is done, and every message after it is encrypted. A Noise message holds at most 65,535 bytes and a second of analysis audio is up to 192,000, so a message is split over as many WebSocket frames as it needs and joined at the other end.
@@ -711,12 +716,13 @@ A send returns once the worker has room for the audio, so a slow worker slows do
 - The server pushes. A worker cannot ask for anything: the only messages it sends after its hello are the answers of its session, and any other message ends its link.
 - Only a paired worker gets audio, and only after the handshake.
 
-**A Music Assistant as a worker.** `MusicAssistant.start_analysis_worker()` starts a worker in place of a server, and `stop_analysis_worker()` stops it. A worker has no webserver, library, players or queues, and announces nothing. It starts what the analysis providers need and no more:
+**A Music Assistant as a worker.** The flag `--analysis-worker`, or the environment variable `MASS_ANALYSIS_WORKER`, starts a worker in place of a server (`MusicAssistant.start_analysis_worker()`, stopped by `stop_analysis_worker()`). `--analysis-worker-port` and `--analysis-worker-bind-ip`, or `MASS_ANALYSIS_WORKER_PORT` and `MASS_ANALYSIS_WORKER_BIND_IP`, choose where its page listens. A worker has no library, players, queues or API, and announces nothing. It starts what the analysis providers need, and the one page it is paired on, and no more:
 
 - Its own settings and cache, in a folder `analysis_worker` inside the data and the cache folder, so a worker and a server on the same folders never read each other's files.
-- The zeroconf instance, to look up the `.local` name of a server. Nothing is registered on it.
+- The zeroconf instance, to find the servers on the network. Nothing is registered on it.
 - A streams controller that is constructed and never set up. The providers reach the analysis controller through it, for the inference runtime and the analysis threads (`ensure_inference_runtime_configured()`); it serves no stream and opens no database.
-- `AnalysisWorker`, which does the rest.
+- `AnalysisWorker`, which does the analysis and the pairing.
+- `AnalysisWorkerPage`, the page of the worker.
 
 `AnalysisWorker` loads every audio analysis provider with its default settings, each in a task of its own (`MusicAssistant.load_worker_provider()`, which creates the instance with the same steps as a server). A provider that does not take the analysis audio is left out before its async init, and one this machine cannot run is left out as well. Any other failure is tried again with the waits of a provider on a server. A worker runs a session with `AudioAnalysisProvider.analyse()`: it takes the audio and the values of the `analysis_settings` from the start message, returns the result or raises the failure, and stores and records nothing. The audio of a session is in memory only.
 
@@ -726,7 +732,26 @@ One task reads the link of a track from its start to its end. It hands every chu
 
 A link that cannot be opened, or that the server ends while it waits for a track, is opened again after a wait that doubles with every failure in a row, from a second up to a minute. Links that end together count as one failure. A server that does not know the worker (`CLOSE_NOT_PAIRED`) never will, so the worker drops its pairing and stops. A server that speaks another protocol (`CLOSE_UNSUPPORTED_PROTOCOL`) may after an update, so the worker keeps its pairing, asks once a minute and keeps the reason (`AnalysisWorker.link_problem`).
 
+A server can get another address. When a link cannot be opened at the address of the pairing and the server answered nothing there, the worker looks for the id of its server among the servers that announce themselves (`ServerFinder.with_id()`) and tries the address it finds. A link that opens there proves with its handshake that it is the server, and only then the new address is written to the pairing. A failure at an announced address counts for nothing: what a worker is told at the address it was paired at decides, so a machine that announces the id of a server cannot unpair its worker.
+
 The pairing of a worker is one record in its settings (`ServerPairing`): the id and the address of the server, the id the worker is paired under and its key, encrypted like a `SECURE_STRING` value. `store_pairing()` writes it and `drop_pairing()` removes it, both without the delay of a config change.
+
+**Pairing from the worker.** `AnalysisWorker.request_pairing()` takes the address of a server and a name. It first asks the open `/info` of that address (`server_at()`): what does not answer there as a Music Assistant server, with an id and a version, gets no pair request. The name and the version of the answer are for the page. The id that is stored comes from the approval, which the code protects, and not from `/info`. Then it opens the request (`PairRequest.open()`) and waits for its outcome in a task. `pair_attempt` holds the last request: its code while it waits, and how it ended (approved, refused, expired, or failed with the reason). An approval ends in `store_pairing()`.
+
+A worker sends a pair request only when it is asked to, one at a time, and never again by itself: the server takes few of them. `cancel_pair_request()` closes the request that waits, which removes it at the server. `can_pair` tells whether a request may be sent: not while one waits, and not while the worker has a link to its server. A worker that analyses for a server is unpaired in the settings of that server, which makes it drop its pairing. A worker that is paired but has no link can send a new request, so a server that is gone for good never keeps a worker; an approval then takes the place of the old pairing.
+
+**The page of a worker.** `AnalysisWorkerPage` serves one page (`helpers/resources/analysis_worker.html`) with the stylesheet and the logo of the server's own pages, and loads nothing from elsewhere. It listens on port 8095 of every address of its machine, as the web port of a server does, unless the start options of the worker name another port or address: a worker has no settings screen, so where its page listens is chosen at its start. A worker whose port is in use, or whose machine does not have the chosen address, ends its start with a line that says so and names the option. The page never listens wider than asked: it asks the `Webserver` helper not to fall back to every address (`require_bind_ip`), as it has no sign-in. The page has no sign-in, as a worker has no users. All it can do is send a pair request, which pairs nothing until it is approved on the server it was sent to. That server need not be the user's: whoever can reach the page of a worker without a link can pair it with a server of their own and let it analyse for them. Nothing of the user's server or music is within reach that way.
+
+| Route | Does |
+|---|---|
+| `GET /` | The page |
+| `GET /status` | What the page shows, as JSON |
+| `POST /pair` | Sends a pair request to the server and under the name of its body |
+| `POST /cancel` | Takes the waiting pair request back |
+
+The page asks `/status` every two seconds and shows one of three views: the form that sends a pair request (the servers found, a field for an address, a name that is the hostname until the user changes it), the code of the request that waits with where to approve it, or the server the worker is paired with, under the name it announces when that is known. A paired worker without a link says so, with why it has none, and shows the form under it to pair again. That reason is in plain words: the error behind it is in the log of the worker. When the worker refuses what the page asked, the page shows the text of its answer. The status holds the providers that run with their `analysis_version`, why one that a worker could run does not run on this machine, and two counts: the tracks in progress and the tracks analysed since the worker started, which are not stored. It holds nothing else of a track, and never the key.
+
+A route that changes something refuses a request whose `Origin` is not the address the page was asked at, and takes a JSON body only, which a form cannot send. That stops a request across sites: a page of another site in the browser of the user cannot make the worker send a pair request. It does not stop a page that reaches the worker under a host name of its own. The page itself is served with a content security policy that lets it talk to its own worker only and keeps it out of a frame.
 
 **Paired workers.** A worker is stored as a record of its id, its name, its key and the time it was paired, in a list next to the config values of the streams controller (`core/streams/analysis_workers`). The key is encrypted like a `SECURE_STRING` value. `AnalysisWorkerPool.add_worker()` makes the record and its key, and `remove_worker()` also closes the links of the worker. Pairing an id again gives it a new key and closes the links it opened with the old one. Both save the list without the delay of a config change: a crash in that delay would lose a pairing, or bring back a worker that was removed.
 

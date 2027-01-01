@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
+import ipaddress
 import logging
 import os
 import resource
@@ -14,13 +16,15 @@ import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Final
 
 from colorlog import ColoredFormatter
 
-from music_assistant.constants import MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
+from music_assistant.constants import DEFAULT_HOST, MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
+from music_assistant.controllers.webserver.controller import DEFAULT_SERVER_PORT
 from music_assistant.helpers.diagnostics import install_diagnostics_log_handler
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.logging import activate_log_queue_handler
@@ -75,6 +79,31 @@ def get_arguments() -> argparse.Namespace:
         "--safe-mode",
         action=argparse.BooleanOptionalAction,
         help="Start in safe mode (core controllers only, no providers)",
+    )
+    parser.add_argument(
+        "--analysis-worker",
+        action="store_true",
+        help=(
+            "Run as an analysis worker in place of a server: it only analyses audio for "
+            "the server it is paired with"
+        ),
+    )
+    parser.add_argument(
+        "--analysis-worker-port",
+        type=_port,
+        metavar="port",
+        default=os.environ.get("MASS_ANALYSIS_WORKER_PORT") or DEFAULT_SERVER_PORT,
+        help=f"Port of the page of an analysis worker, default={DEFAULT_SERVER_PORT}",
+    )
+    parser.add_argument(
+        "--analysis-worker-bind-ip",
+        type=_ip_address,
+        metavar="ip_address",
+        default=os.environ.get("MASS_ANALYSIS_WORKER_BIND_IP") or DEFAULT_HOST,
+        help=(
+            "IP address the page of an analysis worker listens on, "
+            "default=every address of this machine"
+        ),
     )
     parser.add_argument(
         "--dev-providers-dir",
@@ -233,6 +262,53 @@ def _global_loop_exception_handler(_: Any, context: dict[str, Any]) -> None:
     )
 
 
+def _port(value: str) -> int:
+    """Return the port a command line value stands for."""
+    if value.isascii() and value.isdecimal() and 0 < int(value) <= 65535:
+        return int(value)
+    raise argparse.ArgumentTypeError(f"{value!r} is not a port (1 to 65535)")
+
+
+def _ip_address(value: str) -> str:
+    """Return the IP address a command line value stands for."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an IP address") from err
+
+
+async def _start_analysis_worker(mass: MusicAssistant, bind_ip: str, port: int) -> None:
+    """
+    Start Music Assistant as an analysis worker.
+
+    :param mass: The MusicAssistant instance.
+    :param bind_ip: The IP address its page listens on.
+    :param port: The port of its page.
+    :raises SystemExit: When that port is in use, or this machine does not have that address.
+    """
+    try:
+        await mass.start_analysis_worker(bind_ip, port)
+    except OSError as err:
+        if err.errno == errno.EADDRINUSE:
+            LOGGER.error(
+                "Port %s is in use on this machine, so this analysis worker can not start its "
+                "page. Choose another port with --analysis-worker-port or the environment "
+                "variable MASS_ANALYSIS_WORKER_PORT.",
+                port,
+            )
+        elif err.errno == errno.EADDRNOTAVAIL:
+            LOGGER.error(
+                "This machine does not have the address %s right now, so this analysis worker "
+                "can not start its page on it. Choose another address with "
+                "--analysis-worker-bind-ip or the environment variable "
+                "MASS_ANALYSIS_WORKER_BIND_IP.",
+                bind_ip,
+            )
+        else:
+            raise
+        raise SystemExit(1) from err
+
+
 def main() -> None:
     """Start MusicAssistant."""
     # parse arguments
@@ -286,6 +362,19 @@ def main() -> None:
         else None
     )
     mass = MusicAssistant(data_dir, cache_dir, safe_mode, dev_providers_dirs)
+    start, stop = (
+        (
+            partial(
+                _start_analysis_worker,
+                mass,
+                args.analysis_worker_bind_ip,
+                args.analysis_worker_port,
+            ),
+            mass.stop_analysis_worker,
+        )
+        if args.analysis_worker or os.environ.get("MASS_ANALYSIS_WORKER")
+        else (mass.start, mass.stop)
+    )
 
     # enable alpine subprocess workaround
     _enable_posix_spawn()
@@ -308,11 +397,11 @@ def main() -> None:
         try:
             # a startup that fails part-way must be cleaned up too, or the databases it
             # already opened keep their worker threads alive and the process never exits
-            await mass.start()
+            await start()
             await stop_event.wait()
         finally:
             logger.info("shutdown requested!")
-            await mass.stop()
+            await stop()
 
     try:
         asyncio.run(run_mass())
