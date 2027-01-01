@@ -672,6 +672,7 @@ A provider that takes the analysis audio can run a session on an analysis worker
 - `analysis_workers.py` holds the paired workers and their open links (`AnalysisWorkerPool`, on the analysis controller as `worker_pool`) and the server end of the session of a track on a link (`WorkerConnection`).
 - `analysis_pairing.py` holds the pair requests that wait for an approval (`PairRequests`, on the pool as `pair_requests`).
 - `analysis_worker_settings.py` makes the lines of the workers in the settings of the streams controller.
+- `analysis_worker_mode.py` is what a Music Assistant runs as a worker (`AnalysisWorker`): it loads the providers, keeps the links open and runs the session of each.
 - `AudioAnalysisProvider` chooses between a worker and the server when a session starts, for every provider alike.
 
 **The link.** A worker opens a WebSocket to `LINK_PATH` on the web port of the server. The route asks for no sign-in: a worker has no user, and proves that it holds the key it was paired with. It sends its id in clear and starts a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) with that key as the pre-shared key. An id that is not paired and a wrong key fail the handshake the same way, and the server closes the WebSocket (`CLOSE_NOT_PAIRED`). Nothing else is read before the handshake is done, and every message after it is encrypted. A Noise message holds at most 65,535 bytes and a second of analysis audio is up to 192,000, so a message is split over as many WebSocket frames as it needs and joined at the other end.
@@ -709,6 +710,23 @@ A send returns once the worker has room for the audio, so a slow worker slows do
 - Nothing that names the track: no item id, name, artist, uri, provider or address. The start message is all a worker is told.
 - The server pushes. A worker cannot ask for anything: the only messages it sends after its hello are the answers of its session, and any other message ends its link.
 - Only a paired worker gets audio, and only after the handshake.
+
+**A Music Assistant as a worker.** `MusicAssistant.start_analysis_worker()` starts a worker in place of a server, and `stop_analysis_worker()` stops it. A worker has no webserver, library, players or queues, and announces nothing. It starts what the analysis providers need and no more:
+
+- Its own settings and cache, in a folder `analysis_worker` inside the data and the cache folder, so a worker and a server on the same folders never read each other's files.
+- The zeroconf instance, to look up the `.local` name of a server. Nothing is registered on it.
+- A streams controller that is constructed and never set up. The providers reach the analysis controller through it, for the inference runtime and the analysis threads (`ensure_inference_runtime_configured()`); it serves no stream and opens no database.
+- `AnalysisWorker`, which does the rest.
+
+`AnalysisWorker` loads every audio analysis provider with its default settings, each in a task of its own (`MusicAssistant.load_worker_provider()`, which creates the instance with the same steps as a server). A provider that does not take the analysis audio is left out before its async init, and one this machine cannot run is left out as well. Any other failure is tried again with the waits of a provider on a server. A worker runs a session with `AudioAnalysisProvider.analyse()`: it takes the audio and the values of the `analysis_settings` from the start message, returns the result or raises the failure, and stores and records nothing. The audio of a session is in memory only.
+
+The worker keeps a link open for every track it analyses at once: one per two cores, `MAX_SESSIONS` at most. The hello of a link lists the providers that are loaded then, so a provider that loads later closes the links that wait and opens them again. A link that gets its track is replaced at once.
+
+One task reads the link of a track from its start to its end. It hands every chunk to a queue per provider, and a provider that is not ready for more holds up the read after a few chunks, which makes the server wait with its audio. After the end of the audio the task reads on, which answers the pings while the providers compute, until the server closes the link. Each provider sends its own answer as soon as it has one. When the link ends, the work on its track is cancelled. The models of the providers are unloaded once no track was analysed for `MODEL_IDLE_UNLOAD_SECONDS`.
+
+A link that cannot be opened, or that the server ends while it waits for a track, is opened again after a wait that doubles with every failure in a row, from a second up to a minute. Links that end together count as one failure. A server that does not know the worker (`CLOSE_NOT_PAIRED`) never will, so the worker drops its pairing and stops. A server that speaks another protocol (`CLOSE_UNSUPPORTED_PROTOCOL`) may after an update, so the worker keeps its pairing, asks once a minute and keeps the reason (`AnalysisWorker.link_problem`).
+
+The pairing of a worker is one record in its settings (`ServerPairing`): the id and the address of the server, the id the worker is paired under and its key, encrypted like a `SECURE_STRING` value. `store_pairing()` writes it and `drop_pairing()` removes it, both without the delay of a config change.
 
 **Paired workers.** A worker is stored as a record of its id, its name, its key and the time it was paired, in a list next to the config values of the streams controller (`core/streams/analysis_workers`). The key is encrypted like a `SECURE_STRING` value. `AnalysisWorkerPool.add_worker()` makes the record and its key, and `remove_worker()` also closes the links of the worker. Pairing an id again gives it a new key and closes the links it opened with the old one. Both save the list without the delay of a config change: a crash in that delay would lose a pairing, or bring back a worker that was removed.
 

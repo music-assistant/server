@@ -38,19 +38,17 @@ from music_assistant.controllers.streams.analysis_worker_settings import (
     handle_worker_config_action,
     worker_config_entries,
 )
-from tests.controllers.streams import test_analysis_workers as link_tests
-from tests.controllers.streams.test_analysis_workers import (
+from tests.controllers.streams import analysis_server_rig
+from tests.controllers.streams.analysis_server_rig import (
     DOMAIN,
     SERVER_ID,
     VERSIONS,
     WORKER_ID,
-    _Deadlines,
     _Rig,
-    _Socket,
-    _spoil,
     _start,
     _until,
 )
+from tests.controllers.streams.test_analysis_workers import _Deadlines, _Socket, _spoil
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine
@@ -58,7 +56,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.streams.controller import StreamsController
 
 # the in-process server of the link tests, which serves the pair requests as well
-rig = link_tests.rig
+rig = analysis_server_rig.rig
 
 # makes of the fields of a message what a test sends in their place
 type _Bend = Callable[[dict[str, Any]], Any]
