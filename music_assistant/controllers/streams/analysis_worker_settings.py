@@ -90,7 +90,7 @@ def _state_of(pool: AnalysisWorkerPool, worker: PairedWorker) -> str:
     versions = {provider.domain: provider.analysis_version for provider in providers}
     for connection in connections:
         for domain, version in connection.providers.items():
-            # the pool hands such a provider no link, so its tracks stay on this server
+            # the pool hands such a provider no link, so this worker does not analyse for it
             if domain in versions and versions[domain] != version:
                 return "update"
     if any(connection.session_id is not None for connection in connections):

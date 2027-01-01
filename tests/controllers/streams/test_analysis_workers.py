@@ -670,6 +670,44 @@ async def test_session_on_a_worker_loads_no_models_on_the_server(rig: _Rig) -> N
     assert rig.provider.started == ["local"]
 
 
+async def test_track_of_a_provider_that_does_not_analyse_here_waits_for_a_worker(
+    rig: _Rig,
+) -> None:
+    """A provider that does not analyse here declines a track, and a worker gets its next play."""
+    rig.provider.analyses_locally = False
+    rig.provider.has_unloadable_models = True
+    rig.provider.ensure_models_loaded = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    accepted = await rig.provider.start_analysis("track", _streamdetails("track"), STREAM_FORMAT)
+
+    assert accepted is False
+    assert "track" not in rig.provider._sessions
+    assert rig.nothing_recorded()
+    worker = await rig.connect_idle()
+    await _analyse("track", rig.provider)
+    await worker.task
+    assert rig.provider.started == []
+    rig.provider.ensure_models_loaded.assert_not_awaited()
+    assert rig.stored_for() == [DOMAIN]
+    assert rig.stored().extra_data == {"sample_rate": 48000, "chunk_bytes": worker.audio}
+    rig.controller.record_analysis_failure.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_provider_that_does_not_analyse_here_skips_a_worker_with_another_version(
+    rig: _Rig,
+) -> None:
+    """A worker that runs another version of the provider leaves its track unanalysed."""
+    await rig.connect_idle({DOMAIN: 1})
+    rig.provider.analyses_locally = False
+
+    accepted = await rig.provider.start_analysis("track", _streamdetails("track"), STREAM_FORMAT)
+
+    assert accepted is False
+    assert rig.provider.started == []
+    assert rig.nothing_recorded()
+    assert [conn.session_id for conn in rig.pool.connections_of(WORKER_ID)] == [None]
+
+
 async def test_session_id_that_comes_back_after_the_start_gets_a_fresh_link(rig: _Rig) -> None:
     """A track that plays again while its last session waits for the worker gets another link."""
     workers = [await rig.connect_idle(), await rig.connect_idle()]

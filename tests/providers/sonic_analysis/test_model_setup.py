@@ -14,10 +14,9 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_LOG_LEVEL
 from music_assistant.providers import sonic_analysis
-from music_assistant.providers.sonic_analysis.provider import (
-    CLAP_SAMPLING_FAST,
-    SonicAnalysisProvider,
-)
+from music_assistant.providers.sonic_analysis.constants import CLAP_SAMPLING_FAST
+from music_assistant.providers.sonic_analysis.provider import SonicAnalysisProvider
+from music_assistant.providers.sonic_analysis.remote_only import RemoteOnlySonicAnalysisProvider
 
 SETUP_TASK_ID = "sonic_analysis.model_setup.instance-1"
 
@@ -33,6 +32,7 @@ class _FakeMass:
 
     def __init__(self) -> None:
         self.streams = MagicMock()
+        self.streams.audio_analysis.worker_pool.workers = []
         self.cache = MagicMock()
         self.tracked: dict[str, asyncio.Task[Any]] = {}
         self.task_ids: list[str | None] = []
@@ -156,7 +156,7 @@ async def test_unsupported_system_fails_before_the_provider_module_is_imported()
     """An unsupported host must fail before the model libraries are imported."""
     with (
         patch(
-            "music_assistant.providers.sonic_analysis.verify_system_meets_requirements",
+            "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
             side_effect=UnsupportedSystemError("unsupported system"),
         ),
         patch(
@@ -178,7 +178,7 @@ async def test_supported_system_is_checked_once_and_gets_the_provider() -> None:
     config.get_value = MagicMock(return_value="GLOBAL")
 
     with patch(
-        "music_assistant.providers.sonic_analysis.verify_system_meets_requirements",
+        "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
         new=AsyncMock(),
     ) as hardware_check:
         provider = await sonic_analysis.setup(_FakeMass(), manifest, config)  # type: ignore[arg-type]
@@ -192,6 +192,37 @@ async def test_supported_system_is_checked_once_and_gets_the_provider() -> None:
         min_cpu_cores=2,
         require_ml_inference=True,
     )
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        "analysis_version",
+        "max_analysis_duration",
+        "media_types",
+        "takes_analysis_audio",
+        "analysis_settings",
+    ],
+)
+def test_class_for_a_host_that_can_not_analyse_matches_the_provider(attribute: str) -> None:
+    """A track gets the same sessions, and its result the same version, on either class."""
+    assert getattr(RemoteOnlySonicAnalysisProvider, attribute) == getattr(
+        SonicAnalysisProvider, attribute
+    )
+
+
+@pytest.mark.asyncio
+async def test_settings_a_worker_analyses_with_are_those_of_the_provider() -> None:
+    """Every setting that goes to a worker is the same entry on either class."""
+    provider = _make_provider()
+    remote_only = RemoteOnlySonicAnalysisProvider(provider.mass, provider.manifest, provider.config)
+
+    entries = {entry.key: entry for entry in await provider.get_config_entries()}
+    remote_entries = {entry.key: entry for entry in await remote_only.get_config_entries()}
+
+    assert SonicAnalysisProvider.analysis_settings
+    for key in SonicAnalysisProvider.analysis_settings:
+        assert remote_entries[key] is entries[key]
 
 
 @pytest.mark.asyncio

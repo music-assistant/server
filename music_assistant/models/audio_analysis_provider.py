@@ -11,11 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
+from music_assistant_models.errors import UnsupportedSystemError
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.helpers.audio import pcm_to_float
-from music_assistant.helpers.util import join_task
+from music_assistant.helpers.util import join_task, verify_system_meets_requirements
 from music_assistant.models.audio_analysis import AudioAnalysisError
 
 from .provider import Provider
@@ -52,6 +54,55 @@ ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS = 1800.0
 # The sample rate of a stream is halved until it is no higher than this for the analysis audio
 # (see AudioAnalysisProvider.takes_analysis_audio).
 ANALYSIS_AUDIO_MAX_SAMPLE_RATE = 48000
+
+
+async def host_can_analyse(
+    mass: MusicAssistant,
+    *,
+    feature_name: str,
+    min_memory_gb: float,
+    min_cpu_cores: int,
+) -> bool:
+    """
+    Return whether this host can run the on-device analysis of a provider.
+
+    False means the provider loads without it: an analysis worker is paired with this
+    server, which analyses in its place (see AudioAnalysisProvider.analyses_locally).
+
+    :param mass: The MusicAssistant instance.
+    :param feature_name: Name of the provider, for the error message.
+    :param min_memory_gb: Minimum total system RAM in GB.
+    :param min_cpu_cores: Minimum CPU core count.
+    :raises UnsupportedSystemError: When this host can not and no analysis worker is paired.
+    """
+    try:
+        await verify_system_meets_requirements(
+            feature_name=feature_name,
+            min_memory_gb=min_memory_gb,
+            min_cpu_cores=min_cpu_cores,
+            require_ml_inference=True,
+        )
+    except UnsupportedSystemError:
+        if not mass.streams.audio_analysis.worker_pool.workers:
+            raise
+        return False
+    return True
+
+
+def worker_only_config_entry(provider_name: str) -> ConfigEntry:
+    """
+    Return the note for the settings of a provider that only an analysis worker analyses for.
+
+    :param provider_name: Name of the provider, as the note shows it.
+    """
+    return ConfigEntry(
+        key="analysis_on_worker_only",
+        type=ConfigEntryType.ALERT,
+        required=False,
+        # one text for every provider, with the settings of the workers it points to
+        translation_owner="core.streams",
+        translation_params=[provider_name],
+    )
 
 
 # Subclass rather than wrap so existing isinstance(..., asyncio.Semaphore) checks keep
@@ -214,6 +265,10 @@ class AudioAnalysisProvider(Provider):
     # analysis. An analysis worker that runs a session gets their values with it.
     analysis_settings: tuple[str, ...] = ()
 
+    # Whether this provider analyses on this server. False on a host that can not run its
+    # analysis: an analysis worker runs its sessions, and one that finds no worker is declined.
+    analyses_locally: bool = True
+
     # Whether this provider holds heavy ML models that can be unloaded while idle and reloaded
     # on demand. Providers that load such models set this True (see _load_models/_free_models).
     has_unloadable_models: bool = False
@@ -287,6 +342,9 @@ class AudioAnalysisProvider(Provider):
                 session.worker = worker
                 self._sessions[session_id] = session
                 return True
+        if not self.analyses_locally:
+            # declined without a failure: a later play of the item is offered to a worker again
+            return False
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False
         analysis_audio: AnalysisAudio | None = None
@@ -758,3 +816,41 @@ class AudioAnalysisProvider(Provider):
             self.logger.warning(
                 "record_analysis_failure raised for %s: %s", self.domain, err, exc_info=err
             )
+
+
+class RemoteOnlyAnalysisProvider(AudioAnalysisProvider):
+    """
+    An audio analysis provider on a server that can not run its analysis.
+
+    It loads in place of the provider's own class, which such a server does not import. Its
+    sessions run on an analysis worker, and their results are stored as those of the provider.
+    A provider subclasses it with its own analysis_version and session limits.
+    """
+
+    takes_analysis_audio = True
+    analyses_locally = False
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """Return the config entries of this provider."""
+        return (worker_only_config_entry(self.manifest.name),)
+
+    async def process_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
+        """
+        Process a PCM audio chunk, which never comes: a worker gets the audio of a session.
+
+        :param session_id: The analysis session ID.
+        :param pcm_chunk: Raw PCM audio data.
+        """
+
+    async def _start_analysis(
+        self,
+        session_id: str,
+        streamdetails: StreamDetails,
+        audio_format: AudioFormat,
+    ) -> bool:
+        """Decline a session, as none runs on this server."""
+        return False
+
+    async def _finalize(self, session_id: str) -> AudioAnalysisData | None:
+        """Return no analysis, as no session runs on this server."""
+        return None

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pyloudnorm
 import soxr
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, MediaType
 from music_assistant_models.errors import SetupFailedError, UnsupportedSystemError
 
@@ -32,6 +32,14 @@ from .clap_prompts import (
     hash_scalar_prompt_pairs,
     load_precomputed_prompt_embeddings,
     score_scalars,
+)
+from .constants import (
+    ANALYSIS_VERSION,
+    CLAP_SAMPLING_BALANCED,
+    CLAP_SAMPLING_FAST,
+    CLAP_SAMPLING_THOROUGH,
+    CONF_CLAP_SAMPLING,
+    CONF_ENTRY_CLAP_SAMPLING,
 )
 from .helpers import (
     BlockFeatures,
@@ -62,16 +70,11 @@ CLAP_BALANCED_MARGIN: float = 0.15
 CLAP_THOROUGH_OUTRO_SECONDS: int = 15
 CLAP_MIN_WINDOW_SECONDS: float = 1.0
 
-CLAP_SAMPLING_FAST: str = "fast"
-CLAP_SAMPLING_BALANCED: str = "balanced"
-CLAP_SAMPLING_THOROUGH: str = "thorough"
 CLAP_WINDOW_COUNTS: dict[str, int] = {
     CLAP_SAMPLING_FAST: 1,
     CLAP_SAMPLING_BALANCED: 3,
     CLAP_SAMPLING_THOROUGH: 8,
 }
-
-CONF_CLAP_SAMPLING: str = "clap_sampling"
 
 MODEL_FAILURE_RETRY_DELAY: timedelta = timedelta(hours=24)
 
@@ -237,7 +240,7 @@ def _resample_extract(
 class SonicAnalysisProvider(AudioAnalysisProvider):
     """Audio analysis provider running librosa scalars + CLAP zero-shot per track."""
 
-    analysis_version: int = 2
+    analysis_version = ANALYSIS_VERSION
     # the embeddings only serve music similarity, nothing reads them for audiobooks,
     # podcasts or radio
     media_types = frozenset({MediaType.TRACK})
@@ -271,17 +274,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
                     min_cpu_cores=RECOMMENDED_CPU_CORES,
                 ),
             ),
-            ConfigEntry(
-                key=CONF_CLAP_SAMPLING,
-                type=ConfigEntryType.STRING,
-                default_value=CLAP_SAMPLING_FAST,
-                options=[
-                    ConfigValueOption(CLAP_SAMPLING_FAST),
-                    ConfigValueOption(CLAP_SAMPLING_BALANCED),
-                    ConfigValueOption(CLAP_SAMPLING_THOROUGH),
-                ],
-                required=False,
-            ),
+            CONF_ENTRY_CLAP_SAMPLING,
         )
 
     async def handle_async_init(self) -> None:

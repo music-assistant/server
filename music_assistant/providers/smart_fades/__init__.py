@@ -6,11 +6,10 @@ from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.errors import UnsupportedSystemError
 
-from music_assistant.helpers.util import (
-    import_module_in_thread,
-    system_meets_requirements,
-    verify_system_meets_requirements,
-)
+from music_assistant.helpers.util import import_module_in_thread, system_meets_requirements
+from music_assistant.models.audio_analysis_provider import host_can_analyse
+
+from .remote_only import RemoteOnlySmartFadesProvider
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -18,6 +17,7 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 
     from .provider import SmartFadesProvider
 
@@ -41,7 +41,7 @@ async def setup(
     config: ProviderConfig,
     *,
     auto_setup: bool = False,
-) -> SmartFadesProvider:
+) -> AudioAnalysisProvider:
     """Set up the Smart Fades provider."""
     if auto_setup and not system_meets_requirements(
         min_memory_gb=RECOMMENDED_RAM_GB, min_cpu_cores=RECOMMENDED_CPU_CORES
@@ -54,12 +54,10 @@ async def setup(
         raise UnsupportedSystemError(msg)
     # Gate before importing the provider module so the heavy torch/beat_this stack is
     # never imported on a host that does not meet the minimal requirements.
-    await verify_system_meets_requirements(
-        feature_name="Smart Fades",
-        min_memory_gb=MIN_RAM_GB,
-        min_cpu_cores=MIN_CPU_CORES,
-        require_ml_inference=True,
-    )
+    if not await host_can_analyse(
+        mass, feature_name="Smart Fades", min_memory_gb=MIN_RAM_GB, min_cpu_cores=MIN_CPU_CORES
+    ):
+        return RemoteOnlySmartFadesProvider(mass, manifest, config, SUPPORTED_FEATURES)
     # the torch/beat_this stack takes many seconds to import, which would stall the event
     # loop for the whole duration, so hand it to the import thread like any other module
     module = await import_module_in_thread(".provider", "music_assistant.providers.smart_fades")

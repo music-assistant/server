@@ -42,6 +42,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     _parse_row,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sonic_similarity.clap_index import ClapIndex
 from music_assistant.providers.sonic_similarity.constants import (
@@ -107,6 +108,17 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 
+def text_encoder_runs_here(mass: MusicAssistant) -> bool:
+    """
+    Return whether this server can run the text encoder of free-text search.
+
+    :param mass: The MusicAssistant instance.
+    """
+    # the encoder is a model of Sonic Analysis and has the same hardware requirements
+    sonic_analysis = mass.get_provider(AA_PROVIDER_DOMAIN)
+    return not isinstance(sonic_analysis, AudioAnalysisProvider) or sonic_analysis.analyses_locally
+
+
 class SonicSimilarityPlugin(PluginProvider):
     """Plugin that provides similarity search over sonic analysis signatures."""
 
@@ -147,6 +159,7 @@ class SonicSimilarityPlugin(PluginProvider):
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
         status_18, status_clap, status_text = self._collect_status_text()
+        text_search_hidden = not text_encoder_runs_here(self.mass)
 
         return (
             # === Generic: the two opt-in engine toggles ===
@@ -159,6 +172,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 key=CONF_ENABLE_TEXT_SEARCH,
                 type=ConfigEntryType.BOOLEAN,
                 default_value=False,
+                hidden=text_search_hidden,
             ),
             # === Similarity search: engine choice + 18-dim tuning ===
             ConfigEntry(
@@ -280,6 +294,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 category="status",
                 depends_on=CONF_ENABLE_TEXT_SEARCH,
                 depends_on_value=True,
+                hidden=text_search_hidden,
             ),
         )
 
@@ -327,7 +342,7 @@ class SonicSimilarityPlugin(PluginProvider):
             )
         )
 
-        text_search_enabled = bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH))
+        text_search_enabled = self._text_search_enabled
         # Text search requires the 1024-dim CLAP index — silently auto-enable it
         # when text search is on, since they share the same joint embedding space.
         clap_enabled = bool(self.config.get_value(CONF_ENABLE_CLAP_INDEX)) or text_search_enabled
@@ -661,7 +676,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 clap += f" — last rebuild failed: {err_clap}"
 
         # Text-encoder line - encoder state is independent of the index.
-        if bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH)):
+        if self._text_search_enabled:
             if self._text_encoder is not None:
                 text = "Text encoder: loaded (warm)"
             else:
@@ -1209,14 +1224,13 @@ class SonicSimilarityPlugin(PluginProvider):
     async def _handle_status(self) -> dict[str, Any]:
         """Return current analysis status."""
         index_size = len(self._search_index) if self._search_index is not None else 0
-        text_search_enabled = bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH))
         status: dict[str, Any] = {
             "index_size": index_size,
             "has_corpus_stats": self.corpus_means is not None,
             "cached_signatures": len(self._signature_cache),
             "aa_provider_domain": AA_PROVIDER_DOMAIN,
             "clap_index_enabled": self._clap_index is not None,
-            "text_search_enabled": text_search_enabled,
+            "text_search_enabled": self._text_search_enabled,
             "text_encoder_loaded": self._text_encoder is not None,
             "rebuild_in_progress": self._rebuild_lock.locked() or self._clap_rebuild_lock.locked(),
             "last_rebuild_error": dict(self._last_rebuild_error),
@@ -1743,6 +1757,13 @@ class SonicSimilarityPlugin(PluginProvider):
     # ------------------------------------------------------------------
     # Optional natural-language text search (lazy GPT2 text encoder)
     # ------------------------------------------------------------------
+
+    @property
+    def _text_search_enabled(self) -> bool:
+        """Return whether free-text search is on: switched on, and its encoder can run here."""
+        return bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH)) and text_encoder_runs_here(
+            self.mass
+        )
 
     async def _get_text_encoder(self) -> Any:
         """
