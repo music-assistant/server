@@ -238,6 +238,79 @@ async def test_buffering_rechecks_expired_preloaded_stream_details(
         assert queue_item.streamdetails is cached
 
 
+async def test_seek_past_buffered_audio_refreshes_expired_stream_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The read position determines reuse while the playback start is preserved."""
+    provider = _music_provider(BUSY_INSTANCE, has_slot=True)
+    refreshed = _streamdetails(BUSY_INSTANCE)
+    refreshed.allow_seek = True
+    provider.get_stream_details.return_value = refreshed
+    audio = StreamsAudio(_mass({BUSY_INSTANCE: provider}, {BUSY_INSTANCE: None}))
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE))
+    cached = _streamdetails(BUSY_INSTANCE)
+    cached.allow_seek = True
+    cached.seek_position = 12.25
+    cached.created_at = time.time() - cached.expiration - 1
+    cached.buffer = MagicMock(spec=AudioBuffer)
+    cached.buffer.has_error = False
+    cached.buffer.is_valid.side_effect = lambda position_ms: 10_000 <= position_ms < 20_000
+    queue_item.streamdetails = cached
+    expected_buffer = MagicMock(spec=AudioBuffer)
+    get_buffer = AsyncMock(return_value=expected_buffer)
+    monkeypatch.setattr(AudioBuffer, "get_buffer", get_buffer)
+
+    assert await audio.get_audio_buffer(queue_item, seek_position_ms=25_500) is expected_buffer
+
+    provider.get_stream_details.assert_awaited_once_with(ITEM_ID, MediaType.SOUND_EFFECT)
+    assert queue_item.streamdetails is refreshed
+    assert refreshed.seek_position == 12.25
+    assert get_buffer.await_args is not None
+    assert get_buffer.await_args.kwargs["streamdetails"] is refreshed
+    assert get_buffer.await_args.kwargs["seek_position_ms"] == 25_500
+
+
+@pytest.mark.parametrize(
+    "refresh_error",
+    [
+        MediaNotFoundError("not here"),
+        RateLimited("slow down", backoff_time=3600),
+        RetriesExhausted("Not retrying, asked to wait 3600 seconds"),
+    ],
+    ids=["not_found", "rate_limited", "retries_exhausted"],
+)
+async def test_failed_expired_stream_refresh_is_reported_as_a_source_failure(
+    monkeypatch: pytest.MonkeyPatch, refresh_error: MusicAssistantError
+) -> None:
+    """A failed refresh ends the item stream and counts against its queue session."""
+    provider = _music_provider(BUSY_INSTANCE, has_slot=True)
+    provider.get_stream_details.side_effect = refresh_error
+    mass = _mass({BUSY_INSTANCE: provider}, {BUSY_INSTANCE: None})
+    audio = StreamsAudio(mass)
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE))
+    cached = _streamdetails(BUSY_INSTANCE)
+    cached.created_at = time.time() - cached.expiration - 1
+    cached.loudness = -10.0
+    queue_item.streamdetails = cached
+    get_buffer = AsyncMock()
+    monkeypatch.setattr(AudioBuffer, "get_buffer", get_buffer)
+    pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE)
+    session_id = "session-1"
+
+    chunks = [
+        chunk
+        async for chunk in audio.get_queue_item_stream(
+            queue_item, pcm_format, raise_on_error=False, session_id=session_id
+        )
+    ]
+
+    assert chunks == []
+    assert cached.stream_error is True
+    mass.player_queues.report_source_failure.assert_called_once_with(queue_item, session_id)
+    provider.get_stream_details.assert_awaited_once_with(ITEM_ID, MediaType.SOUND_EFFECT)
+    get_buffer.assert_not_awaited()
+
+
 async def test_falls_back_to_a_compatible_instance_of_the_same_mapping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

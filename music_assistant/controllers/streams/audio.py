@@ -1514,10 +1514,11 @@ class StreamsAudio:
     async def get_stream_details(
         self,
         queue_item: QueueItem,
-        seek_position: int = 0,
+        seek_position: float = 0,
         fade_in: bool = False,
         prefer_album_loudness: bool = False,
         excluded_provider_instances: set[str] | None = None,
+        buffer_seek_position_ms: int | None = None,
     ) -> StreamDetails:
         """
         Get streamdetails for the given QueueItem.
@@ -1531,6 +1532,8 @@ class StreamsAudio:
         :param fade_in: Whether playback should fade in.
         :param prefer_album_loudness: Whether album loudness should be preferred.
         :param excluded_provider_instances: Provider instances to skip during this selection.
+        :param buffer_seek_position_ms: Read position for checking buffer reuse. Defaults to
+            the playback start given by ``seek_position``.
         """
         lock_key = (queue_item.queue_id, queue_item.queue_item_id)
         if (details_lock := self._stream_details_locks.get(lock_key)) is None:
@@ -1548,6 +1551,7 @@ class StreamsAudio:
                 fade_in,
                 prefer_album_loudness,
                 excluded_provider_instances,
+                buffer_seek_position_ms=buffer_seek_position_ms,
             )
             queue_item.streamdetails = streamdetails
             await self._identify_passthrough(queue_item, streamdetails)
@@ -5129,10 +5133,11 @@ class StreamsAudio:
     async def _get_stream_details(  # noqa: PLR0915
         self,
         queue_item: QueueItem,
-        seek_position: int,
+        seek_position: float,
         fade_in: bool,
         prefer_album_loudness: bool,
         excluded_provider_instances: set[str] | None,
+        buffer_seek_position_ms: int | None,
     ) -> StreamDetails:
         """
         Resolve streamdetails for the given QueueItem within its streamdetails lock.
@@ -5142,6 +5147,8 @@ class StreamsAudio:
         :param fade_in: Whether playback should fade in.
         :param prefer_album_loudness: Whether album loudness should be preferred.
         :param excluded_provider_instances: Provider instances to skip during this selection.
+        :param buffer_seek_position_ms: Read position for checking buffer reuse, or None to
+            use the playback start.
         """
         mass = self.mass
         streamdetails: StreamDetails | None = None
@@ -5162,8 +5169,10 @@ class StreamsAudio:
         allowed, preferred_providers = sources.allowed, sources.preferred
 
         # reuse if the buffer can serve this seek position (fast seek path)
+        if buffer_seek_position_ms is None:
+            buffer_seek_position_ms = int(seek_position * 1000)
         buffered = queue_item.streamdetails is not None and _can_reuse_audio_buffer(
-            queue_item.streamdetails.buffer, int(seek_position * 1000)
+            queue_item.streamdetails.buffer, buffer_seek_position_ms
         )
         if (
             queue_item.streamdetails
@@ -5366,7 +5375,7 @@ class StreamsAudio:
         # the playback intent lives on the details we start from; keep it across a reselection
         initial_streamdetails = queue_item.streamdetails
         seek_position = (
-            int(initial_streamdetails.seek_position)
+            initial_streamdetails.seek_position
             if initial_streamdetails
             else seek_position_ms // 1000
         )
@@ -5426,6 +5435,7 @@ class StreamsAudio:
                         fade_in=fade_in,
                         prefer_album_loudness=prefer_album_loudness,
                         excluded_provider_instances=busy_instances,
+                        buffer_seek_position_ms=seek_position_ms,
                     )
                     if (
                         expired_http_source
@@ -5441,6 +5451,10 @@ class StreamsAudio:
                     RetriesExhausted,
                 ) as err:
                     if last_capacity_error is None:
+                        if expired_http_source and not isinstance(err, AudioError):
+                            raise AudioError(
+                                f"Unable to refresh expired stream details: {err}"
+                            ) from err
                         raise
                     if final_pass:
                         if isinstance(err, (ResourceTemporarilyUnavailable, RetriesExhausted)):
