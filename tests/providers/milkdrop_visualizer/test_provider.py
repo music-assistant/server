@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 from music_assistant_models.enums import DashboardType
 
 from music_assistant.providers.milkdrop_visualizer.provider import (
+    ALIAS_ROUTE,
+    ALIAS_WEBRTC_CHANNEL,
     CAPABILITY_COMMAND,
     MAX_REPORT_FIELD_LEN,
     MilkdropVisualizerProvider,
@@ -29,8 +31,6 @@ async def test_viewer_settings_follow_provider_lifetime() -> None:
     """Each dashboard gets its own switch and shared appearance until the plugin unloads."""
     provider, _logger = _provider()
     mocked = cast("Any", provider)
-    mocked._relay = Mock()
-    mocked._relay.close = AsyncMock()
     mocked._unregister_handles = []
     unregister = [Mock(), Mock()]
     register = mocked.mass.dashboard.register_settings_provider
@@ -38,7 +38,6 @@ async def test_viewer_settings_follow_provider_lifetime() -> None:
 
     await provider.loaded_in_mass()
 
-    mocked._relay.setup.assert_called_once_with()
     registered = [call.args[0] for call in mocked.mass.register_api_command.call_args_list]
     assert registered == [CAPABILITY_COMMAND]
     keys = dict(call.args for call in register.call_args_list)
@@ -53,6 +52,26 @@ async def test_viewer_settings_follow_provider_lifetime() -> None:
     for callback in unregister:
         callback.assert_called_once_with()
     mocked.mass.register_api_command.return_value.assert_called_once_with()
+
+
+async def test_the_alias_route_leads_to_the_visualizer_of_the_server() -> None:
+    """Apps that know MilkDrop's own address get the server's route, which outlives the plugin."""
+    provider, _logger = _provider()
+    mocked = cast("Any", provider)
+    mocked._unregister_handles = []
+    relay = mocked.mass.streams.visualizer_relay
+
+    await provider.loaded_in_mass()
+
+    mocked.mass.webserver.register_dynamic_route.assert_called_once_with(
+        ALIAS_ROUTE, relay.handle_ws, "GET", webrtc_channel=ALIAS_WEBRTC_CHANNEL
+    )
+    assert (ALIAS_ROUTE, ALIAS_WEBRTC_CHANNEL) == ("/milkdrop_visualizer", "milkdrop_visualizer")
+
+    await provider.unload()
+
+    mocked.mass.webserver.register_dynamic_route.return_value.assert_called_once_with()
+    relay.close.assert_not_called()
 
 
 async def test_failed_capability_report_is_logged_as_a_warning_with_trimmed_fields() -> None:

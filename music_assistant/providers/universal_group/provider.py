@@ -12,7 +12,7 @@ from music_assistant.constants import CONF_DYNAMIC_GROUP_MEMBERS, CONF_GROUP_MEM
 from music_assistant.models.player_provider import PlayerProvider
 
 from .constants import UGP_PREFIX
-from .player import UniversalGroupPlayer
+from .player import UniversalGroupPlayer, is_eligible_member
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
@@ -38,9 +38,13 @@ class UniversalGroupProvider(PlayerProvider):
         :param members: List of player ids to add to the group.
         :param dynamic: Whether the group is dynamic (members can change).
         """
-        # filter out members that are not registered players
-        # TODO: do we want to filter out groups here to prevent nested groups?
-        members = [x for x in members if x in [y.player_id for y in self.mass.players]]
+        # filter out unregistered or ineligible players (groups, unknown, source, grouping_locked)
+        members = [
+            member_id
+            for member_id in members
+            if (player := self.mass.players.get_player(member_id)) is not None
+            and is_eligible_member(player)
+        ]
         protocol_id = f"{UGP_PREFIX}{shortuuid.random(8).lower()}"
         self.mass.config.create_protocol_record(
             protocol_id,

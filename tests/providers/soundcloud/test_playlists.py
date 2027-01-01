@@ -78,6 +78,34 @@ async def test_parse_playlist_metadata(provider: SoundcloudMusicProvider) -> Non
     assert playlist.metadata.images[0].remotely_accessible is True
 
 
+async def test_parse_playlist_falls_back_to_track_artwork(
+    provider: SoundcloudMusicProvider,
+) -> None:
+    """A playlist without its own artwork shows the artwork of its first track that has one."""
+    playlist = await provider._parse_playlist(
+        _playlist_obj(
+            tracks=[
+                {"id": 1},
+                {"id": 2, "artwork_url": "https://i1.sndcdn.com/artworks-def-large.jpg"},
+                {"id": 3, "artwork_url": "https://i1.sndcdn.com/artworks-ghi-large.jpg"},
+            ]
+        )
+    )
+
+    assert playlist.metadata.images is not None
+    assert len(playlist.metadata.images) == 1
+    assert playlist.metadata.images[0].path.endswith("artworks-def-t500x500.jpg")
+
+
+async def test_parse_playlist_without_any_artwork_has_no_image(
+    provider: SoundcloudMusicProvider,
+) -> None:
+    """A playlist without artwork on itself or its tracks gets no image."""
+    playlist = await provider._parse_playlist(_playlist_obj(tracks=[{"id": 1}]))
+
+    assert not playlist.metadata.images
+
+
 async def test_get_playlist(provider: SoundcloudMusicProvider) -> None:
     """A playlist is fetched and parsed by its provider id."""
     provider._soundcloud.get_playlist_details.return_value = _playlist_obj()

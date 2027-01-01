@@ -8,11 +8,12 @@ import logging
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, final, overload
 
 from music_assistant_models.config_entries import UI_ONLY, ConfigValueType
-from music_assistant_models.enums import ConfigEntryType, EventType
+from music_assistant_models.enums import ConfigEntryType, EventType, ProviderType
 from music_assistant_models.errors import ActionUnavailable, UnsupportedFeaturedException
 from music_assistant_models.media_items import BrowseFolder
 
 from music_assistant.constants import CONF_LOG_LEVEL, CONF_PROVIDERS, MASS_LOGGER_NAME
+from music_assistant.helpers.provider_access import source_owner
 
 if TYPE_CHECKING:
     from aiohttp import web
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
         ConfigEntry,
         ProviderConfig,
     )
-    from music_assistant_models.enums import ProviderFeature, ProviderStage, ProviderType
+    from music_assistant_models.enums import ProviderFeature, ProviderStage
     from music_assistant_models.media_items import MediaItemType
     from music_assistant_models.provider import ProviderManifest
     from zeroconf import ServiceStateChange
@@ -248,6 +249,18 @@ class Provider:
     ) -> None:
         """Handle MDNS service state callback."""
 
+    async def confirm_mdns_service_removed(self, name: str) -> bool:
+        """
+        Return whether a service that is gone from mDNS is really gone.
+
+        The provider only gets the removal when it is. It may take its time to ask the device:
+        other changes do not wait for the answer, so newer ones of this device can reach the
+        provider before the removal does.
+
+        :param name: The service instance name.
+        """
+        return True
+
     async def on_upnp_service_discovered(
         self, search_target: str, discovery_info: CaseInsensitiveDict
     ) -> None:
@@ -365,6 +378,12 @@ class Provider:
             "supported_artist_types": [
                 x.value for x in getattr(self, "supported_artist_types", ())
             ],
+            # user id of the owner, None for anything but a music source with an owner
+            "owner": (
+                source_owner(self.mass, self.instance_id)
+                if self.type == ProviderType.MUSIC
+                else None
+            ),
             "lookup_key": self.instance_id,  # include for backwards compatibility
         }
 

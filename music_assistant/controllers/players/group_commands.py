@@ -483,9 +483,11 @@ class GroupCommandsMixin(_PlayerControllerBase):
             if other_members:
                 await self.cmd_set_members(new_leader_id, player_ids_to_add=other_members)
             if was_playing:
-                await self.mass.player_queues.resume(
-                    self.mass.player_queues.queue_id_for(new_leader_id)
-                )
+                # resumed by the server itself, so it takes no other player's stream
+                with self.without_member_power_on():
+                    await self.mass.player_queues.resume(
+                        self.mass.player_queues.queue_id_for(new_leader_id)
+                    )
 
     async def _own_queue_handed_over(self, leader: Player, remaining_members: list[str]) -> bool:
         """

@@ -14,6 +14,7 @@ from music_assistant.providers.plex.helpers import (
     configure_plex_identity,
     get_explicit,
     get_musicbrainz_id,
+    get_rating,
     is_library_scan_finished,
     parse_plex_lyrics_payload,
     resolve_server_auth_token,
@@ -120,6 +121,15 @@ def test_get_explicit(content_rating: str | None, expected: bool | None) -> None
     """Content rating maps to explicit only for the 'explicit' value."""
     attrib = {"contentRating": content_rating} if content_rating is not None else {}
     assert get_explicit(_plex_obj(attrib=attrib)) is expected
+
+
+@pytest.mark.parametrize(
+    ("user_rating", "expected"), [(10.0, 5.0), (7.0, 3.5), (1.0, 0.5), (0.0, None), (None, None)]
+)
+def test_get_rating(user_rating: float | None, expected: float | None) -> None:
+    """The user's own rating maps to stars, the ratings of others are ignored."""
+    obj = Mock(userRating=user_rating, rating=9.0, audienceRating=9.0, ratingCount=9)
+    assert get_rating(obj) == expected
 
 
 def _activity(event: str, activity_type: str = "library.update.section") -> dict[str, Any]:

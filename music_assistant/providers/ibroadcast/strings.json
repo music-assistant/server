@@ -1,4 +1,10 @@
 {
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to iBroadcast",
+      "description": "Enter the username and password you sign in with at [ibroadcast.com](https://www.ibroadcast.com). A free account is enough."
+    }
+  },
   "manifest": {
     "description": "Stream your personal iBroadcast music collection from anywhere."
   }

@@ -219,6 +219,26 @@ async def test_get_429_error(api_client: TidalAPIClient, provider_mock: Mock) ->
         await api_client.get("test/endpoint")
 
 
+@pytest.mark.parametrize("retry_api_error", [True, False], ids=["retried", "not retried"])
+async def test_get_api_error(
+    api_client: TidalAPIClient, provider_mock: Mock, retry_api_error: bool
+) -> None:
+    """An error answer of the API is retried, unless the caller asked not to."""
+    response = AsyncMock(spec=ClientResponse)
+    response.status = 500
+    response.text.return_value = "Unexpected error occurred."
+    request_ctx = AsyncMock()
+    request_ctx.__aenter__.return_value = response
+    provider_mock.mass.http_session.request = MagicMock(return_value=request_ctx)
+
+    with pytest.raises(RetriesExhausted):
+        await api_client.get("test/endpoint", retry_api_error=retry_api_error)
+
+    requests = api_client.throttler.retry_attempts if retry_api_error else 1
+    assert provider_mock.mass.http_session.request.call_count == requests
+    assert "retry_api_error" not in provider_mock.mass.http_session.request.call_args.kwargs
+
+
 async def test_write_jsonapi(api_client: TidalAPIClient, provider_mock: Mock) -> None:
     """Test write_jsonapi sends the JSON:API content type and serialized body."""
     response = AsyncMock(spec=ClientResponse)

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
+from yarl import URL
 
 from music_assistant.constants import CONF_PASSWORD, CONF_PATH, CONF_PORT, CONF_USERNAME
 from music_assistant.models.setup_flow import SetupFlowError
@@ -18,47 +18,135 @@ from music_assistant.providers.opensubsonic.sonic_provider import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from music_assistant_models.config_entries import ConfigValueType
+
     from music_assistant.models.setup_flow import SetupSession
 
-_ENTRIES = (
-    ConfigEntry(key=CONF_BASE_URL, type=ConfigEntryType.STRING, required=True),
-    ConfigEntry(key=CONF_API_KEY, type=ConfigEntryType.SECURE_STRING, required=False),
-    ConfigEntry(key=CONF_USERNAME, type=ConfigEntryType.STRING, required=False),
-    ConfigEntry(key=CONF_PASSWORD, type=ConfigEntryType.SECURE_STRING, required=False),
-    ConfigEntry(
-        key=CONF_ENABLE_LEGACY_AUTH,
-        type=ConfigEntryType.BOOLEAN,
-        required=True,
-        default_value=False,
-    ),
-    ConfigEntry(key=CONF_PORT, type=ConfigEntryType.INTEGER, required=False),
-    ConfigEntry(key=CONF_PATH, type=ConfigEntryType.STRING, required=False),
-    ConfigEntry(key=CONF_MUSIC_FOLDER_ID, type=ConfigEntryType.INTEGER, required=False),
-)
+CONF_AUTH_METHOD = "auth_method"
+AUTH_METHOD_PASSWORD = "password"  # noqa: S105 - option value
+AUTH_METHOD_API_KEY = "api_key"
 
 
 async def run_setup(session: SetupSession) -> None:
-    """Run the setup flow: collect the connection details and create the provider."""
+    """Run the setup flow: choose how to sign in, then connect to the server that way."""
+    submitted = await session.form(
+        [
+            ConfigEntry(
+                key=CONF_AUTH_METHOD,
+                type=ConfigEntryType.STRING,
+                required=True,
+                default_value=(
+                    AUTH_METHOD_API_KEY
+                    if session.context.setup_data.get(CONF_API_KEY)
+                    else AUTH_METHOD_PASSWORD
+                ),
+                options=[
+                    ConfigValueOption(AUTH_METHOD_PASSWORD),
+                    ConfigValueOption(AUTH_METHOD_API_KEY),
+                ],
+                expanded_options=True,
+            )
+        ],
+        step_id="auth_method",
+    )
+    if submitted[CONF_AUTH_METHOD] == AUTH_METHOD_API_KEY:
+        await _connect(session, "api_key", secret_key=CONF_API_KEY, unused_key=CONF_PASSWORD)
+    else:
+        await _connect(session, "user", secret_key=CONF_PASSWORD, unused_key=CONF_API_KEY)
+
+
+async def _connect(
+    session: SetupSession, step_id: str, *, secret_key: str, unused_key: str
+) -> None:
+    """Create the provider with one way to sign in, dropping the secret of the other way."""
     errors: dict[str, str | SetupFlowError] | None = None
-    setup_data = dict(session.context.setup_data)
+    setup_data: dict[str, ConfigValueType] = dict(session.context.setup_data)
+    address = _join_address(setup_data)
     while True:
-        entries = [
-            replace(entry, value=setup_data.get(entry.key, entry.value)) for entry in _ENTRIES
-        ]
-        submitted = await session.form(entries, step_id="user", errors=errors, last_step=True)
-        # Secret fields are never prefilled in the form. A blank submission must
-        # retain the saved credential rather than erase it during reconfiguration.
-        setup_data.update(
-            (key, value)
-            for key, value in submitted.items()
-            if key not in (CONF_API_KEY, CONF_PASSWORD) or value not in (None, "")
+        submitted = await session.form(
+            _connection_entries(setup_data, address, secret_key),
+            step_id=step_id,
+            errors=errors,
+            last_step=True,
         )
-        if submitted.get(CONF_API_KEY):
-            setup_data[CONF_PASSWORD] = None
-        elif submitted.get(CONF_PASSWORD):
-            setup_data[CONF_API_KEY] = None
+        # secrets are never sent to the client, so an empty field means "keep the saved one"
+        if not submitted[secret_key]:
+            submitted.pop(secret_key)
+        address = str(submitted.pop(CONF_BASE_URL))
+        setup_data.update(submitted)
+        if not (address_parts := _split_address(address)):
+            errors = {CONF_BASE_URL: "invalid_address"}
+            continue
         try:
-            await session.finish(setup_data)
+            await session.finish({**setup_data, **address_parts, unused_key: None})
             return
         except SetupFlowError as err:
             errors = {"base": err}
+
+
+def _connection_entries(
+    setup_data: Mapping[str, ConfigValueType], address: str | None, secret_key: str
+) -> list[ConfigEntry]:
+    """Return the form fields for signing in with the given secret, prefilled where known."""
+    has_secret = bool(setup_data.get(secret_key))
+    with_password = secret_key == CONF_PASSWORD
+    entries = [
+        ConfigEntry(key=CONF_BASE_URL, type=ConfigEntryType.STRING, value=address),
+    ]
+    if with_password:
+        entries.append(ConfigEntry(key=CONF_USERNAME, type=ConfigEntryType.STRING))
+    entries.append(
+        ConfigEntry(
+            key=secret_key,
+            type=ConfigEntryType.SECURE_STRING,
+            required=not has_secret,
+            translation_key=f"{secret_key}_saved" if has_secret else None,
+        )
+    )
+    if with_password:
+        entries.append(
+            ConfigEntry(
+                key=CONF_ENABLE_LEGACY_AUTH,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                advanced=True,
+            )
+        )
+    entries.append(
+        ConfigEntry(
+            key=CONF_MUSIC_FOLDER_ID, type=ConfigEntryType.INTEGER, required=False, advanced=True
+        )
+    )
+    for entry in entries:
+        if entry.key != CONF_BASE_URL:
+            entry.value = setup_data.get(entry.key)
+    return entries
+
+
+def _join_address(setup_data: Mapping[str, ConfigValueType]) -> str | None:
+    """Return the saved server address, port and path as the one address the form shows."""
+    if not (address := setup_data.get(CONF_BASE_URL)):
+        return None
+    address = str(address).rstrip("/")
+    if port := setup_data.get(CONF_PORT):
+        address += f":{port}"
+    if path := setup_data.get(CONF_PATH):
+        address += f"/{str(path).strip('/')}"
+    return address
+
+
+def _split_address(address: str) -> dict[str, ConfigValueType] | None:
+    """Return the address, port and path to store, or None when it is no full web address."""
+    try:
+        url = URL(address.strip())
+        if url.scheme not in ("http", "https") or not url.host:
+            return None
+        return {
+            CONF_BASE_URL: str(url.origin().with_port(None)),
+            CONF_PORT: url.explicit_port,
+            CONF_PATH: url.path.strip("/") or None,
+        }
+    except ValueError:
+        return None

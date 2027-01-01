@@ -7,6 +7,7 @@ import json
 import logging
 import struct
 import subprocess
+import wave
 from array import array
 from collections.abc import AsyncGenerator, Sequence
 from math import sqrt
@@ -16,7 +17,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from music_assistant_models.dsp import ConvolutionFilter
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, SpatialFormat
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
@@ -28,6 +29,7 @@ from music_assistant.helpers.audio import (
     build_concat_filelist,
     create_streaming_wave_header,
     decoded_pcm_format,
+    get_bit_rate,
 )
 from music_assistant.helpers.dsp import (
     ComplexFilter,
@@ -40,6 +42,7 @@ from music_assistant.helpers.ffmpeg import (
     CACHE_ATTR_FFMPEG_VERSION,
     FFMpeg,
     FFMpegStreamInfo,
+    LiveOverlay,
     _build_filtergraph_args,
     _build_overlay_mixer,
     _get_overlay_volume_filter,
@@ -54,6 +57,7 @@ from music_assistant.helpers.ffmpeg import (
     parse_ffmpeg_stream_info,
     probe_audio_stream,
     seeks_by_byte_offset,
+    spatial_format_from_profile,
 )
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
@@ -641,6 +645,39 @@ def test_get_ffmpeg_args_encoded_output_declares_channels(
     assert _output_args(args) == ["-ac", "2", "-channel_layout", "stereo", *encoder_args, "-"]
 
 
+@pytest.mark.parametrize("content_type", [ContentType.MP3, ContentType.AAC])
+def test_a_lossy_encode_gets_the_bit_rate_of_its_format(content_type: ContentType) -> None:
+    """A format names its bit rate, and the one estimated for it is the one it has by default."""
+
+    def bit_rate_arg(bit_rate: int | None) -> str:
+        output_format = AudioFormat(content_type=content_type, bit_rate=bit_rate)
+        args = get_ffmpeg_args(
+            AudioFormat(content_type=ContentType.PCM_S16LE), output_format, filter_params=[]
+        )
+        return args[args.index("-b:a") + 1]
+
+    assert bit_rate_arg(96) == "96k"
+    assert bit_rate_arg(get_bit_rate(AudioFormat(content_type=content_type))) == bit_rate_arg(None)
+
+
+def test_dolby_digital_plus_output_carries_its_bit_rate_and_dialogue_level() -> None:
+    """A 5.1 stream in Dolby Digital Plus is marked with a dialogue level of -20 dB."""
+    input_format = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=6
+    )
+    output_format = AudioFormat(
+        content_type=ContentType.MP4,
+        codec_type=ContentType.EAC3,
+        sample_rate=48000,
+        bit_depth=16,
+        channels=6,
+    )
+
+    args = _output_args(get_ffmpeg_args(input_format, output_format, []))
+
+    assert args[args.index("-c:a") :][:6] == ["-c:a", "eac3", "-b:a", "1024k", "-dialnorm", "-20"]
+
+
 def test_get_ffmpeg_args_single_channel_output_declares_mono() -> None:
     """A one channel target is declared as mono rather than stereo."""
     fmt = AudioFormat(
@@ -1055,7 +1092,10 @@ async def test_ffmpeg_stream_masks_the_source_in_the_error_of_a_failed_stream(
 
 
 @pytest.mark.parametrize("bit_depth", [16, 24])
-async def test_ffmpeg_stream_writes_plain_wave_header(bit_depth: int) -> None:
+@pytest.mark.parametrize("zero_wav_data_size", [False, True])
+async def test_ffmpeg_stream_writes_plain_wave_header(
+    bit_depth: int, zero_wav_data_size: bool
+) -> None:
     """A WAV stream starts with the plain PCM header, also above 16 bit."""
     frames = 4410
     output_format = AudioFormat(
@@ -1076,15 +1116,53 @@ async def test_ffmpeg_stream_writes_plain_wave_header(bit_depth: int) -> None:
                     channels=2,
                 ),
                 output_format=output_format,
+                zero_wav_data_size=zero_wav_data_size,
             )
         )
     )
 
     header = create_streaming_wave_header(output_format)
-    assert data[: len(header)] == header
+    assert header[4:8] == header[40:44] == b"\xff" * 4
+    assert data[:40] == header[:40]
+    assert data[40:44] == (bytes(4) if zero_wav_data_size else header[40:44])
     # format tag 1 (PCM): players such as Sonos refuse WAVE_FORMAT_EXTENSIBLE (0xFFFE)
     assert int.from_bytes(data[20:22], "little") == 1
     assert len(data) - len(header) == frames * 2 * bit_depth // 8
+
+
+@pytest.mark.parametrize("bit_depth", [16, 24])
+@pytest.mark.parametrize("zero_wav_data_size", [False, True])
+async def test_ffmpeg_stream_declares_a_known_wave_size(
+    bit_depth: int, zero_wav_data_size: bool
+) -> None:
+    """A WAV stream of a known size declares it, whatever an unknown size is declared as."""
+    output_format = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=44100, bit_depth=bit_depth, channels=2
+    )
+
+    async def audio_input() -> AsyncGenerator[bytes]:
+        yield b"\x01\x02\x03\x04" * 4410
+
+    data = b"".join(
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=audio_input(),
+                input_format=AudioFormat(
+                    content_type=ContentType.PCM_S16LE,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    channels=2,
+                ),
+                output_format=output_format,
+                zero_wav_data_size=zero_wav_data_size,
+                wav_data_size=1_000_000,
+            )
+        )
+    )
+
+    assert int.from_bytes(data[4:8], "little") == 1_000_036
+    assert data[36:40] == b"data"
+    assert int.from_bytes(data[40:44], "little") == 1_000_000
 
 
 def _limit_error() -> ProviderStreamLimitError:
@@ -1442,6 +1520,214 @@ async def test_overlay_stream_preserves_stereo_image(overlay_file_wide_stereo: P
     # the source carries the tone on the left only, so a fold would leak it into the right
     assert _rms(_samples(output, channel=0)) > 0
     assert not any(_samples(output, channel=1))
+
+
+# -- get_ffmpeg_overlay_stream with a live overlay --
+
+
+def _live_overlay(
+    audio: AsyncGenerator[bytes], audio_format: AudioFormat = _PCM_FORMAT
+) -> LiveOverlay:
+    """Return the audio as a live overlay."""
+    return LiveOverlay(audio, audio_format, "ambient://sound_effect/rain")
+
+
+async def _endless_overlay(closed: list[str]) -> AsyncGenerator[bytes]:
+    """Yield silence for as long as it is asked for, and note when that is over."""
+    try:
+        while True:
+            yield bytes(_BYTES_PER_SECOND // 10)
+    finally:
+        closed.append("overlay")
+
+
+def _open_descriptors() -> int:
+    """Return how many file descriptors this process has open."""
+    return len(list(Path("/dev/fd").iterdir()))
+
+
+async def _mix_live_overlay(overlay: LiveOverlay, music: bytes) -> bytes:
+    """Mix a live overlay into the given music and return the result."""
+
+    async def audio_input() -> AsyncGenerator[bytes]:
+        yield music
+
+    return b"".join(
+        await _collect_chunks(get_ffmpeg_overlay_stream(audio_input(), overlay, _PCM_FORMAT))
+    )
+
+
+@pytest.mark.parametrize(
+    ("overlay_format", "click"),
+    [
+        (_PCM_FORMAT, struct.pack("<2h", 16000, 16000)),
+        (
+            AudioFormat(
+                content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=1
+            ),
+            struct.pack("<f", 0.5),
+        ),
+    ],
+    ids=["format-of-the-music", "other-format"],
+)
+async def test_live_overlay_keeps_its_timing(overlay_format: AudioFormat, click: bytes) -> None:
+    """A live overlay is mixed in from its first sample on, silence included."""
+    half_second = bytes(overlay_format.pcm_sample_size // 2)
+
+    async def overlay() -> AsyncGenerator[bytes]:
+        yield half_second
+        yield click
+        while True:
+            yield half_second
+
+    output = await _mix_live_overlay(
+        _live_overlay(overlay(), overlay_format), music=bytes(2 * _BYTES_PER_SECOND)
+    )
+
+    assert len(output) == 2 * _BYTES_PER_SECOND
+    for channel in (0, 1):
+        level = np.abs(np.asarray(_samples(output, channel)))
+        assert level.max() > 8000
+        assert level.argmax() == pytest.approx(_PCM_FORMAT.sample_rate // 2, abs=1)
+
+
+@pytest.mark.parametrize("sound", ["overlay_file", "overlay_file_stereo"])
+async def test_live_overlay_is_as_loud_as_a_file(
+    sound: str, request: pytest.FixtureRequest
+) -> None:
+    """The same sound, mono or stereo, mixes in at one level: live or from a file."""
+    path: Path = request.getfixturevalue(sound)
+    with wave.open(str(path)) as wav:
+        overlay_format = AudioFormat(
+            content_type=ContentType.PCM_S16LE,
+            sample_rate=wav.getframerate(),
+            bit_depth=16,
+            channels=wav.getnchannels(),
+        )
+        pcm = wav.readframes(wav.getnframes())
+
+    async def overlay() -> AsyncGenerator[bytes]:
+        yield pcm
+
+    output = await _mix_live_overlay(
+        _live_overlay(overlay(), overlay_format), music=bytes(_BYTES_PER_SECOND)
+    )
+
+    file_level = _rms(_samples(await _mix_overlay(path)))
+    assert file_level > 0
+    assert _rms(_samples(output)) == pytest.approx(file_level, rel=0.02)
+
+
+@pytest.mark.parametrize(
+    ("ending", "reason"),
+    [("ends", None), ("fails", "boom"), ("stalls", "TimeoutError")],
+)
+async def test_music_plays_on_without_a_live_overlay_that_stops(
+    ending: str,
+    reason: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The music comes out complete when its live overlay ends, fails or gives nothing more."""
+    monkeypatch.setattr(ffmpeg_helper, "LIVE_OVERLAY_TIMEOUT", 0.05)
+    music = bytes(range(256)) * (3 * _BYTES_PER_SECOND // 256)
+
+    async def overlay() -> AsyncGenerator[bytes]:
+        yield bytes(_BYTES_PER_SECOND)
+        if ending == "fails":
+            raise RuntimeError("boom")
+        if ending == "stalls":
+            await asyncio.Event().wait()
+
+    assert await _mix_live_overlay(_live_overlay(overlay()), music) == music
+
+    warnings = [
+        record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    if reason is None:
+        assert not warnings
+    else:
+        (warning,) = warnings
+        assert "ambient://sound_effect/rain" in warning
+        assert reason in warning
+
+
+async def test_live_overlay_is_closed_when_the_consumer_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mix that is stopped halfway closes its live overlay first and leaves nothing open."""
+    closed: list[str] = []
+    close_ffmpeg = FFMpeg.close
+
+    async def close(ffmpeg: FFMpeg) -> None:
+        closed.append("ffmpeg")
+        await close_ffmpeg(ffmpeg)
+
+    monkeypatch.setattr(FFMpeg, "close", close)
+    # held here, so it is the stream that closes it and not the garbage collector
+    overlay = _endless_overlay(closed)
+    descriptors = _open_descriptors()
+
+    stream = get_ffmpeg_overlay_stream(_silence(60), _live_overlay(overlay), _PCM_FORMAT)
+    await anext(stream)
+    await stream.aclose()
+
+    # ffmpeg can not exit while it waits for the audio of an overlay
+    assert closed == ["overlay", "ffmpeg"]
+    assert _open_descriptors() <= descriptors
+
+
+async def test_live_overlay_is_closed_when_the_main_audio_fails() -> None:
+    """A failure in the main audio surfaces as it does with a file, and closes the overlay."""
+    closed: list[str] = []
+    overlay = _endless_overlay(closed)
+
+    async def failing_input() -> AsyncGenerator[bytes]:
+        yield bytes(_BYTES_PER_SECOND)
+        raise RuntimeError("source failed")
+
+    with pytest.raises(AudioError, match="Error while feeding audio to FFmpeg") as err:
+        await _collect_chunks(
+            get_ffmpeg_overlay_stream(failing_input(), _live_overlay(overlay), _PCM_FORMAT)
+        )
+
+    assert isinstance(err.value.__cause__, RuntimeError)
+    assert closed == ["overlay"]
+
+
+async def test_live_overlay_is_closed_once_ffmpeg_is_done(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A live overlay does not wait for a player that has yet to read the end of the mix."""
+    closed: list[str] = []
+    overlay = _endless_overlay(closed)
+
+    async def short_music() -> AsyncGenerator[bytes]:
+        yield bytes(_BYTES_PER_SECOND // 10)
+
+    stream = get_ffmpeg_overlay_stream(short_music(), _live_overlay(overlay), _PCM_FORMAT)
+    await anext(stream)
+    async with asyncio.timeout(10):
+        while not closed:
+            await asyncio.sleep(0.01)
+    await stream.aclose()
+
+    assert "ambient://sound_effect/rain" not in caplog.text
+
+
+async def test_live_overlay_outlasts_a_paused_player(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A live overlay is not taken for one that stalls while nobody reads the mix."""
+    monkeypatch.setattr(ffmpeg_helper, "LIVE_OVERLAY_TIMEOUT", 0.05)
+    closed: list[str] = []
+
+    stream = get_ffmpeg_overlay_stream(
+        _silence(60), _live_overlay(_endless_overlay(closed)), _PCM_FORMAT
+    )
+    await anext(stream)
+    await asyncio.sleep(0.3)
+
+    assert not closed
+    await stream.aclose()
 
 
 # -- overlay volume filter --
@@ -2361,8 +2647,27 @@ def _probe_output(**stream: object) -> bytes:
             {"codec_name": "aac", "sample_fmt": "fltp", "sample_rate": "48000", "channels": 1},
             FFMpegStreamInfo(codec=ContentType.AAC, sample_rate=48000, channels=1),
         ),
+        (
+            {
+                "codec_name": "eac3",
+                "profile": "Dolby Digital Plus + Dolby Atmos",
+                "sample_fmt": "fltp",
+                "sample_rate": "48000",
+                "channels": 6,
+                "bit_rate": "768000",
+                "duration": "254.240000",
+            },
+            FFMpegStreamInfo(
+                codec=ContentType.EAC3,
+                sample_rate=48000,
+                bit_rate=768,
+                channels=6,
+                profile="Dolby Digital Plus + Dolby Atmos",
+                duration=254.24,
+            ),
+        ),
     ],
-    ids=["flac-24-48", "alac-16-44", "alac-from-sample-fmt", "aac-lossy"],
+    ids=["flac-24-48", "alac-16-44", "alac-from-sample-fmt", "aac-lossy", "eac3-atmos"],
 )
 def test_parse_ffprobe_stream_info(stream: dict[str, object], expected: FFMpegStreamInfo) -> None:
     """The raw sample depth wins; the sample format only counts for lossless codecs."""
@@ -2546,3 +2851,53 @@ async def test_log_reader_notes_a_duration_that_ffmpeg_only_estimated(estimated:
 
     assert ffmpeg.parsed_duration == 3540
     assert ffmpeg.duration_estimated is estimated
+
+
+async def test_probe_audio_stream_asks_for_the_variant_and_the_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dolby Atmos is told apart by its profile, and a raw stream has the length of its file."""
+    output = {
+        "streams": [{"codec_name": "eac3", "profile": "Dolby Digital Plus + Dolby Atmos"}],
+        "format": {"duration": "254.24"},
+    }
+    proc = _FakeProbeProcess(json.dumps(output).encode())
+    monkeypatch.setattr("music_assistant.helpers.ffmpeg.AsyncProcess", proc)
+
+    info = await probe_audio_stream("/music/atmos.ec3")
+
+    entries = proc.args[proc.args.index("-show_entries") + 1]
+    assert "profile" in entries
+    assert entries.endswith(":format=duration")
+    assert info is not None
+    assert (info.profile, info.duration) == ("Dolby Digital Plus + Dolby Atmos", 254.24)
+
+
+@pytest.mark.parametrize(
+    ("profile", "spatial_format"),
+    [
+        ("Dolby Digital Plus + Dolby Atmos", SpatialFormat.DOLBY_ATMOS),
+        ("Dolby TrueHD + Dolby Atmos", SpatialFormat.DOLBY_ATMOS),
+        ("LC", None),
+        (None, None),
+    ],
+)
+def test_the_profile_tells_the_spatial_format(
+    profile: str | None, spatial_format: SpatialFormat | None
+) -> None:
+    """Only a profile that carries Dolby Atmos has a spatial format."""
+    assert spatial_format_from_profile(profile) is spatial_format
+
+
+def test_mp4_without_a_codec_is_a_copy_of_the_source() -> None:
+    """The compressed frames are copied: no encoder, and no filter that needs decoded audio."""
+    copied = AudioFormat(content_type=ContentType.MP4, sample_rate=48000, channels=6)
+
+    args = get_ffmpeg_args(copied, copied, [])
+
+    assert args[args.index("-c:a") + 1] == "copy"
+    assert args[args.index("-map") + 1] == "0:a:0"
+    assert "-af" not in args
+    assert "-filter_complex" not in args
+    assert "-ac" not in args
+    assert "-ar" not in args

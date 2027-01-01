@@ -36,6 +36,7 @@ from music_assistant.controllers.streams.file_stream import (
     mp3_frame_offset,
 )
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.common import hold_loop_clock
 from tests.controllers.streams.route_rig import (
     BASE_URL,
@@ -373,14 +374,12 @@ async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(
     old_leader = mock_protocol(
         protocol_id="old_leader",
         group_members=[],
-        fetches_files=True,
-        requires_complete_files=False,
+        playback_quirks={PlaybackQuirk.FETCHES_FILES},
     )
     new_leader = mock_protocol(
         protocol_id="new_leader",
         group_members=[],
-        fetches_files=True,
-        requires_complete_files=False,
+        playback_quirks={PlaybackQuirk.FETCHES_FILES},
     )
     rig.ctrl.mass.players.get_output_protocol.return_value = old_leader
     resp, whole_file = await rig.fetch()
@@ -408,14 +407,12 @@ async def test_the_parts_of_a_file_after_a_change_of_its_leader_get_the_dsp_of_t
     old_leader = mock_protocol(
         protocol_id="old_leader",
         group_members=[],
-        fetches_files=True,
-        requires_complete_files=False,
+        playback_quirks={PlaybackQuirk.FETCHES_FILES},
     )
     new_leader = mock_protocol(
         protocol_id="new_leader",
         group_members=[],
-        fetches_files=True,
-        requires_complete_files=False,
+        playback_quirks={PlaybackQuirk.FETCHES_FILES},
     )
     rig.ctrl.mass.players.get_output_protocol.return_value = old_leader
     await rig.fetch()
@@ -431,8 +428,7 @@ async def test_the_parts_of_a_file_after_a_change_of_its_leader_get_the_dsp_of_t
 async def test_a_player_that_does_not_fetch_files_keeps_its_stream(rig: SingleItemRig) -> None:
     """Without the property a range is not answered, and no length or part is announced."""
     await rig.decode()
-    rig.player.fetches_files = False
-    rig.player.requires_content_length = False
+    rig.player.playback_quirks = set()
 
     resp, _ = await rig.fetch("bytes=100000-", method="HEAD")
 
@@ -509,7 +505,7 @@ async def _short_track(rig: SingleItemRig) -> tuple[int, int]:
     :param rig: The rig.
     :return: The size the file declares, and the offset in it where its audio ends.
     """
-    rig.player.requires_complete_files = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     rig.pcm = rig.pcm[: round(11.6 * BYTES_PER_SECOND)]
     # not decoded to its end yet, so the file declares the duration plus a second
     await rig.decode(finished=False)
@@ -611,7 +607,7 @@ async def test_an_encode_that_ends_for_another_reason_is_not_filled_up(
 async def test_a_file_that_misses_too_much_is_not_filled_up() -> None:
     """A track that is far shorter than its item lists ends where its audio does."""
     rig = SingleItemRig(make_tone(12), duration=12 + MAX_FILL_SECONDS)
-    rig.player.requires_complete_files = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     await rig.decode(finished=False)
     declared = HEADER_SIZE + (13 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
     real = HEADER_SIZE + len(rig.pcm)
@@ -632,7 +628,7 @@ async def test_a_file_that_misses_too_much_is_not_filled_up() -> None:
 async def test_a_file_that_misses_the_most_it_is_filled_up_with() -> None:
     """A file that misses exactly as much as is filled up still reaches its declared size."""
     rig = SingleItemRig(make_tone(12), duration=11 + MAX_FILL_SECONDS)
-    rig.player.requires_complete_files = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     await rig.decode(finished=False)
     declared = HEADER_SIZE + (12 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
     real = HEADER_SIZE + len(rig.pcm)
@@ -1713,7 +1709,7 @@ async def test_a_stream_ends_when_its_session_is_no_longer_current(rig: SingleIt
     ("change", "served_as_file"),
     [
         (lambda _rig: None, True),
-        (lambda rig: setattr(rig.player, "fetches_files", False), False),
+        (lambda rig: rig.player.playback_quirks.clear(), False),
         (lambda rig: setattr(rig.queue_item, "duration", None), False),
         (lambda rig: setattr(rig.queue_item.streamdetails, "media_type", MediaType.RADIO), False),
         (lambda rig: rig.queue_item.extra_attributes.update(playback_speed=1.25), False),
@@ -1795,7 +1791,6 @@ async def test_a_track_that_plays_again_in_its_session_gets_no_file_with_its_old
     rig: SingleItemRig, returns: Any
 ) -> None:
     """What a request was answered with does not cover the next play of a track that repeats."""
-    rig.player.requires_content_length = False
     await rig.decode()
     first, _ = await rig.fetch()
 
@@ -2312,7 +2307,8 @@ async def _short_mp3(case: str, *, complete: bool) -> SingleItemRig:
     rig = SingleItemRig(
         make_tone(11.6, pcm_format), duration=12, pcm_format=pcm_format, output_format=output_format
     )
-    rig.player.requires_complete_files = complete
+    if complete:
+        rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     # not decoded to its end yet, so the file declares the duration plus a second
     await rig.decode(finished=False)
     await _fetch_and_leave(rig)

@@ -650,6 +650,10 @@ class SnapCastProvider(PlayerProvider):
                 stream.update_media(media)
                 # a stream shared by players at once (group, announcement) keeps its first settings
                 if queue_id and filter_settings_owner != stream.filter_settings_owner:
+                    # a group left on the stream by another player would play along
+                    for group in self._snapserver.groups:
+                        if group.stream == stream.stream_id and group.name != filter_settings_owner:
+                            await group.set_stream("default")
                     stream.update_filter_settings(from_player=filter_settings_owner)
         await stream.setup()
         return stream

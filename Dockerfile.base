@@ -156,8 +156,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Tags are mutable, so the fetched tag is verified against the pinned SHA. Renovate bumps
 # both together.
 # renovate: datasource=github-tags depName=mikebrady/shairport-sync
-ARG SHAIRPORT_VERSION=5.8.2
-ARG SHAIRPORT_SHA=28b969a4137090d59c7fc8c18c2e1665d6ef7822
+ARG SHAIRPORT_VERSION=5.9
+ARG SHAIRPORT_SHA=43e54632377e80e9486aa09a9cadcc057bf50c3e
 RUN set -x \
     && git init /tmp/shairport-sync \
     && cd /tmp/shairport-sync \
@@ -306,16 +306,16 @@ RUN set -x \
 # The pinned SHA256 per arch is verified before extraction. Renovate bumps them together with
 # the version.
 # renovate: datasource=github-releases depName=devgianlu/go-librespot
-ARG GO_LIBRESPOT_VERSION=0.10.7
+ARG GO_LIBRESPOT_VERSION=0.10.8
 RUN set -x \
     && if [ "$TARGETARCH" = "arm64" ]; then \
         GO_LIBRESPOT_ARCH="arm64"; \
-        # renovate: datasource=github-release-attachments depName=devgianlu/go-librespot digestVersion=v0.10.7
-        GO_LIBRESPOT_SHA256="1959a87033c5d8ff012e6f8acd1ca1994234104455d9796b688c8d2193e7f28b"; \
+        # renovate: datasource=github-release-attachments depName=devgianlu/go-librespot digestVersion=v0.10.8
+        GO_LIBRESPOT_SHA256="eb479598e2fc42654c10541621bb4762d20f3af751d9fe528836b63faa0a6444"; \
     else \
         GO_LIBRESPOT_ARCH="x86_64"; \
-        # renovate: datasource=github-release-attachments depName=devgianlu/go-librespot digestVersion=v0.10.7
-        GO_LIBRESPOT_SHA256="0712061edc269e935492c109c215c83d2998a240775789cb77d2a803f05fd816"; \
+        # renovate: datasource=github-release-attachments depName=devgianlu/go-librespot digestVersion=v0.10.8
+        GO_LIBRESPOT_SHA256="e6998d8b8f37d759f649677f67559988e6a1bef858b7ed16a1efb9cb2e6c817e"; \
     fi \
     && wget -q "https://github.com/devgianlu/go-librespot/releases/download/v${GO_LIBRESPOT_VERSION}/go-librespot_linux_${GO_LIBRESPOT_ARCH}.tar.gz" -O /tmp/go-librespot.tar.gz \
     && echo "${GO_LIBRESPOT_SHA256}  /tmp/go-librespot.tar.gz" | sha256sum -c - \

@@ -433,9 +433,9 @@ def _member_duck_db(member: AirPlayPlayer, volume_level: int | None) -> float:
     duck, and the result never leaves the binary's usable range.
 
     The rise is read off the AirPlay volume scale, which is linear dB (see
-    AIRPLAY_VOLUME_DB_PER_POINT). A level that lands on another control (the native
-    volume of the device this output renders for) follows that control's own taper,
-    so there the compensation is an approximation - still far closer than leaving the
+    AIRPLAY_VOLUME_DB_PER_POINT). A Samsung receiver, or a level that lands on another
+    control (the native volume of the device this output renders for), follows its own
+    taper, so there the compensation is an approximation - still far closer than leaving the
     bed to ride up with the clip.
     """
     duck_db = float(AIRPLAY_ANNOUNCE_DUCK_DB)

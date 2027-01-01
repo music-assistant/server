@@ -248,6 +248,7 @@ def _make_bridge(
     # A real int, as the player derives it from its sync adjust setting: a positive
     # setting plays earlier.
     airplay_player.sync_offset_ms = -sync_adjust
+    airplay_player.buffer_depth_ms = 0
     # the player plays on itself, not on the speakers of a set
     airplay_player.endpoints = [airplay_player]
     airplay_player.silent_member = None
@@ -2822,6 +2823,51 @@ def test_bridge_timing_reports_the_warm_lead_for_a_reusable_stream() -> None:
     role.set_timing.assert_called_once_with(
         required_lead_time_ms=WARM_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
     )
+
+
+@pytest.mark.parametrize(
+    ("sync_adjust", "extra_ms"), [(-200, 0), (200, 200)], ids=["plays_later", "plays_earlier"]
+)
+def test_bridge_timing_reports_the_buffer_a_sync_offset_needs(
+    sync_adjust: int, extra_ms: int
+) -> None:
+    """A device that plays earlier than its group gets its audio that much sooner."""
+    bridge, role = _make_timed_bridge(sync_adjust=sync_adjust)
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == BRIDGE_MIN_BUFFER_MS + extra_ms
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["cold", "kept"])
+@pytest.mark.parametrize(
+    ("depth_ms", "protocol", "min_buffer_ms"),
+    [
+        pytest.param(
+            BRIDGE_MIN_BUFFER_MS - 200,
+            StreamingProtocol.AIRPLAY2,
+            BRIDGE_MIN_BUFFER_MS,
+            id="shallower",
+        ),
+        pytest.param(2000, StreamingProtocol.AIRPLAY2, 2000, id="deeper"),
+        # the depth is not used on that route
+        pytest.param(2000, StreamingProtocol.RAOP, BRIDGE_MIN_BUFFER_MS, id="raop"),
+    ],
+)
+def test_bridge_timing_reports_the_buffer_a_deep_receiver_queue_needs(
+    depth_ms: int, protocol: StreamingProtocol, min_buffer_ms: int, kept: bool
+) -> None:
+    """A deeper receiver queue has to be filled as well, from the first audio of a stream on."""
+    bridge, role = _make_timed_bridge()
+    cast("MagicMock", bridge.airplay_player).configure_mock(
+        protocol=protocol, buffer_depth_ms=depth_ms
+    )
+    if kept:
+        _transport(bridge)._airplay_stream = _make_kept_stream()
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == min_buffer_ms
 
 
 def _reported_lead_ms(role: MagicMock) -> int:
@@ -5426,6 +5472,7 @@ def _make_room_bridge(
             protocol=StreamingProtocol.AIRPLAY2,
             stream=None,
             sync_offset_ms=0,
+            buffer_depth_ms=0,
             renders_audio=True,
         )
         homepod.stream_spawn_lock = asyncio.Lock()

@@ -9,11 +9,12 @@ from uuid import uuid4
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.player import PlayerMedia
-from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_GROUP
+from pychromecast.const import CAST_TYPE_AUDIO
 
 from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.chromecast.helpers import ChromecastInfo
 from music_assistant.providers.chromecast.player import ChromecastPlayer
+from tests.common import mock_player_mass
 
 _BASE_URL = "http://192.168.1.124:8097"
 _HLS_CONTENT_TYPE = "application/vnd.apple.mpegurl"
@@ -24,12 +25,11 @@ _HLS_CONTENT_TYPE = "application/vnd.apple.mpegurl"
     [
         ("Google Nest Mini", CAST_TYPE_AUDIO, "Google Inc."),
         ("LS60D", CAST_TYPE_AUDIO, "Samsung"),
-        ("Google Cast Group", CAST_TYPE_GROUP, "Google Inc."),
     ],
-    ids=["google-device", "other-brand", "group"],
+    ids=["google-device", "samsung"],
 )
 def test_flac_goes_out_as_hls_only(model_name: str, cast_type: str, manufacturer: str) -> None:
-    """Every Cast player gets FLAC only as an HLS stream, WAV and MP3 as files or streams."""
+    """A Google or Samsung receiver gets FLAC only as HLS, WAV and MP3 as files or streams."""
     player = _player(model_name, cast_type, manufacturer)
 
     assert player.deliveries_for(ContentType.FLAC) == (Delivery.HLS,)
@@ -134,7 +134,8 @@ def _player(model_name: str, cast_type: str, manufacturer: str) -> ChromecastPla
         cast_type=cast_type,
         manufacturer=manufacturer,
     )
-    return ChromecastPlayer(MagicMock(domain="chromecast"), str(cast_info.uuid), cast_info)
+    provider = MagicMock(domain="chromecast", mass=mock_player_mass())
+    return ChromecastPlayer(provider, str(cast_info.uuid), cast_info)
 
 
 def _media_item(media: PlayerMedia, stream_url: str) -> dict[str, Any]:

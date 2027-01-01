@@ -44,7 +44,12 @@ from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import TaskManager
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 
 from .constants import (
     CONFIG_ENTRY_UGP_NOTE,
@@ -72,6 +77,13 @@ BASE_FEATURES = {
     PlayerFeature.PLAY_MEDIA,
     PlayerFeature.MULTI_DEVICE_DSP,
 }
+
+
+def is_eligible_member(player: Player) -> bool:
+    """Return whether a player can be added as a universal group member."""
+    if player.type in (PlayerType.GROUP, PlayerType.UNKNOWN, PlayerType.SOURCE):
+        return False
+    return not (player.own_protocol is not None and player.own_protocol.grouping_locked)
 
 
 class UniversalGroupPlayer(PlayerProtocol):
@@ -106,6 +118,10 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._starting = False
         # unregister callbacks of the stream routes, which exist while the group is attached
         self._route_unregisters: list[Callable[[], None]] = []
+        # the members as configured, which are only a preset when the group is dynamic
+        self._preset_members: list[str] = []
+        # who is in the group when it is dynamic, also the members that can not play right now
+        self._dynamic_members: list[str] = []
         self._set_attributes()
 
     @property
@@ -190,12 +206,16 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
-        static_members = cast("list[str]", self.config.get_value(CONF_GROUP_MEMBERS, []))
-        self._attr_static_group_members = static_members.copy()
+        preset_members = cast("list[str]", self.config.get_value(CONF_GROUP_MEMBERS, []))
+        self._attr_static_group_members = [] if self.is_dynamic else preset_members.copy()
+        if not self.is_active_session or preset_members != self._preset_members:
+            # a change of the configured members applies at the next start of a group that plays
+            self._dynamic_members = preset_members.copy()
+        self._preset_members = preset_members.copy()
         if not self.is_active_session:
-            # only realign members to the configured static set when the group
+            # only realign members to the configured set when the group
             # is dormant — otherwise we would lose any dynamic adds mid-session.
-            self._attr_group_members = static_members.copy()
+            self._attr_group_members = preset_members.copy()
 
     @cached_property
     def is_dynamic(self) -> bool:
@@ -204,6 +224,8 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""
+        # keep saved player ids so the UI can show their names and let users remove them
+        saved_ids = set(cast("list[str]", self.config.get_value(CONF_GROUP_MEMBERS, []) or []))
         return [
             # add universal group specific entries
             CONFIG_ENTRY_UGP_NOTE,
@@ -216,7 +238,7 @@ class UniversalGroupPlayer(PlayerProtocol):
                 options=[
                     ConfigValueOption(x.player_id, title=x.name)
                     for x in self.mass.players.all_players(True, False)
-                    if x.type not in (PlayerType.GROUP, PlayerType.UNKNOWN, PlayerType.SOURCE)
+                    if x.player_id in saved_ids or is_eligible_member(x)
                 ],
             ),
             ConfigEntry(
@@ -276,6 +298,10 @@ class UniversalGroupPlayer(PlayerProtocol):
         prev_power = self._attr_powered
         self._attr_powered = powered
 
+        # a configured member that left is back once the group is switched off and on. It is
+        # listed from the switch off on: a power on of the group first switches on the members
+        # it lists that are off at their power control
+        self._dynamic_members = list(dict.fromkeys((*self._preset_members, *self._dynamic_members)))
         if powered:
             await self._capture_members()
         elif prev_power:
@@ -293,8 +319,8 @@ class UniversalGroupPlayer(PlayerProtocol):
                             await self.mass.players._handle_cmd_power(member.player_id, False)
 
         if not powered:
-            # reset the original group members when powered off
-            self._attr_group_members = self._attr_static_group_members.copy()
+            # list all members again when powered off
+            self._attr_group_members = self._all_member_ids.copy()
         self.update_state()
 
     async def play_media(self, media: PlayerMedia) -> None:
@@ -313,7 +339,7 @@ class UniversalGroupPlayer(PlayerProtocol):
                 translation_args=[self.display_name],
             )
         # form on play: cancel any pending idle-grace release, then capture the
-        # configured members and free them of any conflicting prior allegiance.
+        # members and free them of any conflicting prior allegiance.
         self._cancel_idle_grace_timer()
         await self._capture_members()
 
@@ -337,6 +363,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             queue_id=media.source_id,
             session_id=get_media_session_id(media),
             pacing=pacing_profile(media.media_type),
+            announcement=media.media_type == MediaType.ANNOUNCEMENT,
         )
 
         # set the state optimistically
@@ -392,17 +419,18 @@ class UniversalGroupPlayer(PlayerProtocol):
         :param media: The media a member was asked to play.
         :param pcm_format: The PCM format the member wants the audio in.
         :return: The audio, or None for other media, such as the queue of the group itself.
-        :raises AudioError: If the stream of the group has ended.
+        :raises AudioError: If the stream of the group has no more audio for the member.
         """
         if not media.uri or f"/ugp/{self.protocol_id}." not in media.uri:
             return None
-        if not self.stream or self.stream.done:
+        player_id = dict(parse_qsl(urlparse(media.uri).query)).get("player_id")
+        if not self.stream or not self.stream.has_audio_for(player_id):
             raise AudioError(f"There is no active stream for {self.display_name}")
-        member = self._member_name(dict(parse_qsl(urlparse(media.uri).query)).get("player_id"))
+        member = self._member_name(player_id)
         if self.stream.base_pcm_format == pcm_format:
             # no conversion needed
-            return self.stream.subscribe_raw(member)
-        return self.stream.get_stream(output_format=pcm_format, member=member)
+            return self.stream.subscribe_raw(member, player_id)
+        return self.stream.get_stream(output_format=pcm_format, member=member, player_id=player_id)
 
     def get_shared_stream_url(self, media: PlayerMedia, protocol: PlayerProtocol) -> str | None:
         """
@@ -438,16 +466,18 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     def leave_shared_stream(self, media: PlayerMedia) -> None:
         """
-        Play on without the member this group handed this media, until the group plays anew.
+        Play on without the member this group handed this media.
 
-        Nothing is sent to the member. Media of another stream than the one the group plays
-        now changes nothing.
+        It has left a dynamic group. A fixed group takes it back once it plays anew. Nothing
+        is sent to the member. Media of another stream than the one the group plays now
+        changes nothing.
 
         :param media: The media a member was asked to play.
         """
         if (member_id := self._shared_stream_member(media)) is None:
             return
         self._attr_group_members.remove(member_id)
+        self._dynamic_members = [x for x in self._dynamic_members if x != member_id]
         # publishing the member list frees the member and leaves it out of the stream members
         self.update_state()
         if member := self.mass.players.get_player(member_id):
@@ -491,6 +521,8 @@ class UniversalGroupPlayer(PlayerProtocol):
                 # This is player is part of a syncgroup - ungroup it first
                 await self.mass.players._detach_member(child_player)
             self._attr_group_members.append(player_id)
+            if player_id not in self._dynamic_members:
+                self._dynamic_members.append(player_id)
             # let the newly added member join the stream if it's still live —
             # the `self.powered` gate that used to guard this is gone with the
             # session-lifecycle refactor (groups now have `_attr_powered=None`
@@ -512,9 +544,17 @@ class UniversalGroupPlayer(PlayerProtocol):
                 )
             self._attr_group_members.remove(player_id)
             child_player = self.mass.players.get_player(player_id)
+            # a member that drops off while the group holds it stays in the group, which plays
+            # on it again at a later start, once it is back
+            dropped_off = child_player not in self._playable_members() and (
+                self.is_active_session or self._attr_powered is True
+            )
+            if not dropped_off:
+                self._dynamic_members = [x for x in self._dynamic_members if x != player_id]
             # a member that can not be reached is only taken off the list
             if (
-                child_player is not None
+                self.stream is not None
+                and child_player is not None
                 and child_player.available
                 and child_player.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
             ):
@@ -665,15 +705,15 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     async def _capture_members(self) -> None:
         """
-        Resolve collisions and prepare the configured members for grouping.
+        Resolve collisions and prepare the members for grouping.
 
-        Rebuilds the effective member list from the configured static set,
+        Rebuilds the effective member list from the members that can play,
         powers on each member that has a power control, releases members
         that are currently captured by another group / sync session, and
         leaves the group ready for playback. Idempotent: safe to call on an
         already-prepared group.
         """
-        # rebuild the effective member list from the configured static set
+        # rebuild the effective member list, without the members that can not play right now
         self._attr_group_members = [member.player_id for member in self._playable_members()]
         # the members below are those the group player publishes, which may still lack one
         # the group let go of during its last play
@@ -695,6 +735,8 @@ class UniversalGroupPlayer(PlayerProtocol):
                     if (
                         PlayerFeature.SET_MEMBERS in other_group.supported_features
                         and member.player_id not in other_group.static_group_members
+                        # a group that would be left without members is stopped, and keeps them
+                        and not set(self._attr_group_members).issuperset(other_group.group_members)
                     ):
                         async with self.mass.players.wait_for_player_update(
                             member.player_id, timeout=5
@@ -724,11 +766,16 @@ class UniversalGroupPlayer(PlayerProtocol):
                 with suppress(PlayerUnavailableError):
                     await self.mass.players.cmd_power(member.player_id, True)
 
+    @property
+    def _all_member_ids(self) -> list[str]:
+        """Return the ids of all members of the group, also those that can not play right now."""
+        return self._dynamic_members if self.is_dynamic else self._attr_static_group_members
+
     def _playable_members(self) -> list[Player]:
-        """Return the configured members that can be played to right now."""
+        """Return the members that can be played to right now."""
         return [
             member
-            for member_id in self._attr_static_group_members
+            for member_id in self._all_member_ids
             if (member := self.mass.players.get_player(member_id))
             and member.available
             and not member.offline_by_power_control
@@ -818,9 +865,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         """Release the members once the group's stream is gone, unless Fake power pins them."""
         released_member_ids = self._attr_group_members
         if self._attr_powered is not True:
-            # snap group_members back to the configured static set so we don't
-            # keep stale dynamic adds around once the session has ended.
-            self._attr_group_members = self._attr_static_group_members.copy()
+            # list all members again, also those that were left out of the session
+            self._attr_group_members = self._all_member_ids.copy()
         # a member derives its active group from the session of this group, which no state
         # change of the group needs to tell it about
         for member_id in released_member_ids:
@@ -882,7 +928,9 @@ class UniversalGroupPlayer(PlayerProtocol):
 
         if not (ugp_player := self.provider.get_protocol(ugp_player_id)):
             raise web.HTTPNotFound(reason=f"Unknown UGP player: {ugp_player_id}")
-        if not self.stream or self.stream.done:
+        # the group lets go of its stream once no member plays the end of it any more
+        stream = self.stream
+        if not stream or not stream.has_audio_for(child_player_id):
             raise web.HTTPNotFound(body=f"There is no active UGP stream for {ugp_player_id}!")
 
         # ask the player that actually renders the audio
@@ -894,8 +942,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         output_format = await self.mass.streams.audio.get_output_format(
             output_format_str=output_format_str,
             player=output_protocol or self,
-            content_sample_rate=self.stream.base_pcm_format.sample_rate,
-            content_bit_depth=self.stream.base_pcm_format.bit_depth,
+            content_sample_rate=stream.base_pcm_format.sample_rate,
+            content_bit_depth=stream.base_pcm_format.bit_depth,
             media_type=MediaType.FLOW_STREAM,
         )
         headers = {
@@ -904,7 +952,10 @@ class UniversalGroupPlayer(PlayerProtocol):
             "Content-Type": get_mime_type(output_format.output_format_str),
         }
         resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        if output_protocol and output_protocol.requires_content_length:
+        if (
+            output_protocol
+            and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in output_protocol.playback_quirks
+        ):
             # some clients refuse to play unless they see a Content-Length header up front
             resp.content_length = 4294967296
         await resp.prepare(request)
@@ -924,24 +975,29 @@ class UniversalGroupPlayer(PlayerProtocol):
         if output_protocol:
             output_plan = self.mass.streams.audio.get_player_output_plan(
                 output_protocol.protocol_id,
-                self.stream.input_format,
+                stream.input_format,
                 output_format,
-                queue_id=self.stream.queue_id,
-                session_id=self.stream.session_id,
+                queue_id=stream.queue_id,
+                session_id=stream.session_id,
             )
 
-        # the stream runs at real time: a member that joins late, or a live source the group
-        # plays, has no audio ahead of it
+        # the stream may have no audio ahead of what plays: with a live source, or a member
+        # that reads at playback speed
         head_start = (
             output_protocol.live_stream_head_start(output_format.content_type)
             if output_protocol
             else 0
         )
-        async for chunk in self.stream.get_stream(
+        async for chunk in stream.get_stream(
             output_format,
             filter_params=output_plan.filter_params if output_plan else None,
             head_start_s=head_start,
             member=self._member_name(child_player_id),
+            player_id=child_player_id,
+            zero_wav_data_size=bool(
+                output_protocol
+                and PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in output_protocol.playback_quirks
+            ),
         ):
             try:
                 await resp.write(chunk)

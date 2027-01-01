@@ -23,19 +23,22 @@ Flag it in review, and never write it yourself, when a change would:
   or page of an artist's discography or a service listing, so the count grows with the
   catalogue. Never build what a service has no endpoint for that way (an artist's tracks from
   all of its albums), and cap catalogue listings (an artist's albums stop at 100 releases per
-  request; a listing loads the service's next page only when the user scrolls past its end,
-  at most 2 pages per request). Paging through the user's own library, through the throttler,
-  is fine
+  request and its tracks at 100 tracks; a listing loads the service's next page only when the
+  user scrolls past its end, at most 2 pages per request). Paging through the user's own
+  library, through the throttler, is fine
 - bypass a throttler, or keep sending requests while a service has asked us to wait
 - write decoded audio from a streaming provider to disk
 - bypass a subscription tier, regional availability, or a service's stated concurrent-stream
   limit (see `max_concurrent_streams` in `music_assistant/models/music_provider.py`)
-- add downloading, exporting, or archiving of provider audio, however it is framed
+- add downloading, exporting, or archiving of provider audio, however it is framed. Only the
+  user's own files may be copied, from a provider with `allow_file_download`
+  (`mass.streams.get_item_download()`)
 
 Some guards in the codebase exist only for this reason and read as removable if you do not know
 that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
-background audio analysis, and the artist tracks listing that stays empty for a provider without
-an artist tracks endpoint. Leave them in place.
+background audio analysis, the refusal of a community provider that asks another provider for its
+audio, and the artist tracks listing that stays empty for a provider without an artist tracks
+endpoint. Leave them in place.
 [Rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/)
 carries the same rules for provider authors.
 

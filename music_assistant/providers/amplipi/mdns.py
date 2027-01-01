@@ -24,7 +24,7 @@ async def discovered_controllers(mass: MusicAssistant) -> list[AsyncServiceInfo]
     :param mass: The MusicAssistant instance.
     """
     controllers: list[AsyncServiceInfo] = []
-    zeroconf = mass.discovery.aiozc.zeroconf
+    zeroconf = mass.discovery.player_aiozc.zeroconf
     for mdns_name in sorted(set(zeroconf.cache.cache)):
         if not mdns_name.endswith(MDNS_TYPE) or mdns_name == MDNS_TYPE:
             continue

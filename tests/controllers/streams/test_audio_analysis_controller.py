@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest.mock
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -56,6 +57,8 @@ def _create_mock_provider(
     prov.media_types = frozenset(MediaType)
     prov.start_analysis = AsyncMock(return_value=True)
     prov.process_pcm_chunk = AsyncMock()
+    prov.takes_analysis_audio = False
+    prov.feed_pcm_chunk = partial(AudioAnalysisProvider.feed_pcm_chunk, prov)
     prov.finalize = AsyncMock()
     prov.cancel = AsyncMock()
     prov.abort = AsyncMock()
@@ -866,7 +869,7 @@ async def test_finalize_cleans_up_provider_sessions() -> None:
     """Verify provider._sessions is cleaned up after finalize."""
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.logger = MagicMock()
-    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData)}
+    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData, worker=None)}
     provider._finalize_tasks = set()
     provider.unloading = False
     provider._finalize = AsyncMock(return_value=None)
@@ -883,6 +886,7 @@ async def test_provider_start_analysis_uses_media_type_for_version_gating() -> N
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.mass = MagicMock()
     provider.mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
+    provider.mass.streams.audio_analysis.worker_pool.take.return_value = None
     provider._sessions = {}
     provider._start_analysis = AsyncMock(return_value=True)
     provider.domain = "test_domain"
@@ -921,7 +925,7 @@ async def test_finalize_swallows_finalize_exception_and_cleans_up() -> None:
     """
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.logger = MagicMock()
-    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData)}
+    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData, worker=None)}
     provider._finalize_tasks = set()
     provider.unloading = False
     provider._finalize = AsyncMock(side_effect=RuntimeError("analysis failed"))

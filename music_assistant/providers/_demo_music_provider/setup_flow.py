@@ -17,6 +17,20 @@ The flow talks to the user through the ``SetupSession``:
   provider via ``self.get_setup_value(<key>)`` - NOT via ``get_config_entries``, which now
   only describes the (runtime) options of an already set-up instance.
 
+Every step needs a title and a description in the provider's ``strings.json``, so the user
+knows what to do: what to enter, where to find it, and what is optional. Markdown works, so
+use a numbered list and links when the user has to get a token or key somewhere first::
+
+    "setup_flow": {
+      "user": {
+        "title": "Connect your account",
+        "description": "Sign in with your account. You need a paid subscription."
+      }
+    }
+
+A label (and a description, where it helps) for each field goes under ``config_entries``.
+Mark a field that few users need as ``advanced``.
+
 Refused/failed setup: raise ``AbortFlow(reason)`` to end the flow. To re-prompt, catch
 ``SetupFlowError`` from ``finish()`` and pass it to ``session.form(..., errors={"base": err})``.
 Pass the exception itself, not its message or translation key, so its translation arguments

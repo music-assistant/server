@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from music_assistant_models.enums import PlayerFeature, PlayerType, ProtocolRole
 
+from music_assistant.controllers.ai import AIController
 from music_assistant.controllers.config.controller import ConfigController
 from music_assistant.controllers.config.troubleshoot import ai
 from music_assistant.controllers.diagnostics import DiagnosticsController
@@ -53,6 +54,7 @@ def use_ai_engine(
     )
     engine = AIEngine(id="ai_task.test", name="AI Task", provider=provider)
     monkeypatch.setattr(ai, "get_default_engine", AsyncMock(return_value=engine))
+    mass.ai = AIController(mass)
     use_diagnostics(mass)
     return cast("AsyncMock", provider.ai_query)
 

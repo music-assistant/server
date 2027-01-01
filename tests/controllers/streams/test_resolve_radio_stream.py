@@ -256,6 +256,28 @@ class _FailingConnCtx:
 
 
 @pytest.mark.asyncio
+async def test_slow_station_gets_as_long_to_answer_as_when_it_plays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station that answers in time for playback is not given up on while it is resolved."""
+    radio = _radio_streams()
+    timeouts: list[aiohttp.ClientTimeout] = []
+
+    def _fake_connect(_url: str, *, timeout: aiohttp.ClientTimeout, **_kwargs: Any) -> _FakeConnCtx:
+        timeouts.append(timeout)
+        return _FakeConnCtx({"icy-metaint": "0"})
+
+    monkeypatch.setattr(radio, "_connect_radio_stream", _fake_connect)
+
+    url, _ = await radio.resolve_radio_stream("http://radio.example.com/stream")
+    with pytest.raises(InvalidDataError, match="Invalid icy-metaint"):
+        await anext(radio.get_icy_radio_stream(url, MagicMock()))
+
+    resolving, playing = timeouts
+    assert resolving.sock_read == playing.sock_read
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("error", "cached"),
     [

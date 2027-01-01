@@ -18,6 +18,7 @@ from .runtime import (
     UnsupportedPlatformError,
     verify_platform_supported,
 )
+from .setup_steps import ask_soloist_api_key, ask_soloist_terms
 
 __all__ = [
     "VOLUME_MODE_PLAYER_ONLY",
@@ -31,6 +32,8 @@ __all__ = [
     "SoloistClient",
     "SoloistError",
     "UnsupportedPlatformError",
+    "ask_soloist_api_key",
+    "ask_soloist_terms",
     "find_reusable_api_key",
     "verify_platform_supported",
     "write_audio_prefs",
