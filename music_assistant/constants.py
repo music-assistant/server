@@ -296,6 +296,7 @@ CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
+CONF_SMART_CROSSFADE_STYLE: Final[str] = "smart_crossfade_style"
 CONF_SOCKS_URL: Final[str] = "socks_url"
 CONF_USE_SSL: Final[str] = "use_ssl"
 CONF_VERIFY_SSL: Final[str] = "verify_ssl"
@@ -511,6 +512,15 @@ class PlaybackMethod(StrEnum):
     PLAYER_QUEUE = "player_queue"
     # the whole queue as one stream (flow mode)
     CONTINUOUS = "continuous"
+
+
+class SmartCrossfadeStyle(StrEnum):
+    """How smart crossfade mixes two tracks, the value of the smart crossfade style setting."""
+
+    # the transition that suits both tracks, planned from their analysis
+    AUTOMATIC = "automatic"
+    # the next track starts where the playing one winds down
+    RADIO = "radio"
 
 
 class IcyMetadata(StrEnum):

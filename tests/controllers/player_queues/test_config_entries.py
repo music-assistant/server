@@ -20,6 +20,7 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
@@ -275,6 +276,39 @@ def test_queue_config_smart_crossfade_with_analysis() -> None:
         opt for opt in queue_crossfade.options if opt.value == CrossfadeMode.SMART_CROSSFADE.value
     )
     assert smart.disabled is False
+
+
+@pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])
+def test_smart_crossfade_style_is_offered_where_the_analysis_is_used(per_queue: bool) -> None:
+    """Without analysis smart crossfade has one style only, so there is nothing to choose."""
+    build = queue_config_entries if per_queue else core_config_entries
+    assert CONF_SMART_CROSSFADE_STYLE not in _by_key(
+        build(_mass(similar_tracks=True, smart_fades=False))
+    )
+    entries = build(_mass(similar_tracks=True, smart_fades=True))
+    keys = [entry.key for entry in entries]
+    assert keys.index(CONF_SMART_CROSSFADE_STYLE) == keys.index(CONF_CROSSFADE_MODE) + 1
+
+    style = _by_key(entries)[CONF_SMART_CROSSFADE_STYLE]
+    options = [option.value for option in style.options]
+    if per_queue:
+        assert options == ["automatic", "radio", CONF_VALUE_GLOBAL]
+        assert style.default_value == CONF_VALUE_GLOBAL
+    else:
+        assert options == ["automatic", "radio"]
+        assert style.default_value == "automatic"
+    assert style.category == CATEGORY_CROSSFADE
+    # a new style is picked up at the next track, so the music plays on
+    assert style.requires_reload is False
+
+    mode = _by_key(entries)[CONF_CROSSFADE_MODE]
+    for value, can_be_set in (
+        (CrossfadeMode.SMART_CROSSFADE.value, True),
+        (CrossfadeMode.STANDARD_CROSSFADE.value, False),
+        *([(CONF_VALUE_GLOBAL, True)] if per_queue else []),
+    ):
+        mode.value = value
+        assert style.dependency_met(entries) is can_be_set
 
 
 @pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])

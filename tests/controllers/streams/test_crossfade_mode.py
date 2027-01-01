@@ -16,7 +16,9 @@ from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
     CONF_PLAYER_QUEUES,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_GLOBAL,
+    SmartCrossfadeStyle,
 )
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.constants import CONF_BUFFER_SIZE, BufferSize
@@ -125,10 +127,48 @@ async def test_a_chosen_crossfade_mode_is_used_on_every_server(
     assert streams_controller.get_crossfade_mode(queue) == CrossfadeMode.DISABLED
 
 
-@pytest.mark.parametrize(("use_analysis", "held_back"), [(True, 45), (False, 25)])
+@pytest.mark.parametrize(
+    ("global_style", "queue_style", "planned"),
+    [
+        (None, None, True),
+        ("automatic", None, True),
+        ("radio", None, False),
+        ("radio", CONF_VALUE_GLOBAL, False),
+        ("radio", "automatic", True),
+        ("automatic", "radio", False),
+    ],
+)
+async def test_radio_style_plans_no_smart_fades(
+    monkeypatch: pytest.MonkeyPatch,
+    streams_controller: StreamsController,
+    global_style: str | None,
+    queue_style: str | None,
+    planned: bool,
+) -> None:
+    """A queue has a style of its own or follows the global one, and the mode is left as it is."""
+    queue = _server(monkeypatch, streams_controller, provider=True)
+    config = streams_controller.mass.config
+    if global_style:
+        config.set_raw_core_config_value(
+            CONF_PLAYER_QUEUES, CONF_SMART_CROSSFADE_STYLE, global_style
+        )
+    if queue_style:
+        config.set(
+            f"{CONF_PLAYER_QUEUES}/{QUEUE_ID}/values/{CONF_SMART_CROSSFADE_STYLE}", queue_style
+        )
+
+    assert streams_controller.plans_smart_fades(QUEUE_ID) is planned
+    assert streams_controller.get_crossfade_mode(queue) == SMART
+
+    # nothing is planned without the analysis, whatever was chosen before
+    monkeypatch.setattr(AudioAnalysisController, "smart_fades_provider_available", False)
+    assert streams_controller.plans_smart_fades(QUEUE_ID) is False
+
+
+@pytest.mark.parametrize(("planned", "held_back"), [(True, 45), (False, 25)])
 @pytest.mark.parametrize("flow", [True, False], ids=["flow stream", "item stream"])
-async def test_a_smart_fade_without_analysis_holds_back_less_of_a_track(
-    monkeypatch: pytest.MonkeyPatch, flow: bool, use_analysis: bool, held_back: int
+async def test_a_smart_fade_that_is_not_planned_holds_back_less_of_a_track(
+    monkeypatch: pytest.MonkeyPatch, flow: bool, planned: bool, held_back: int
 ) -> None:
     """Following the ending of a track takes less of its tail than planning a transition."""
     first, second = (
@@ -138,7 +178,7 @@ async def test_a_smart_fade_without_analysis_holds_back_less_of_a_track(
     audio, queue, mass = two_track_flow_audio(
         monkeypatch, next_item=second, load_next=[second, QueueEmpty], crossfade_mode=SMART
     )
-    mass.streams.smart_fades_use_analysis = use_analysis
+    mass.streams.plans_smart_fades.return_value = planned
     exhausted_at: dict[str, dict[str, int]] = {}
     if flow:
         _, _, exhausted_at = install_flow_item_streams(
@@ -151,12 +191,13 @@ async def test_a_smart_fade_without_analysis_holds_back_less_of_a_track(
         audio.select_pcm_format = AsyncMock(return_value=TEST_PCM_FORMAT)  # type: ignore[method-assign]
         mass.player_queues.index_by_id.return_value = 1
         install_item_streams(monkeypatch, audio)
-        stream = open_item_stream(audio, first, SMART)
+        stream = open_item_stream(audio, first, SMART, with_analysis=planned)
 
     await drain_flow_stream(stream)
 
     build = cast("AsyncMock", audio.smart_fades_mixer.build).await_args
     assert build is not None
+    assert build.kwargs["with_analysis"] is planned
     size = held_back * TEST_PCM_FORMAT.pcm_sample_size
     assert len(build.kwargs["fade_out_data"]) == size
     assert build.kwargs["fade_in_bytes_len"] == size
@@ -165,6 +206,37 @@ async def test_a_smart_fade_without_analysis_holds_back_less_of_a_track(
         assert size <= exhausted_at["item-1"]["item-2"] < size + TEST_PCM_FORMAT.pcm_sample_size
     else:
         await audio._crossfade_handover.pop(QUEUE_ID).close()
+
+
+@pytest.mark.parametrize(
+    ("planned", "held_back"), [((True, False), 45), ((False, True), 25)], ids=["radio", "automatic"]
+)
+async def test_a_flow_stream_fades_in_the_style_that_was_chosen_while_a_track_played(
+    monkeypatch: pytest.MonkeyPatch, planned: tuple[bool, bool], held_back: int
+) -> None:
+    """A new style makes the next fade, from the tail that was held back under the old one."""
+    first, second = (
+        flow_queue_item("item-1", "First", 120),
+        flow_queue_item("item-2", "Second", 120),
+    )
+    audio, queue, mass = two_track_flow_audio(
+        monkeypatch, next_item=second, load_next=[second, QueueEmpty], crossfade_mode=SMART
+    )
+    mass.streams.plans_smart_fades.side_effect = planned
+    install_flow_item_streams(monkeypatch, audio, {"item-1": 120, "item-2": 120})
+
+    emitted = await drain_flow_stream(
+        audio.get_queue_flow_stream(
+            cast("Any", queue), cast("Any", first), TEST_PCM_FORMAT, session_id="session-1"
+        )
+    )
+
+    build = cast("AsyncMock", audio.smart_fades_mixer.build).await_args
+    assert build is not None
+    assert build.kwargs["with_analysis"] is planned[1]
+    assert len(build.kwargs["fade_out_data"]) == held_back * TEST_PCM_FORMAT.pcm_sample_size
+    assert build.kwargs["fade_in_bytes_len"] == 25 * TEST_PCM_FORMAT.pcm_sample_size
+    assert len(emitted) == 240 * TEST_PCM_FORMAT.pcm_sample_size
 
 
 @pytest.mark.parametrize("rig", [UnlimitedProvider], indirect=True)
@@ -193,7 +265,7 @@ async def test_the_smallest_buffer_has_room_for_a_fade_in_a_flow_stream(
         item.duration = item.streamdetails.duration = 120
     install_mixer(rig, monkeypatch)
     rig.mass.streams.get_crossfade_mode.return_value = mode
-    rig.mass.streams.smart_fades_use_analysis = False
+    rig.mass.streams.plans_smart_fades.return_value = False
     settings = {CONF_BUFFER_SIZE: BufferSize.MINIMAL, CONF_CROSSFADE_DURATION: standard_duration}
     rig.mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default=None: (
         settings.get(key, default)
@@ -250,7 +322,7 @@ async def test_a_track_whose_source_failed_while_it_was_read_ahead_is_opened_aga
         item.duration = item.streamdetails.duration = 120
     install_mixer(rig, monkeypatch)
     rig.mass.streams.get_crossfade_mode.return_value = SMART
-    rig.mass.streams.smart_fades_use_analysis = False
+    rig.mass.streams.plans_smart_fades.return_value = False
     settings = {CONF_BUFFER_SIZE: BufferSize.MINIMAL}
     rig.mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default=None: (
         settings.get(key, default)
@@ -268,16 +340,23 @@ async def test_a_track_whose_source_failed_while_it_was_read_ahead_is_opened_aga
 
 
 @pytest.mark.parametrize(
-    ("provider", "held_back", "stretch"), [(True, 45, SMART_FADE_STRETCH), (False, 25, 0)]
+    ("provider", "style", "held_back", "stretch"),
+    [
+        (True, SmartCrossfadeStyle.AUTOMATIC, 45, SMART_FADE_STRETCH),
+        (True, SmartCrossfadeStyle.RADIO, 25, 0),
+        (False, SmartCrossfadeStyle.AUTOMATIC, 25, 0),
+    ],
 )
-async def test_a_mixed_file_counts_on_the_smart_fade_of_its_server(
-    provider: bool, held_back: int, stretch: int
+async def test_a_mixed_file_counts_on_the_smart_fade_of_its_queue(
+    provider: bool, style: SmartCrossfadeStyle, held_back: int, stretch: int
 ) -> None:
     """A file knows the tail its smart fade takes, and only a planned one makes it longer."""
     rig = CrossfadeQueueRig(
         make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16, crossfade_mode=SMART
     )
     rig.ctrl._audio_analysis = MagicMock(smart_fades_provider_available=provider)
+    config = cast("MagicMock", rig.mass.config)
+    config.get_effective_player_queue_config_value.return_value = style
     await rig.decode()
 
     resp, _ = await rig.fetch("a", method="HEAD")
@@ -287,3 +366,13 @@ async def test_a_mixed_file_counts_on_the_smart_fade_of_its_server(
     assert mix is not None
     # one second more, for a track that is shorter than it says
     assert mix._tail_ms == (TRACK_SECONDS - held_back - 1) * 1000
+
+    await rig.fetch("a", wanted=1)
+    # the file is made the way its length was declared, also when the style changes meanwhile
+    config.get_effective_player_queue_config_value.return_value = next(
+        other for other in SmartCrossfadeStyle if other != style
+    )
+    await rig.fetch("a", f"bytes={rig.offset(1.0)}-")
+
+    assert rig.mixes.await_args is not None
+    assert rig.mixes.await_args.kwargs["with_analysis"] is bool(stretch)

@@ -65,14 +65,15 @@ class SmartFadesMixer:
         pcm_format: AudioFormat,
         standard_crossfade_duration: int,
         mode: CrossfadeMode,
+        with_analysis: bool,
         fade_out_data: bytes,
         fade_in_bytes_len: int,
     ) -> SmartFade:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
 
-        A smart crossfade that can not be planned, or on a server where no analysis is used,
-        becomes an ending fade, and a standard crossfade when that can not be built either.
+        A smart crossfade that is not or can not be planned becomes an ending fade, and a
+        standard crossfade when that can not be built either.
 
         For the standard crossfade path (explicit mode or smart-crossfade fallback)
         the trailing silence in ``fade_out_data`` is measured so that ``timing_info``
@@ -84,6 +85,7 @@ class SmartFadesMixer:
         :param pcm_format: Audio format of both input buffers (and mix output).
         :param standard_crossfade_duration: Duration in seconds for standard crossfade.
         :param mode: Smart fades mode (SMART_CROSSFADE, STANDARD_CROSSFADE or VOICE_OVER).
+        :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
         :param fade_out_data: PCM buffer of the outgoing track's tail.
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
         """
@@ -102,7 +104,7 @@ class SmartFadesMixer:
         smart_fade: SmartFade | None = None
         fade_out_analysis: AudioAnalysisData | None = None
         if mode == CrossfadeMode.SMART_CROSSFADE:
-            if self.streams.smart_fades_use_analysis:
+            if with_analysis:
                 smart_fade, fade_out_analysis = await self._build_smart_crossfade(
                     fade_in_streamdetails=fade_in_streamdetails,
                     fade_out_streamdetails=fade_out_streamdetails,
@@ -110,6 +112,9 @@ class SmartFadesMixer:
                     fade_in_bytes_len=fade_in_bytes_len,
                     pcm_format=pcm_format,
                 )
+            elif self.streams.smart_fades_use_analysis:
+                # nothing is planned, but the next track still waits for the last sung word
+                fade_out_analysis = await self._load_analysis(fade_out_streamdetails)
             if smart_fade is None:
                 smart_fade = await self._build_ending_fade(
                     fade_in_streamdetails=fade_in_streamdetails,
@@ -378,17 +383,18 @@ class SmartFadesMixer:
         Rows are returned independently so a failed smart build can still use a
         valid outgoing row to protect vocals in the standard fallback.
         """
-        fade_out_analysis = await self.streams.audio_analysis.get_audio_analysis(
-            fade_out_streamdetails.item_id,
-            fade_out_streamdetails.provider,
+        return (
+            await self._load_analysis(fade_out_streamdetails),
+            await self._load_analysis(fade_in_streamdetails),
+        )
+
+    async def _load_analysis(self, streamdetails: StreamDetails) -> AudioAnalysisData | None:
+        """Load the analysis row of a track, if it has one."""
+        return await self.streams.audio_analysis.get_audio_analysis(
+            streamdetails.item_id,
+            streamdetails.provider,
             priority=(SMART_FADES_ANALYSIS_DOMAIN,),
         )
-        fade_in_analysis = await self.streams.audio_analysis.get_audio_analysis(
-            fade_in_streamdetails.item_id,
-            fade_in_streamdetails.provider,
-            priority=(SMART_FADES_ANALYSIS_DOMAIN,),
-        )
-        return fade_out_analysis, fade_in_analysis
 
     @staticmethod
     def _get_vocal_retention_bytes(

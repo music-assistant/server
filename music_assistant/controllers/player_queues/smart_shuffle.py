@@ -100,7 +100,7 @@ class SmartShuffle:
         queue_data = self.queues.queue_data(queue.queue_id)
         windows = self.windows()
         snapshot = await self.mass.music.recency.snapshot(windows, userid=queue_data.userid)
-        if queue.smart_fades_active and self.mass.streams.smart_fades_use_analysis:
+        if queue.smart_fades_active and self.mass.streams.plans_smart_fades(queue.queue_id):
             arranged = await _arrange_for_smart_fades(
                 self.mass, items, snapshot, windows, preceding_item=preceding_item
             )
@@ -217,7 +217,7 @@ class SmartShuffle:
             and not queue.is_dynamic
             and self.is_enabled(queue.queue_id)
             and queue.smart_fades_active
-            and self.mass.streams.smart_fades_use_analysis
+            and self.mass.streams.plans_smart_fades(queue.queue_id)
         )
 
 

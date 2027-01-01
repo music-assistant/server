@@ -75,6 +75,7 @@ def test_ready_incoming_buffer_keeps_smart_crossfade() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=SMART_CROSSFADE_DURATION,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.SMART_CROSSFADE
@@ -90,6 +91,7 @@ def test_a_partly_resident_incoming_buffer_keeps_the_full_window() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=SMART_CROSSFADE_DURATION,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.SMART_CROSSFADE
@@ -114,6 +116,7 @@ def test_unprepared_incoming_buffer_disables_crossfade(
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=SMART_CROSSFADE_DURATION,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED
@@ -129,6 +132,7 @@ def test_a_tail_below_the_minimum_disables_the_crossfade() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=MIN_CROSSFADE_DURATION - 0.5,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED

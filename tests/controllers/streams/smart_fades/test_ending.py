@@ -123,6 +123,7 @@ async def _build(
     outgoing: StreamDetails | None = None,
     incoming: StreamDetails | None = None,
     mode: CrossfadeMode = CrossfadeMode.SMART_CROSSFADE,
+    with_analysis: bool = True,
     pcm_format: AudioFormat = PCM,
 ) -> SmartFade:
     """Build the fade the mixer picks for a tail."""
@@ -132,6 +133,7 @@ async def _build(
         pcm_format=pcm_format,
         standard_crossfade_duration=8,
         mode=mode,
+        with_analysis=with_analysis,
         fade_out_data=tail,
         fade_in_bytes_len=len(tail),
     )
@@ -266,21 +268,34 @@ async def test_boundary_without_a_smart_plan_gets_the_ending_fade(
     assert isinstance(await _build(mixer, _audio(*HARD_STOP)), EndingFade)
 
 
-async def test_smart_fade_is_only_planned_where_the_analysis_is_used(
+@pytest.mark.parametrize(
+    ("use_analysis", "with_analysis", "expected", "looked_up"),
+    [
+        (True, True, SmartCrossFade, ["out", "in"]),
+        (True, False, EndingFade, ["out"]),
+        (False, False, EndingFade, []),
+    ],
+    ids=["automatic", "radio style", "no analysis on this server"],
+)
+async def test_a_smart_fade_that_is_not_to_be_planned_follows_the_ending(
     monkeypatch: pytest.MonkeyPatch,
+    use_analysis: bool,
+    with_analysis: bool,
+    expected: type[SmartFade],
+    looked_up: list[str],
 ) -> None:
-    """A server that does not use the analysis follows the ending, also with an analysis at hand."""
+    """Radio style and a server without analysis plan nothing, also with an analysis at hand."""
     monkeypatch.setattr(SmartCrossFade, "build", MagicMock())
     analysis = AudioAnalysisData(
         duration=TRACK_SECONDS, bpm=120.0, beats=np.arange(0, TRACK_SECONDS, 0.5).tolist()
     )
-    for use_analysis, expected in ((True, SmartCrossFade), (False, EndingFade)):
-        mixer = _mixer()
-        monkeypatch.setattr(mixer.streams, "smart_fades_use_analysis", use_analysis)
-        load = AsyncMock(return_value=(analysis, analysis))
-        monkeypatch.setattr(mixer, "_load_analyses", load)
-        assert isinstance(await _build(mixer, _audio(*HARD_STOP)), expected)
-        assert load.await_count == use_analysis
+    mixer = _mixer()
+    monkeypatch.setattr(mixer.streams, "smart_fades_use_analysis", use_analysis)
+    load = AsyncMock(return_value=analysis)
+    monkeypatch.setattr(mixer.streams.audio_analysis, "get_audio_analysis", load)
+    fade = await _build(mixer, _audio(*HARD_STOP), with_analysis=with_analysis)
+    assert isinstance(fade, expected)
+    assert [call.args[0] for call in load.await_args_list] == looked_up
 
 
 @pytest.mark.parametrize("source", ["item gain", "fixed gain", "running measurement", "unknown"])
@@ -319,10 +334,12 @@ async def test_loudness_is_not_used_for_surround_audio(
     assert find.call_args.args[2] is None
 
 
-async def test_next_track_waits_for_the_last_word() -> None:
+@pytest.mark.parametrize("with_analysis", [True, False], ids=["not plannable", "radio style"])
+async def test_next_track_waits_for_the_last_word(with_analysis: bool) -> None:
     """A last word that ends soon after the drop is not talked over."""
     tail = _audio(*RECORDED_FADE_OUT)
-    fade = await _build(_mixer(_analysis_with_vocals(22, (5, 13.5))), tail)
+    mixer = _mixer(_analysis_with_vocals(22, (5, 13.5)))
+    fade = await _build(mixer, tail, with_analysis=with_analysis)
     assert isinstance(fade, EndingFade)
     assert fade.start == pytest.approx(13.5, abs=0.2)
     assert fade.end == pytest.approx(16.25, abs=0.06)
