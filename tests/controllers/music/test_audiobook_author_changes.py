@@ -465,3 +465,21 @@ async def test_metadata_refresh_replaces_the_series(
 
     library_book = await mass.music.audiobooks.get_library_item(db_id)
     assert [x.title for x in library_book.metadata.collections or []] == expected
+
+
+@pytest.mark.parametrize("duplicate_series", [[], [MediaItemCollection(title="Austen")]])
+async def test_merging_a_duplicate_keeps_the_series(
+    mass: MusicAssistant, duplicate_series: list[MediaItemCollection]
+) -> None:
+    """The book that stays keeps its own series."""
+    book = _book()
+    book.metadata.collections = UniqueList([MediaItemCollection(title="Emma")])
+    duplicate = _book(instance_id=INSTANCE_B)
+    duplicate.name = "Emma (unabridged)"
+    duplicate.metadata.collections = UniqueList(duplicate_series)
+    db_book = await mass.music.audiobooks.add_item_to_library(book)
+    db_duplicate = await mass.music.audiobooks.add_item_to_library(duplicate)
+
+    merged = await mass.music.audiobooks.merge_library_items(db_book.item_id, db_duplicate.item_id)
+
+    assert merged.metadata.collections == book.metadata.collections

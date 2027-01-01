@@ -596,10 +596,11 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             metadata.images = update.metadata.images
         if not overwrite and update.metadata.collections is not None:
             # an empty list replaces them as well, to prevent stale collections;
-            # a metadata refresh passes the library item, with the collections to keep
+            # a metadata refresh passes the book itself, with the collections to keep
+            refreshed = update.provider == "library" and int(update.item_id) == db_id
             metadata.collections = (
                 update.metadata.collections
-                if sole_provider or update.provider == "library" or not stored_collections
+                if sole_provider or refreshed or not stored_collections
                 else stored_collections
             )
         cur_item.external_ids.update(update.external_ids)
