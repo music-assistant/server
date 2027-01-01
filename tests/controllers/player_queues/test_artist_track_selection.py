@@ -10,6 +10,7 @@ database); the unit tests at the bottom exercise the selection with mocked sourc
 
 from __future__ import annotations
 
+import random
 from functools import partial
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -209,10 +210,9 @@ def _fake_queues(selection: str) -> MagicMock:
     )
     fake.get_artist_order = MagicMock(return_value=ArtistOrder.SHUFFLED_TRACKS)
     fake._album_order_applies = MagicMock(return_value=False)
-    # the real resolution under the shuffled order
+    # the real resolution under the track order
     fake.resolve_artist_tracks = partial(MediaResolver.resolve_artist_tracks, fake)
-    fake._ranked_artist_tracks = partial(MediaResolver._ranked_artist_tracks, fake)
-    fake._shuffled_artist_tracks = partial(MediaResolver._shuffled_artist_tracks, fake)
+    fake._selected_artist_tracks = partial(MediaResolver._selected_artist_tracks, fake)
     return fake
 
 
@@ -259,3 +259,55 @@ async def test_library_tracks_keeps_a_library_artist_to_its_library_tracks() -> 
 
     assert result == []
     fake.mass.music.artists.top_tracks.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("selection", "in_library"),
+    [
+        ("top_tracks", True),
+        ("library_tracks", False),
+        ("prefer_library", True),
+        ("library_album_tracks", True),
+    ],
+    ids=["selected", "artist-outside-library", "no-library-tracks", "no-library-albums"],
+)
+async def test_top_tracks_play_in_rank_order(
+    selection: str, in_library: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Top tracks play in the order they are ranked, a song listed twice at its highest rank."""
+    monkeypatch.setattr(random, "shuffle", list.reverse)
+    fake = _fake_queues(selection)
+    if not in_library:
+        fake._resolve_library_artist = AsyncMock(return_value=None)
+    fake._library_artist_tracks = AsyncMock(return_value=[])
+    fake._library_album_tracks = AsyncMock(return_value=[])
+    lower_ranked_copy = _track_obj("First")
+    lower_ranked_copy.item_id = "First on a compilation"
+    fake.mass.music.artists.top_tracks = AsyncMock(
+        return_value=[
+            _track_obj("First"),
+            _track_obj("Second"),
+            lower_ranked_copy,
+            _track_obj("Third"),
+        ]
+    )
+
+    result = await MediaResolver.get_artist_tracks(cast("MediaResolver", fake), _artist_obj())
+
+    assert [track.item_id for track in result] == ["First", "Second", "Third"]
+
+
+@pytest.mark.parametrize("selection", ["library_tracks", "prefer_library", "library_album_tracks"])
+async def test_library_tracks_play_shuffled(
+    selection: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tracks from the library have no rank, so they play shuffled."""
+    monkeypatch.setattr(random, "shuffle", list.reverse)
+    fake = _fake_queues(selection)
+    tracks = [_track_obj(name) for name in ("A", "B", "C")]
+    fake._library_artist_tracks = AsyncMock(return_value=tracks)
+    fake._library_album_tracks = AsyncMock(return_value=tracks)
+
+    result = await MediaResolver.get_artist_tracks(cast("MediaResolver", fake), _artist_obj())
+
+    assert [track.name for track in result] == ["C", "B", "A"]
