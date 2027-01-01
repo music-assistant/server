@@ -423,7 +423,10 @@ async def test_marking_older_episodes_played(mass: MusicAssistant) -> None:
     assert not await mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY)
 
 
-async def test_undoing_marked_episodes_while_they_are_reported(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("one_by_one", [False, True])
+async def test_undoing_marked_episodes_while_they_are_reported(
+    mass: MusicAssistant, one_by_one: bool
+) -> None:
     """Episodes marked as unplayed stay so, also while their played report still runs."""
     provider = _StubPodcastProvider(_episodes(4))
     provider.played_reports_held = asyncio.Event()
@@ -440,13 +443,41 @@ async def test_undoing_marked_episodes_while_they_are_reported(mass: MusicAssist
         async with asyncio.timeout(5):
             while not provider.played:
                 await asyncio.sleep(0.01)
-        undo = asyncio.create_task(mass.music.mark_items_unplayed([*provider.episodes[1:]]))
+        older = provider.episodes[1:]
+        undo = asyncio.gather(
+            *(mass.music.mark_item_unplayed(episode) for episode in older)
+            if one_by_one
+            else [mass.music.mark_items_unplayed([*older])]
+        )
         # let it come as far as it can while the first report is held
         await asyncio.sleep(0.1)
         provider.played_reports_held.set()
         await undo
         await _reports_delivered(mass)
         assert not await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True)
+
+
+async def test_undoing_marked_episodes_before_they_are_reported(mass: MusicAssistant) -> None:
+    """A report that waits for a free slot leaves out the episodes that changed since."""
+    provider = _StubPodcastProvider(_episodes(4))
+    with (
+        _with_provider(mass, provider),
+        _as_user(USER_A),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=USER_A),
+        patch(
+            "music_assistant.controllers.music.controller.visible_playback_sources",
+            return_value=None,
+        ),
+    ):
+        with patch.object(mass.tasks, "_max_concurrent_tasks", 0):
+            await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+            await mass.music.mark_item_unplayed(provider.episodes[1])
+            await mass.music.mark_items_unplayed([provider.episodes[2]])
+        mass.tasks._start_pending_tasks()
+        await _reports_delivered(mass)
+        listed = await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True)
+    assert provider.played == [("ep3", False), ("ep2", False), ("ep1", True)]
+    assert _ids(listed) == ["ep1"]
 
 
 @pytest.mark.parametrize(

@@ -14,7 +14,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
@@ -2464,14 +2464,17 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 userid=user.user_id if user else None,
             )
 
-        # forward to provider(s) to sync resume state (e.g. for audiobooks)
-        await self._forward_play_report(
-            media_item,
-            user,
-            fully_played=False,
-            position=0,
-            provider_instance_id=provider_instance_id,
-        )
+        # forward to provider(s) to sync resume state (e.g. for audiobooks), after a running
+        # report of marked items, which could mark this one as played again. A provider's own
+        # report reaches no other one, so it has nothing to wait for
+        async with nullcontext() if provider_instance_id else self._marked_items_report_lock:
+            await self._forward_play_report(
+                media_item,
+                user,
+                fully_played=False,
+                position=0,
+                provider_instance_id=provider_instance_id,
+            )
 
     @api_command("music/track_by_name", required_scope=Scope.LIBRARY_READ)
     async def get_track_by_name(
@@ -4652,6 +4655,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             [media_item for _, media_item in resolved],
             user,
             fully_played=fully_played,
+            marked_at=timestamp,
             in_background=report_in_background,
         )
 
@@ -4661,6 +4665,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user: User | None,
         *,
         fully_played: bool,
+        marked_at: float,
         in_background: bool,
     ) -> None:
         """Report the marked items to their music sources, in one call per account."""
@@ -4683,9 +4688,27 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if not reports:
             return
 
+        async def _drop_outdated_reports() -> None:
+            # the user can change an item again before the task gets to run
+            match: dict[str, Any] = {"timestamp": marked_at, "fully_played": True}
+            if user:
+                match["userid"] = user.user_id
+            rows = await self.database.get_rows(DB_TABLE_MEDIA_PROGRESS, match, limit=0)
+            unchanged = {(row["provider"], row["item_id"]) for row in rows}
+            for music_prov, batch in list(reports.items()):
+                reports[music_prov] = [
+                    report
+                    for report in batch
+                    if (report.media_item.provider, report.media_item.item_id) in unchanged
+                ]
+                if not reports[music_prov]:
+                    del reports[music_prov]
+
         async def _report() -> None:
             # in order, so undoing a long report is not overtaken by the rest of it
             async with self._marked_items_report_lock:
+                if in_background:
+                    await _drop_outdated_reports()
                 with request_priority(RequestPriority.LOW):
                     results = await asyncio.gather(
                         *(

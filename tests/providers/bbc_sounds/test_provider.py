@@ -29,7 +29,11 @@ from auntie_sounds.models import PodcastEpisode as SoundsPodcastEpisode
 from auntie_sounds.playback import PlayStatus
 from auntie_sounds.schedule import catch_up_dates, schedule_dates
 from music_assistant_models.enums import MediaType, QueueOption
-from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    MusicAssistantError,
+    ProviderUnavailableError,
+)
 from music_assistant_models.media_items import (
     BrowseFolder,
     PodcastEpisode,
@@ -100,6 +104,30 @@ class TestOnPlayed:
         )
 
         _mock(provider.client.playback).update_episode_play_status.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("error", "raised"),
+        [
+            (exceptions.NetworkError("no connection"), ProviderUnavailableError),
+            (exceptions.NotFoundError("no episode"), MediaNotFoundError),
+        ],
+    )
+    async def test_a_failure_is_only_raised_when_the_episode_does_not_play(
+        self,
+        provider: BBCSoundsProvider,
+        cache_tasks: list[asyncio.Future[Any]],
+        error: exceptions.SoundsException,
+        raised: type[MusicAssistantError],
+    ) -> None:
+        """Test a failure reaches who marked the episode, and the next report while it plays."""
+        _mock(provider.client.content).get_vpid_from_pid.return_value = "vpid"
+        _mock(provider.client.playback).update_episode_play_status.side_effect = error
+
+        await provider.on_played(
+            MediaType.PODCAST_EPISODE, "pid", False, 120, Mock(), is_playing=True
+        )
+        with pytest.raises(raised):
+            await provider.on_played(MediaType.PODCAST_EPISODE, "pid", True, 120, Mock())
 
 
 class TestStationBrowsing:
