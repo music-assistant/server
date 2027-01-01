@@ -462,7 +462,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         provider_instance_id_or_domain: str,
     ) -> list[Playlist]:
         """
-        Return up to 100 public playlists created by an artist on a music source.
+        Return up to 100 playlists a music source lists for an artist.
 
         :param item_id: The artist's ID on the selected provider.
         :param provider_instance_id_or_domain: The selected music source.
