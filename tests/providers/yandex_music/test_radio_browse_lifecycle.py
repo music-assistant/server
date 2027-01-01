@@ -34,6 +34,13 @@ def attach_real_cache(provider: YandexMusicProvider) -> CacheController:
     return cache
 
 
+async def finish_background_tasks(provider: YandexMusicProvider) -> None:
+    """Wait until the tasks the provider started in the background have finished."""
+    # gathering only finished tasks does not suspend, so the loop would never untrack them
+    while pending := [t for t in provider.mass._tracked_tasks.values() if not t.done()]:
+        await asyncio.gather(*pending)
+
+
 @pytest.fixture
 def radio_provider() -> tuple[YandexMusicProvider, ClientAsync]:
     """Use real routing, session state and library parsing with an offline transport."""
@@ -374,8 +381,7 @@ async def test_playlist_ui_cache_and_live_playback(
     assert not any(
         "/new" in call.args[0] or "/feedback" in call.args[0] for call in post.await_args_list
     )
-    while tasks := list(provider.mass._tracked_tasks.values()):
-        await asyncio.gather(*tasks)
+    await finish_background_tasks(provider)
 
 
 @pytest.mark.parametrize("cached_empty_page", [False, True])
@@ -447,8 +453,7 @@ async def test_my_wave_playlist_restarts_on_page_zero_only(
     assert len(feedback) == 2
     assert "fresh/feedback" in feedback[0].args[0]
     assert "fresh-again/feedback" in feedback[1].args[0]
-    while tasks := list(provider.mass._tracked_tasks.values()):
-        await asyncio.gather(*tasks)
+    await finish_background_tasks(provider)
 
 
 async def test_my_wave_playlist_later_page_continues_active_session(

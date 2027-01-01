@@ -336,7 +336,7 @@ async def test_a_failed_test_is_shown_and_can_be_left_out(
         {"base": translation_key} if translation_key else {}
     )
     auth = mass.webserver.auth
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
     assert not auth._sign_in_tests
     step = await _submit(mass, step, test_sign_in=False)
     assert step.type is FlowStepType.FINISH, step

@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 145
+API_SCHEMA_VERSION: Final[int] = 150
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -151,6 +151,7 @@ CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
 CONF_DSP_GAINS_MIGRATED: Final[str] = "dsp_gains_migrated"
 CONF_DSP_LIMITER_MIGRATED: Final[str] = "dsp_limiter_migrated"
+CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: Final[str] = "missing_metadata_scan_hourly_migrated"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
@@ -195,8 +196,8 @@ CONF_STEREO_SOURCES: Final[str] = "stereo_sources"
 STEREO_SOURCES_FRONT_SPEAKERS: Final[str] = "front_speakers"
 STEREO_SOURCES_ALL_SPEAKERS: Final[str] = "all_speakers"
 STEREO_SOURCES_UPMIX: Final[str] = "upmix"
-# The formats of local files a player gets untouched, by OriginalFormat.format_id.
-CONF_PLAY_ORIGINAL_FORMATS: Final[str] = "play_original_formats"
+# The formats of local files that are passed through to a player, by PassthroughFormat.format_id.
+CONF_PASSTHROUGH_FORMATS: Final[str] = "passthrough_formats"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
@@ -295,17 +296,17 @@ CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
+CONF_SMART_CROSSFADE_STYLE: Final[str] = "smart_crossfade_style"
 CONF_SOCKS_URL: Final[str] = "socks_url"
 CONF_USE_SSL: Final[str] = "use_ssl"
 CONF_VERIFY_SSL: Final[str] = "verify_ssl"
 CONF_SSL_FINGERPRINT: Final[str] = "ssl_fingerprint"
-CONF_ZEROCONF_INTERFACES: Final[str] = "zeroconf_interfaces"
 CONF_ENABLED: Final[str] = "enabled"
 CONF_PROTOCOL_KEY_SPLITTER: Final[str] = "||protocol||"
 CONF_PROTOCOL_CATEGORY_PREFIX: Final[str] = "protocol"
 CONF_PLUGIN_KEY_SPLITTER: Final[str] = "||plugin||"
 CONF_DEFAULT_PROVIDERS_SETUP: Final[str] = "default_providers_setup"
-CONF_BACKGROUND_SCAN_CONCURRENCY: Final[str] = "background_scan_concurrency"
+CONF_ANALYSIS_SPEED: Final[str] = "analysis_speed"
 CONF_TAKE_OVER_PLAYBACK: Final[str] = "take_over_playback"
 
 # Tri-state option VALUES for per-queue settings that can follow the global (queue controller)
@@ -319,11 +320,12 @@ CONF_VALUE_DISABLED: Final[str] = "disabled"
 # set (e.g. streams publish_ip / webserver base_url resolve to the server's primary IP at
 # startup), keeping the config entry defaults static/deterministic.
 CONF_VALUE_AUTO: Final[str] = "auto"
+# bind_ip of the streams controller: every network, those of containers, VMs and VPNs included
+CONF_VALUE_ALL_NETWORKS: Final[str] = "all"
 
 
 def _default_background_scan_concurrency() -> int:
-    # Slow and steady by default: at most 2 tracks at once even on big machines. Users who
-    # want faster overnight scans can raise it (up to 16) at the cost of more CPU at night.
+    # At most 2 tracks at once even on big machines; only the Fast analysis speed goes higher.
     cpu_count = os.process_cpu_count() or os.cpu_count() or 4
     if cpu_count >= 4:
         return 2
@@ -338,6 +340,7 @@ DEFAULT_BACKGROUND_SCAN_CONCURRENCY: Final[int] = _default_background_scan_concu
 # common db tables
 DB_TABLE_MEDIA_PROGRESS: Final[str] = "media_progress"
 DB_TABLE_PLAY_HISTORY: Final[str] = "play_history"
+DB_TABLE_LISTENING_SESSIONS: Final[str] = "listening_sessions"
 DB_TABLE_LEGACY_PLAYLOG: Final[str] = "playlog"
 DB_TABLE_ARTISTS: Final[str] = "artists"
 DB_TABLE_ALBUMS: Final[str] = "albums"
@@ -509,6 +512,15 @@ class PlaybackMethod(StrEnum):
     PLAYER_QUEUE = "player_queue"
     # the whole queue as one stream (flow mode)
     CONTINUOUS = "continuous"
+
+
+class SmartCrossfadeStyle(StrEnum):
+    """How smart crossfade mixes two tracks, the value of the smart crossfade style setting."""
+
+    # the transition that suits both tracks, planned from their analysis
+    AUTOMATIC = "automatic"
+    # the next track starts where the playing one winds down
+    RADIO = "radio"
 
 
 class IcyMetadata(StrEnum):
@@ -691,6 +703,14 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
 )
 
 
+class AnalysisSpeed(StrEnum):
+    """How fast the background scan of the audio analysis works."""
+
+    SLOW = "slow"
+    BALANCED = "balanced"
+    FAST = "fast"
+
+
 class PlaybackQuality(StrEnum):
     """The quality level a player is streamed in, the value of the playback quality setting."""
 
@@ -869,17 +889,6 @@ CONF_ENTRY_LIBRARY_SYNC_ARTISTS = ConfigEntry(
 )
 
 
-CONF_ENTRY_ZEROCONF_INTERFACES = ConfigEntry(
-    key=CONF_ZEROCONF_INTERFACES,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption("default"),
-        ConfigValueOption("all"),
-    ],
-    default_value="default",
-    advanced=True,
-    requires_reload=False,
-)
 CONF_ENTRY_LIBRARY_SYNC_ALBUMS = ConfigEntry(
     key="library_sync_albums",
     type=ConfigEntryType.BOOLEAN,

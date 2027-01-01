@@ -161,7 +161,15 @@ class DLNAPlayer(PlayerProtocol):
         # file, and only plays an answer that is one
         if "np30" in f"{self.device.model_name} {self.device.name}".lower():
             quirks.add(PlaybackQuirk.REQUIRES_CONTENT_RANGE)
+        # gmrender-resurrect goes on into the next track of the play before
+        if "ivo clarysse" in manufacturer:
+            quirks.add(PlaybackQuirk.KEEPS_OLD_NEXT_TRACK)
         return quirks
+
+    @property
+    def applicable_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks that make a difference for the renderer, which a user can try."""
+        return super().applicable_playback_quirks | {PlaybackQuirk.KEEPS_OLD_NEXT_TRACK}
 
     @property
     def can_seek_in_file(self) -> bool:
@@ -382,9 +390,9 @@ class DLNAPlayer(PlayerProtocol):
                     await self.device.async_stop()
                 except UpnpError as err:
                     self.logger.debug("%s did not stop first: %s", self.display_name, err)
-            # a renderer keeps the next track it was handed, also after a stop, and would go on
-            # into that one when this media ends
-            await self._clear_next_media()
+            # not for every renderer: a HiFi Rose refuses it and then plays nothing
+            if PlaybackQuirk.KEEPS_OLD_NEXT_TRACK in self.playback_quirks:
+                await self._clear_next_media()
             url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
             serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
             media = self._with_title_to_show(media)

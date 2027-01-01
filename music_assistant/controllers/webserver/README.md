@@ -170,6 +170,9 @@ Manages individual WebSocket connections:
 - Built-in username/password provider
 - Account lookup and linking for a Home Assistant sign-in (the sign-in itself is the
   `hass_auth` provider)
+- The picture of a Home Assistant user: read once from the connected Home Assistant, in the
+  background, and kept in `avatar_url` as the data URL of a small JPEG, so it loads wherever Music
+  Assistant does. A picture the user already has stays; clearing it reads the current one again
 - Rate limiting implementation
 
 **Identities ([identities.py](identities.py)):**
@@ -190,6 +193,11 @@ Manages individual WebSocket connections:
   finding the user a passkey signs in
   (see [Passkeys](#passkeys))
 
+**Sign-ins of devices ([device_sign_in.py](device_sign_in.py)):**
+- `DeviceSignInManager`, which the authentication manager holds as `device_sign_ins`: the sign-ins
+  that devices started, the user who decides on one and the outcome for the device
+  (see [Signing In a Device](#signing-in-a-device))
+
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
@@ -203,11 +211,16 @@ Manages individual WebSocket connections:
 - PKCE S256 verification of client code verifiers
 
 **Audio websocket handshake ([helpers/ws_handshake.py](helpers/ws_handshake.py)):**
-- Login of the websocket routes a client streams audio to, live announcements and the
-  microphone of a room correction session, which are not part of the websocket API
+- Login of the websocket routes that are not part of the websocket API: live announcements and
+  the microphone of a room correction session, which a client streams audio to, and the
+  [visualizer](../streams/visualizer/README.md)
 - Ingress connections are signed in from the HA headers, others send an `auth` message with
   their token first, and the user needs the scope the route asks for
 - Reads the first messages with a timeout, and closes a rejected connection with the reason
+- A route that checks the access of its user only at the sign-in holds
+  `WebserverController.route_connection()` while the client is connected. That closes the
+  connection when the token is revoked, the user is disabled or gets another role, or the players
+  the user may use change. The visualizer does
 
 ## Authentication System
 
@@ -252,6 +265,15 @@ the `return_url` along with the credentials. Once these are verified, the addres
   address. Cancel returns to the `return_url` with `error=access_denied` and `error_description`.
   A page that can ask this is never shown in a frame
 - **Invalid**: the login is refused (HTTP 400) and no token is made
+
+A client that adds a PKCE `code_challenge` with `code_challenge_method=S256` to the address of the
+page gets a [one-time code](#login-flow-redirect-sign-in-with-a-one-time-code) at its `return_url`
+instead of a token, whichever sign-in method the user picks. The page passes both on to
+`/auth/login` and `/auth/authorize`, which refuse any other challenge and one without a
+`return_url` (HTTP 400). The rules above decide about the address in the same way, but `redirect_to`
+then holds the code and the `state` of the sign-in, and the answer holds no `token` or `user`. While
+the server has no user yet, `/login` leads to the setup without the `return_url` of such a client,
+as the setup hands back a token.
 
 Without a `return_url` no client waits for the sign-in, so `/login` sends the browser on to the web
 app with its query kept: the web app has its own sign-in page and reads a join code itself.
@@ -301,9 +323,9 @@ app with its query kept: the web app has its own sign-in page and reads a join c
    from the `code` parameter
 8. **Failure**: The callback answers with [error.html](../../helpers/resources/error.html), which
    gives the reason and a way back: to the sign-in page (`/login`) with the same `return_url` when
-   the sign-in was started there (its `return_url` is then the callback of a client), else to the
-   `return_url`, or to the start page of the server when the sign-in is not known (any more) or
-   has no valid `return_url`
+   the sign-in was started there without a `code_challenge` (its `return_url` is then the callback
+   of a client), else to the `return_url`, or to the start page of the server when the sign-in is
+   not known (any more) or has no valid `return_url`
 
 ### Login Flow (redirect sign-in with a one-time code)
 
@@ -315,7 +337,10 @@ identity provider.
 
 1. **Start**: The client calls `auth/authorization_url` with a `return_url`, a `code_challenge` and
    `code_challenge_method: "S256"`, and keeps the `state` of the answer with its code verifier. The
-   return URL is required, as that is where the code goes
+   return URL is required, as that is where the code goes. A client can also open the
+   [sign-in page of the server](#login-flow-standard) with the same `return_url` and challenge; it
+   learns the `state` when the browser returns. With a password there is no callback: the server
+   verified the user itself, so the code holds that user
 2. **Callback**: `/auth/callback` lets the provider verify who signed in and keeps that identity
    with the sign-in under a one-time code (`AuthorizationCodeStore`). No user is looked up, created
    or linked and no token is made. The browser goes to the `return_url` with `code` and `state`
@@ -335,7 +360,9 @@ identity provider.
    is not throttled uses the code up. An unknown or expired code, another state and a wrong
    verifier all fail with `sign_in_expired`. The provider then resolves the user of the identity,
    so an account is found, linked or created only for the client that started the sign-in. The
-   answer and the throttling are those of the remote app below
+   answer and the throttling are those of the remote app below. Code inside the server that started
+   the sign-in calls `redeem_sign_in_code` instead, which returns the user and makes no token. The
+   [MCP server](../../providers/mcp_server/README.md) signs in the users of its OAuth clients this way
 
 The server adds its parameters to the query of the `return_url` as it was given, so a client
 keeps `code`, `state` and `error` out of it. A client that sends no challenge gets the token as
@@ -354,17 +381,20 @@ a URL on this path.
    `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
    `auth/providers`, because the user's browser must reach it from anywhere. For Home Assistant
    that is when it reports an external or Home Assistant Cloud URL, or the configured `hass` URL
-   is public; for an OpenID Connect provider when its issuer is on a public address
+   is public; for an OpenID Connect provider when its issuer is on a public address. A
+   [passkey](#passkeys) has rules of its own and a page of the remote app in the place of the
+   identity provider
 2. **Authorize**: The callback is `https://app.music-assistant.io/auth/callback/`. For Home
    Assistant the `client_id` is `https://app.music-assistant.io`
 3. **Callback page**: The identity provider redirects to that page, which hands `code` and
    `state` to the app window or, for an `n.` state (a `musicassistant://` return URL), to the
-   mobile app
+   mobile app. The page for a passkey returns to the mobile app itself
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
    connection. The server takes the pending sign-in (single use), checks the verifier against the
    challenge, exchanges the code with the identity provider using its own PKCE verifier,
    resolves the user like the regular flow (creating users and refusing disabled ones included) and
-   answers like `auth/login`. Failed exchanges are throttled per connection
+   answers like `auth/login`. For a passkey it verifies the code itself. Failed exchanges are
+   throttled per connection
 
 A client that sends no challenge keeps the regular flow, including the External URL callback
 over Remote Access.
@@ -519,8 +549,9 @@ disabled or unlinked, or the External URL that its passkey works on changed, pas
 every user, and the log says so once. As soon as it holds again, they no longer do. This is
 evaluated when a sign-in or a client asks.
 
-The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
-and Ingress work as always, and a password can still be set and changed.
+The policy is about signing in with a password only. Sessions and tokens stay valid, join codes,
+Ingress and [the sign-in of a device](#signing-in-a-device) work as always, and a password can still
+be set and changed.
 
 `auth/policy` returns the stored policy and whether passwords can be switched off, or, while they
 are, whether that is in force (`can_disable_password_login`, `users.read` scope).
@@ -594,8 +625,8 @@ challenge in the options is used as it is.
 has a passkey for the RP ID of the connection. A client on a page of the host in `passkey_rp_id` can
 use the two commands above. Any other client on a direct connection starts the method like a
 redirect method, for which it has `requires_redirect: true`. Over Remote Access that is `false`, as
-the address of the remote app has no page of this server. The method can not open by itself, and
-`auth/providers` does not list it.
+the address of the remote app has no page of this server; the mobile app starts it there as described
+below. The method can not open by itself, and `auth/providers` does not list it.
 
 **The passkey page.** A client that is not on the host of the External URL, such as a browser on the
 local address or an app, signs in with a passkey through the redirect sign-in.
@@ -603,7 +634,7 @@ local address or an app, signs in with a passkey through the redirect sign-in.
 sign-in and returns the URL of `/auth/passkey` on the External URL, with its state
 ([passkey_sign_in.html](../../helpers/resources/passkey_sign_in.html)). It is refused like a
 provider that is not there when passkeys do not work on the External URL, over any other connection
-than a direct one, for purpose `link` and for `redirect_target: "app"`.
+than a direct one and for purpose `link`. The page only opens for a sign-in that returns to the server.
 
 The page gets its options from `auth/passkey/login/options` and posts the answer of the browser with
 the state in the address. The server verifies it as `auth/passkey/login/verify` does, but throttles failed tries per
@@ -616,6 +647,24 @@ so does Cancel, which opens `/auth/callback` with the error of a cancelled sign-
 address than the External URL the page names the right one and links to it. It holds nothing about
 any user and is never shown in a frame.
 
+**The page of the remote app.** Over Remote Access the mobile app signs in with a passkey through a
+page of the remote app, as the [remote app flow](#login-flow-remote-app) with `redirect_target:
+"app"`. It is refused for purpose `link` and for any other `return_url` than
+`musicassistant://auth/callback`. The server starts the challenge together with the pending sign-in,
+which keeps its `challenge_id`, and returns
+
+    https://app.music-assistant.io/auth/passkey/#state=<state>&challenge=<challenge>&remote_id=<Remote ID>
+
+The values are in the fragment, so the host of the page never receives them. The page works out the
+challenge to sign from the last two, as described above, so the answer counts for the server with
+that Remote ID only. It returns to the app with the `state`, the `remote_id` and as `code` the answer
+of the browser: the credential ID, client data, authenticator data, signature and user handle, each
+in base64url and joined by dots. The app compares the Remote ID with that of its connection and calls
+`auth/exchange`. The server checks the verifier of the app first and then the answer, against the
+challenge of that pending sign-in, by the rules for signing in above. A refused passkey ends the
+sign-in, and an answer after the 5 minutes of the challenge is refused too, although the sign-in is
+pending for 10.
+
 **Managing them.** `auth/passkey/list` and `auth/passkey/delete` work on the own passkeys, or on
 those of another user with the `users.read` and `users.manage` scope. `auth/passkey/rename` is for
 the own passkeys only. A passkey is listed as `usable` while its RP ID is one of this server: the
@@ -627,6 +676,53 @@ passkeys, deleting the user removes them. A user who becomes a guest or service 
 as well, like its linked identities. An added or removed passkey sends
 `AUTH_SIGNIN_METHODS_UPDATED`, as it can change the methods on the login page and what the
 sign-in policy allows.
+
+### Signing In a Device
+
+A device on which typing is hard, such as a TV, signs in without a password: it shows a code, and a
+user who is signed in on another device approves it there. The flow has the shape of the OAuth
+device authorization grant (RFC 8628), with the server as the one that hands out the codes and with
+its own API commands.
+
+1. **Start**: The device calls `auth/device/start` with its name, without being signed in. It gets a
+   `device_code`, a secret that it keeps to itself, and a `user_code` of 8 characters to show, with
+   the `verification_url` for a QR code
+2. **Approve**: The user opens the link, or types the code in the web app. `auth/device/get` returns
+   what the user decides on: the code and the name of the device. Then the client calls
+   `auth/device/approve` or `auth/device/deny`
+3. **Poll**: Meanwhile the device calls `auth/device/poll` with its `device_code`, every `interval`
+   seconds. Once the user approved, the answer is that of `auth/login`
+
+**The link.** It opens the web app with the code in the query (`user_code`), on the address that a
+join link for guests has too: the External URL, else the remote app with the Remote ID while Remote
+Access is enabled, else the internal URL, which only works on the local network
+(`build_web_app_url` in [guest_access.py](../../helpers/guest_access.py)).
+
+**The life of a sign-in.** It is kept in memory only, for 10 minutes, and at most 100 are open at
+once; a new one is refused with `rate_limited` meanwhile. A restart of the server ends them all. A
+user decides once: from then on the code no longer works for any user. The device gets the outcome
+once, and the sign-in is gone:
+
+| `status` | Meaning |
+|---|---|
+| `pending` | The user has not decided yet |
+| `approved` | The device is signed in; the answer holds its token and the user |
+| `denied` | The user refused (`device_sign_in_denied`), or approved but may not sign in any more, like a user who was disabled meanwhile (`user_account_disabled`) |
+| `expired` | The time is up, the outcome was given already or the `device_code` is unknown (`sign_in_expired`) |
+
+**Who it signs in.** The device is signed in as the user who approved, with the role of that user.
+Its token is created when the device gets the outcome, is a short-lived one like that of any other
+sign-in, and carries the name of the device, so the user finds it back in the list of sessions.
+Guests and service accounts can not look up, approve or deny a sign-in, by the same rule as for
+passkeys and identities.
+
+**Wrong codes.** A user code that is wrong, expired or used already gets one and the same error
+(`device_sign_in_code_invalid`). Wrong user codes are throttled per user, whatever the connection,
+and a right one does not lift that. A user who has to wait gets `rate_limited`, which leaves the
+sign-in as it is.
+
+There is no setting for it. [The sign-in policy](#the-sign-in-policy) does not limit it, as the user
+who approves is signed in already.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -728,9 +824,10 @@ The gateway routes each incoming channel by its label:
   - `http_proxy`: proxied HTTP requests (album art and other assets)
 - **Registered routes**: `register_dynamic_route(..., webrtc_channel=<name>)` accepts both
   `<name>` and `ws:<name>:<unique id>`. Live announcements use `live_announcement`.
-  MilkDrop uses `ws:milkdrop_visualizer:<id>` so a player switch can open a new channel
-  while the old one closes. Only identical labels collide within a session. Each route
-  decides how many concurrent streams it allows.
+  A visualizer uses `ws:visualizer:<id>` so a player switch can open a new channel
+  while the old one closes (`milkdrop_visualizer` is another name of the same route, there
+  while the MilkDrop provider is loaded). Only identical labels collide within a session.
+  Each route decides how many concurrent streams it allows.
 
 The gateway looks up registered routes on the webserver each time a channel opens, so
 registrations survive gateway restarts. The API channel must be signed in first. The route
@@ -791,7 +888,7 @@ session on any chunk frame, so a client should only chunk what the channel could
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
 from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`, `ws:`
-channels `>= 134`. Bump
+channels `>= 134` and `visualizer` `>= 150`. Bump
 `API_SCHEMA_VERSION` ([constants.py](../../constants.py)) when adding a label and gate the
 client on the new value.
 
@@ -952,6 +1049,8 @@ connection, and its Sendspin connection with it.
   that belongs to the connection, for the user who asked for it, and not from a page in a frame of
   another origin. A sign-in follows the same rules, and over Remote Access its answer counts for the
   server with the Remote ID that the client connected to only
+- **Devices**: A device is signed in by a user who is signed in already. The code a user types does
+  not give the device its token: that takes the secret that only the device has
 - **Token expiration**: Short-lived (30 days sliding, 90 days max), guest (1 day) and long-lived (1 year) tokens supported
 
 ### Authorization
@@ -964,6 +1063,11 @@ connection, and its Sendspin connection with it.
   user may see is not set on the user: it follows from the owner and sharing on each source
   (`config/providers/set_access`)
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
+- **Tokens for one resource**: `create_token` can bind a token to the URL of one resource, which is
+  a signed claim of the token (`resource`). `authenticate_with_token` accepts it only when its
+  caller names that resource, so every other API and WebSocket refuses it. It is accepted by its
+  claims only, never by its hash as a legacy token is. The OAuth sign-in of the
+  [MCP server](../../providers/mcp_server/README.md) makes these
 
 ### Network Security
 
@@ -1144,6 +1248,7 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── identities.py                       # External identities of users and the user they sign in
+├── device_sign_in.py                   # Sign-ins of devices that a user approves elsewhere
 ├── passkeys.py                         # Passkeys of users and the browser prompts that add and use them
 ├── sign_in_policy.py                   # Who may use a password and which sign-in opens by itself
 ├── websocket_client.py                 # WebSocket client handler
@@ -1156,7 +1261,7 @@ webserver/
 │   ├── auth_providers.py               # Authentication providers
 │   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification
 │   ├── ssl.py                          # SSL certificate helpers
-│   └── ws_handshake.py                 # Login of the websocket routes that take audio
+│   └── ws_handshake.py                 # Login of the websocket routes for audio and the visualizer
 └── remote_access/
     ├── __init__.py                     # Remote access manager
     └── gateway.py                      # WebRTC gateway implementation

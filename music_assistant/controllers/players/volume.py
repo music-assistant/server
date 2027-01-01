@@ -655,6 +655,7 @@ class VolumeMixin(_PlayerControllerBase):
         """Return whether a volume command glides to its level on a player right now."""
         return (
             protocol.supports_feature(PlayerFeature.SMOOTH_VOLUME)
+            and protocol.can_glide_volume
             and player.playback_state == PlaybackState.PLAYING
             and not player.volume_muted
             and bool(

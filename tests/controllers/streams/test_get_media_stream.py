@@ -2228,14 +2228,10 @@ async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.Monke
     """HLS radio is read at playback pace with a head start, and makes up a slow segment reload."""
     audio = _make_audio_controller()
 
-    async def _get_hls_substream(_url: str) -> SimpleNamespace:
-        return SimpleNamespace(path="http://test.invalid/media.m3u8")
+    async def _get_source(_url: str) -> tuple[str, int, float | None]:
+        return "http://test.invalid/media.m3u8", 4, 20.0
 
-    async def _get_start(_url: str) -> tuple[int, float | None]:
-        return 4, 20.0
-
-    monkeypatch.setattr(audio._radio, "get_hls_substream", _get_hls_substream)
-    monkeypatch.setattr(audio._radio, "get_hls_radio_start", _get_start)
+    monkeypatch.setattr(audio._radio, "get_hls_radio_source", _get_source)
     streamdetails = StreamDetails(
         provider="test_provider",
         item_id="station-1",

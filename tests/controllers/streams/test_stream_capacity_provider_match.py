@@ -136,6 +136,7 @@ def _mass(
         )
         set_music_source_access(mass, access)
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     mass.music.providers = list(providers.values())
     mass.music.tracks.match_provider = AsyncMock(return_value=[])
     mass.music.tracks.add_unclaimed_provider_mappings = AsyncMock()

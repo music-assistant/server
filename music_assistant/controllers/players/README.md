@@ -81,7 +81,8 @@ A `PlayerProtocol` ([player_protocol.py](../../models/player_protocol.py)) is th
 provider implements for one device: what the device reports (`_attr_*` values and the overridable
 properties) and the commands to it. It reports its `role` (see below), whether it only exists while
 connected (`session_only`) and, for a transport that rides on another protocol, the protocol it rides
-on (`underlying_protocol_id`). While it is attached, `protocol.player` is its player; its
+on (`underlying_protocol_id`) and the one whose playback quality settings decide what it is sent
+(`playback_quality_protocol_id`, itself by default). While it is attached, `protocol.player` is its player; its
 `update_state()` publishes through that player. Its config is its own record (`protocol.config`).
 
 A protocol has no published state of its own. Its provider finds its own protocol objects through
@@ -651,12 +652,19 @@ when that changed because of a single member, whether by a command or on the dev
 
 A protocol that applies a volume command the moment it arrives declares `SMOOTH_VOLUME`. A player
 with such a protocol among the ones that can control its volume gets the "Smooth volume
-transitions" setting (`smooth_volume`, off by default). With it on, a volume command of a user
-(a level, a step up or down, or the group volume for each member by its own setting) glides to its
-level while the player plays and is not muted: the protocol in control gets a level every 50 ms for
-half a second, evenly on the 0-100 scale ([volume_glide.py](volume_glide.py)). The first level goes
-out at once and the command returns then; a level is only sent when the whole number changes. A
-new command takes over from the level sent last, so a dragged slider is followed smoothly.
+transitions" setting (`smooth_volume`, off by default). When its own protocol is none of these, as
+on a Sonos that plays over AirPlay, the setting can only be used with the volume control set to
+"Follow protocol": the own protocol controls the volume otherwise. With it on, a volume command of
+a user (a level, a step up or down, or the group volume for each member by its own setting) glides
+to its level while the player plays and is not muted: the protocol in control gets a level every 50
+ms for half a second, evenly on the 0-100 scale ([volume_glide.py](volume_glide.py)). The first
+level goes out at once and the command returns then; a level is only sent when the whole number
+changes. A new command takes over from the level sent last, so a dragged slider is followed
+smoothly.
+
+A protocol that takes such a series of levels only some of the time declares the feature all the
+same, so the setting does not come and go, and tells in `can_glide_volume` whether it does right
+now. While it does not, the volume jumps.
 
 The player shows the level it glides to at once. While the protocol reports levels the glide sent,
 until 2 seconds after its last step, the player keeps showing that level; any other level, such as
@@ -991,10 +999,27 @@ group provider or a protocol that changes the group of its leader itself.
 
 A member joins the leader's own protocol only when the group needs no audio protocol, or when it
 has no output of the one the group needs: once one member needs an audio protocol (AirPlay,
-Sendspin, ...), every member that has it joins on it, whatever the order the members were asked
-in, and the leader's native members move onto it when the leader switches to it. A leader whose
-native grouping works beside that protocol keeps the members without it natively grouped; one whose
-native grouping only works on its own stream lets them go.
+Sendspin, ...), every member that has it joins on it, and the leader's native members move onto it
+when the leader switches to it. A leader whose native grouping works beside that protocol keeps the
+members without it natively grouped; one whose native grouping only works on its own stream lets
+them go.
+
+A group that forms (its leader has no other members and does not play) picks that protocol for all
+its members together, so the order they were asked in does not matter. Of the leader's outputs that
+every member needing an audio protocol can play on now, it takes the one that leaves the fewest
+other members out, then the one the leader prefers, else the one most of those members prefer, else
+the first by protocol priority. A leader that prefers its native output counts as preferring none,
+as that is also the default. A regroup at a fresh start forms the group again the same way, so a
+group left on another protocol moves to the output its leader prefers once every member has it.
+
+A group that has members or plays already, one whose members can all group natively with the leader,
+and one whose members share no output with the leader, places its members one at a time, those that
+can not group natively first. The protocol the group is on wins when a member can join it, whatever
+output that member prefers. A group on none takes the protocol of the first member placed on one:
+the output it prefers, else the leader's first output it shares. A member that can neither join the
+group's protocol nor group natively moves the group onto one it shares with the leader. On an idle
+leader a member without that one is left out; while the leader plays or is paused, the addition is
+refused when a member on the audio protocol it plays through can not follow.
 
 A plan stops at a step whose outcome decides what follows, and the change is planned again on a new
 snapshot from where it got to (`GroupProgress`). That is the admission of the members to add: it
@@ -1008,13 +1033,15 @@ group's protocol runs first, and a failure later in the join aborts the takeover
 - the members that left drop their output, and the leader's output moves to the protocol;
 - the leader's native members that moved onto the protocol are released from its own protocol,
   which stops when the leader hands its output over;
+- the members of the audio protocol an idle leader left, which joined the protocol in that same
+  join call when they have it, are released from the old protocol;
 - on a hand-over the protocol the leader rendered on before stops and lets its members go, the
   leader resumes when it played, and those members join it again;
 - the members of the leader's own protocol join last, those that leave it drop the audio
   protocol they played on as their output, and a dissolved leader stops;
 - a leader that plays nothing drops the output it kept for a group it no longer has.
 
-A regroup at a fresh start takes the members off the protocol none of them needs anymore and runs
+A regroup at a fresh start takes the members off a protocol the group would not form on now and runs
 the same join. The join reads the players again after each device call and takes its next decision
 on that read. What it decided or read before such a call is carried and not read again: the members
 per protocol, whether the leader played and what it rendered on before its output moved, the
@@ -1139,10 +1166,13 @@ A command holds the lock of the player it works on, and of no player it only pas
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
 - An announcement that a group plays as media holds, besides the lock of that group, the lock of each
-  other group or sync leader that its members play with (`get_playback_locks`), from before the clip
-  until all of them play again, so a stop of one of those is not undone by the announcement. The lock
-  of a member that plays something of its own is taken under these, while it is stopped and while it
-  is restored.
+  other group or sync leader that its members play with, and of each other player that plays through
+  one of them (`get_playback_locks`), from before the clip until all of them play again, so a stop of
+  one of those is not undone by the announcement. The lock of a member that plays something of its own
+  is taken under these, while it is stopped and while it is restored.
+- An announcement that does not play in place, on a player that another player plays through (it plays
+  the queue of that one), holds the lock of that other player as well (`get_playback_locks`). The queue
+  resumes after the clip, and a stop of that other player comes after it.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a
@@ -1151,6 +1181,11 @@ A command holds the lock of the player it works on, and of no player it only pas
   the next item (also the queue's own hand-over of its next item), the end of a fake pause, the
   stop of the queue of a player switched off from outside, and a source that its provider gives
   up (`deselect_source`).
+- The pause and the stop that a provider passes on to the player its own player plays through
+  (`pause_media`, `stop_media`) take no lock, like the stop a universal group gives its members.
+- A stop of a player that another one plays through is one of the queue of that other one. It lets go
+  of the player's lock before it waits for that of the other one, as a command on the other one, such
+  as a play, holds its own lock while it waits for the player's.
 - A queue transfer works on two players and uses `get_playback_locks`, which holds each of them
   the way `get_group_and_player_lock` does. It holds the source's and the target's player from
   before it reads either queue until the target plays. A queue play action on either player
@@ -1198,7 +1233,12 @@ Group changes nobody issued as a command:
   out; the leader's next report tries again.
 - A provider whose player lost the stream of the session it leads calls
   `handle_session_leader_loss` under that player's `get_group_and_player_lock`. The group
-  player's `on_session_leader_lost` runs inside it.
+  player's `on_session_leader_lost` runs inside it. AirPlay does so too for a player that left the
+  network, but takes both locks only when they are free (`get_player_lock_if_free`): a command that
+  holds one can itself wait for a speaker to show up. When one is busy the lead is not handed over.
+- An AirPlay member of a group player that left the network and follows another one goes from that
+  one's group under the group's lock when that is free. A sync group does not take a loss under its
+  lock for a member that left by itself, whoever holds it.
 - A change that comes from a device itself (speakers grouped in the vendor's app) holds no lock of
   ours. A command notices the new owner at its next check; a wait for that owner's lock ends in a
   busy error at the timeout, never in running without the lock.
@@ -1306,6 +1346,13 @@ example.
    The controller ends the call after `POWER_RESTORE_TIMEOUT`, so leave a retry behind for a
    device that is not up yet. Either call can overlap a detach: after an `await`, check that the
    protocol is still attached before going on. The Sonos and Chromecast protocols do this.
+11. A protocol whose player plays through another player, such as a room behind an amplifier, passes
+   a pause and a stop on with `mass.players.pause_media()` and `mass.players.stop_media()`.
+   `cmd_pause` and `cmd_stop` go to the queue that plays on that other player, which is the queue
+   of the protocol's own player, so they would come back to the protocol. `pause_media()` fails as
+   busy during an announcement on the other player: let the error through, so the queue goes on.
+   Make both calls inside `system_auth_context()` (see the webserver README), as the user of the
+   protocol's own player may have no access to the other player.
 
 **Important Notes:**
 - **Always validate MAC addresses** using `is_valid_mac_address()` before adding them

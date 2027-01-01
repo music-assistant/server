@@ -88,6 +88,27 @@ ANALYZED_FROM_ANY_POSITION: Final = frozenset(
 BUFFER_READY_TIMEOUT: Final[int] = 15
 
 
+def max_buffer_seconds(
+    buffer_size: BufferSize, pcm_format: AudioFormat, is_dsd: bool = False
+) -> int:
+    """
+    Return how many seconds of an item may be kept in memory.
+
+    :param buffer_size: The buffer size preset of the server.
+    :param pcm_format: The PCM format the audio is kept in.
+    :param is_dsd: Whether the audio is decoded from DSD.
+    """
+    seconds = BUFFER_SIZE_MAP[buffer_size]
+    # Limit DSD retention without reducing decoded precision or sample rate. A buffer of
+    # more than two channels takes a multiple of the bytes per second too and gets the
+    # same bound.
+    if is_dsd or pcm_format.channels > 2:
+        seconds = min(
+            seconds, max(1, DSD_BUFFER_MAX_BYTES[buffer_size] // pcm_format.pcm_sample_size)
+        )
+    return seconds
+
+
 def read_position_ms(seek_position_ms: int, exact_seek: bool) -> int:
     """
     Return the position a buffer is read from for a stream that seeks into it.
@@ -299,6 +320,9 @@ class AudioBuffer:
         # what a live stream handed out last, as much as its start takes: a player that asks
         # twice at the start (a Sonos does) drops this, and starts from it on its second request
         self._last_handed_out: deque[bytes] = deque(maxlen=ready_threshold)
+        # the chunk the last playback reader started at. On a live stream the position of the
+        # player counts from there, as a player that asks again joins this buffer where it is
+        self.reader_start = 0
         # furthest chunk a playback reader has requested
         self._read_position = 0
         self._lock = asyncio.Lock()
@@ -404,6 +428,11 @@ class AudioBuffer:
         return self._discarded_chunks
 
     @property
+    def first_readable_chunk(self) -> int:
+        """Return the chunk number of the oldest chunk `read_chunk_for_analysis` serves."""
+        return self._discarded_chunks - len(self._last_handed_out)
+
+    @property
     def source_name(self) -> str:
         """Return the name of the source that fills this buffer, for log lines."""
         return self._source_name
@@ -501,6 +530,7 @@ class AudioBuffer:
         exact_seek: bool = False,
         gain_stage: GainStage | None = None,
         lead_in_frames: int = 0,
+        playing: asyncio.Event | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get raw (unprocessed) PCM audio from the buffer.
@@ -511,6 +541,8 @@ class AudioBuffer:
             stage's output format.
         :param lead_in_frames: Start this many frames ahead of the position, with silence
             for the frames the buffer does not hold.
+        :param playing: For a read ahead of playback: set once its audio plays. Until then
+            the read goes no further than the buffer keeps the audio it starts at.
         """
         seek_position_ms = read_position_ms(seek_position_ms, exact_seek)
         chunk_number = seek_position_ms // 1000
@@ -527,9 +559,16 @@ class AudioBuffer:
         reader = BufferUser("reader")
         reader.attach(self)
         self._take_back_last_handed_out()
+        # a rolling buffer hands out its oldest chunk, whatever was asked
+        self.reader_start = (
+            chunk_number if self.mode == BufferMode.SEEKABLE else self._discarded_chunks
+        )
+        read_ahead_end = chunk_number + self._retain_seconds
         try:
             while True:
                 try:
+                    if playing is not None and chunk_number >= read_ahead_end:
+                        await playing.wait()
                     self._last_access_time = time.time()
                     chunk = await self._get(chunk_number=chunk_number)
                     if gain_stage is not None:
@@ -564,7 +603,8 @@ class AudioBuffer:
 
         A read-only accessor: it leaves the buffer untouched — no discard, no producer-space
         signalling, no inactivity-timer reset — so an analysis reader never affects playback's
-        buffering.
+        buffering. A live stream also serves the last seconds it handed out to playback, as it
+        keeps no played audio beyond those.
 
         :param chunk_number: Absolute chunk index to read.
         :raises AudioBufferEOF: the stream ended before this chunk.
@@ -575,9 +615,11 @@ class AudioBuffer:
             while True:
                 if self.cancelled:
                     raise AudioBufferDiscarded
-                if chunk_number < self._discarded_chunks:
+                if chunk_number < self.first_readable_chunk:
                     raise AudioBufferDiscarded
                 index = chunk_number - self._discarded_chunks
+                if index < 0:
+                    return self._last_handed_out[index]
                 if index < len(self._chunks):
                     return self._chunks[index]
                 if self._producer_error:
@@ -597,6 +639,7 @@ class AudioBuffer:
         lead_in: FilterLeadIn | None = None,
         start_on_lead_in: bool = True,
         filter_gain: float = 0.0,
+        playing: asyncio.Event | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get processed audio from the buffer.
@@ -618,6 +661,8 @@ class AudioBuffer:
             the number of frames.
         :param filter_gain: The gain in dB the filters give the audio of the read. The end
             of the read before it, which they start on, keeps the gain it played at.
+        :param playing: For a read ahead of playback: set once its audio plays. Until then
+            the read goes no further than the buffer keeps the audio it starts at.
         """
         input_format = gain_stage.output_format if gain_stage else self.pcm_format
         needs_ffmpeg = bool(filter_params) or input_format != output_format
@@ -642,6 +687,7 @@ class AudioBuffer:
             exact_seek=exact_seek,
             gain_stage=gain_stage,
             lead_in_frames=own_frames,
+            playing=playing,
         )
         if lead_in is not None:
             stream = lead_in.keep_end(
@@ -1339,14 +1385,9 @@ def _new_buffer(
     else:
         ready_threshold = 2
 
-    # Limit DSD retention without reducing decoded precision or sample rate. A buffer of
-    # more than two channels takes a multiple of the bytes per second too and gets the
-    # same bound.
-    max_size = RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
-    if is_dsd_stream(streamdetails) or pcm_format.channels > 2:
-        max_size = min(
-            max_size, max(1, DSD_BUFFER_MAX_BYTES[buffer_size] // pcm_format.pcm_sample_size)
-        )
+    max_size = max_buffer_seconds(buffer_size, pcm_format, is_dsd_stream(streamdetails))
+    if mode == BufferMode.ROLLING:
+        max_size = min(max_size, RADIO_BUFFER_SIZE)
     # cap threshold at buffer capacity to prevent deadlock
     ready_threshold = min(ready_threshold, max_size)
     if seek_seconds - buffer_seek_seconds + ready_threshold > max_size:

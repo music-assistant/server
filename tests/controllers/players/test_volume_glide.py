@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
@@ -329,6 +329,20 @@ class TestGlide:
 
         assert device.levels == [70]
         assert ATTR_VOLUME_GLIDE not in device.player.extra_data
+
+    async def test_the_volume_jumps_while_its_protocol_can_not_glide_it(
+        self, controller: PlayerController, provider: MockProvider
+    ) -> None:
+        """A protocol that takes no series of levels right now gets the level at once."""
+        device = _device(provider, "player_1")
+
+        with patch.object(MockProtocol, "can_glide_volume", False):
+            await controller.cmd_volume_set("player_1", 70)
+            await asyncio.sleep(1)
+        await controller.cmd_volume_set("player_1", 30)
+        await asyncio.sleep(1)
+
+        assert device.levels == [70, *(level for _, level in glide_steps(70, 30))]
 
     async def test_each_member_of_a_group_follows_its_own_setting(
         self, controller: PlayerController, provider: MockProvider, mock_mass: MagicMock

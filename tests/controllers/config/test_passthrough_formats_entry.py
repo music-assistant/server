@@ -1,4 +1,4 @@
-"""Tests for the setting that picks the formats of local files a player gets untouched."""
+"""Tests for the setting that picks the formats of local files for audio passthrough."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 from music_assistant_models.enums import ConfigEntryType, ContentType, PlayerFeature
 
-from music_assistant.constants import CONF_OUTPUT_CHANNELS, CONF_PLAY_ORIGINAL_FORMATS
+from music_assistant.constants import CONF_OUTPUT_CHANNELS, CONF_PASSTHROUGH_FORMATS
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol
 
@@ -32,10 +32,10 @@ class _Protocol(MockProtocol):
         return list(self.formats)
 
 
-def _dolby_digital(*channels: int, plays_original: bool) -> PlayableFormat:
+def _dolby_digital(*channels: int, passthrough: bool) -> PlayableFormat:
     """Return the entry of a player for Dolby Digital Plus."""
     return PlayableFormat(
-        ContentType.EAC3, (48000,), (16,), channels=channels, plays_original=plays_original
+        ContentType.EAC3, (48000,), (16,), channels=channels, passthrough=passthrough
     )
 
 
@@ -64,9 +64,9 @@ async def _entries(
 
 async def test_a_player_that_decodes_atmos_offers_it(mass_minimal: MusicAssistant) -> None:
     """The setting lists Dolby Atmos, has nothing picked, and shows with the 5.1 output only."""
-    protocol, entries = await _entries(mass_minimal, _dolby_digital(2, 6, plays_original=True))
+    protocol, entries = await _entries(mass_minimal, _dolby_digital(2, 6, passthrough=True))
 
-    entry = entries[CONF_PLAY_ORIGINAL_FORMATS]
+    entry = entries[CONF_PASSTHROUGH_FORMATS]
     assert entry.type == ConfigEntryType.STRING
     assert entry.multi_value
     # the value is stored: it can not change
@@ -75,15 +75,15 @@ async def test_a_player_that_decodes_atmos_offers_it(mass_minimal: MusicAssistan
     assert (entry.depends_on, entry.depends_on_value) == (CONF_OUTPUT_CHANNELS, "5.1")
     assert not entry.requires_reload
     config = await mass_minimal.config.get_protocol_config(protocol)
-    assert config.get_value(CONF_PLAY_ORIGINAL_FORMATS) == []
+    assert config.get_value(CONF_PASSTHROUGH_FORMATS) == []
 
 
 @pytest.mark.parametrize(
     "formats",
     [
         (),
-        (_dolby_digital(2, 6, plays_original=False),),
-        (_dolby_digital(2, plays_original=True),),
+        (_dolby_digital(2, 6, passthrough=False),),
+        (_dolby_digital(2, passthrough=True),),
     ],
     ids=["no-dolby-digital", "not-declared", "stereo"],
 )
@@ -93,16 +93,14 @@ async def test_another_player_does_not_get_the_setting(
     """A player that decodes no such format in its channels has nothing to pick."""
     _, entries = await _entries(mass_minimal, *formats)
 
-    assert CONF_PLAY_ORIGINAL_FORMATS not in entries
+    assert CONF_PASSTHROUGH_FORMATS not in entries
 
 
 async def test_a_picked_format_is_saved(mass_minimal: MusicAssistant) -> None:
     """The stored choice comes back as the list of formats that was picked."""
-    protocol, _ = await _entries(mass_minimal, _dolby_digital(2, 6, plays_original=True))
-    mass_minimal.config.set_protocol_value(
-        "community_1", CONF_PLAY_ORIGINAL_FORMATS, ["dolby_atmos"]
-    )
+    protocol, _ = await _entries(mass_minimal, _dolby_digital(2, 6, passthrough=True))
+    mass_minimal.config.set_protocol_value("community_1", CONF_PASSTHROUGH_FORMATS, ["dolby_atmos"])
 
     config = await mass_minimal.config.get_protocol_config(protocol)
 
-    assert config.get_value(CONF_PLAY_ORIGINAL_FORMATS) == ["dolby_atmos"]
+    assert config.get_value(CONF_PASSTHROUGH_FORMATS) == ["dolby_atmos"]

@@ -175,8 +175,8 @@ class HomeAssistantAuthProvider(AuthProvider):
             if not ha_user_id:
                 raise LoginFlowError(SIGN_IN_FAILED, "Failed to get user ID from Home Assistant")  # noqa: TRY301 - passed through below
 
-            # Get username, display name and avatar from HA provider (has admin access)
-            username, display_name, avatar_url = await get_ha_user_details(self.mass, ha_user_id)
+            # Get username, display name and picture path from HA provider (has admin access)
+            username, display_name, picture_path = await get_ha_user_details(self.mass, ha_user_id)
         except LoginFlowError:
             raise
         except Exception as err:
@@ -196,7 +196,8 @@ class HomeAssistantAuthProvider(AuthProvider):
             subject=ha_user_id,
             username=username,
             display_name=display_name,
-            avatar_url=avatar_url,
+            # a path on Home Assistant, which resolve_user turns into the picture of the user
+            avatar_url=picture_path,
         )
 
     async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:

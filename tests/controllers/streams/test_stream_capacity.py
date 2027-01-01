@@ -163,6 +163,7 @@ def _mass(
         )
         set_music_source_access(mass, access)
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     return mass
 
 

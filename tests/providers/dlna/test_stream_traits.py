@@ -54,6 +54,35 @@ def test_only_a_cambridge_audio_np30_gets_a_stream_as_a_part_of_a_file(
     assert PlaybackQuirk.FETCHES_FILES in quirks
 
 
+@pytest.mark.parametrize(
+    ("manufacturer", "keeps_next_track"),
+    [
+        ("Ivo Clarysse, Henner Zeller", True),
+        ("Ivo Clarysse", True),
+        ("CITECH", False),
+        ("Linkplay Technology Inc.", False),
+        (None, False),
+    ],
+)
+def test_only_gmrender_keeps_its_old_next_track(
+    manufacturer: str | None, keeps_next_track: bool
+) -> None:
+    """Only gmrender-resurrect is told to forget its next track by default."""
+    player = DLNAPlayer.__new__(DLNAPlayer)
+    player.device = MagicMock(manufacturer=manufacturer, model_name="gmediarender")
+
+    quirks = player.declared_playback_quirks
+
+    assert (PlaybackQuirk.KEEPS_OLD_NEXT_TRACK in quirks) is keeps_next_track
+
+
+def test_every_quirk_can_be_tried_on_a_renderer() -> None:
+    """A renderer has every quirk to try, the one that only this provider reads as well."""
+    player = DLNAPlayer.__new__(DLNAPlayer)
+
+    assert player.applicable_playback_quirks == set(PlaybackQuirk)
+
+
 def test_a_renderer_that_is_not_known_yet_gets_a_stream_as_a_stream() -> None:
     """A renderer without a device behind it has no model to go by."""
     player = DLNAPlayer.__new__(DLNAPlayer)

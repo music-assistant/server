@@ -63,7 +63,7 @@ from music_assistant.constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
 
     from music_assistant_models.config_entries import (
         ConfigActionResult,
@@ -136,7 +136,8 @@ class PlaybackQuirk(Enum):
     Server-side traits of how a player wants its audio delivered.
 
     Read by the streams controller and by providers that serve a stream themselves. The
-    troubleshooter offers them by their value, to try others until the server restarts.
+    troubleshooter offers the ones that apply to a player by their value, to try others until
+    the server restarts, see `PlayerProtocol.applicable_playback_quirks`.
     """
 
     FETCHES_FILES = "fetches_files"
@@ -182,6 +183,15 @@ class PlaybackQuirk(Enum):
     file with a length. Such a request for the first bytes of the stream is answered with
     those bytes of a stream of its own, which declares a size and ends there. Every other
     request is answered as for any player.
+    """
+
+    KEEPS_OLD_NEXT_TRACK = "keeps_old_next_track"
+    """
+    The player keeps the next track it was handed when it gets new media to play.
+
+    Set this for a DLNA renderer that goes on into that old track when the new media ends. The
+    track is then taken back before the new media starts, by handing over an empty one. That is
+    no part of the UPnP standard, and there are renderers that play nothing after it.
     """
 
 
@@ -231,9 +241,9 @@ class PlayableFormat:
     stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1. A layout that is listed
     only in a codec that no playback quality level picks is played for the items with more
     than two channels alone (see `ItemDelivery.multi_channel_codec`). Dolby Digital Plus goes
-    out as HLS at 48 kHz only. Plays original says that the player also decodes what a local
+    out as HLS at 48 kHz only. Passthrough says that the player also decodes what a local
     file in the codec carries beyond its channels, such as Dolby Atmos, so the user can choose
-    to have such a file play untouched (see `ItemDelivery.plays_original`).
+    to have such a file passed through (see `ItemDelivery.passes_through`).
     """
 
     codec: ContentType
@@ -241,7 +251,7 @@ class PlayableFormat:
     bit_depths: tuple[int, ...]
     deliveries: tuple[Delivery, ...] = ()
     channels: tuple[int, ...] = (2,)
-    plays_original: bool = False
+    passthrough: bool = False
 
 
 def playable_formats_for(
@@ -460,6 +470,15 @@ class PlayerProtocol(ABC):
         }
 
     @property
+    def applicable_playback_quirks(self) -> set[PlaybackQuirk]:
+        """
+        Return the quirks that make a difference for the player, which a user can try.
+
+        Override this for a player whose provider reads a quirk that no other provider does.
+        """
+        return set(PlaybackQuirk) - {PlaybackQuirk.KEEPS_OLD_NEXT_TRACK}
+
+    @property
     def can_seek_in_file(self) -> bool:
         """
         Return if the player can seek in the file it plays now, by itself.
@@ -563,6 +582,16 @@ class PlayerProtocol(ABC):
             (level for level in PlaybackQuality if level in codecs),
             PlaybackQuality.LOSSLESS_COMPRESSED,
         )
+
+    @property
+    def playback_quality_protocol_id(self) -> str:
+        """
+        Return the id of the protocol whose playback quality settings decide what this one is sent.
+
+        That is its own id, unless it is a bridge that sends its audio on in the playback
+        quality of the protocol it rides on.
+        """
+        return self.protocol_id
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
@@ -759,7 +788,9 @@ class PlayerProtocol(ABC):
         """
         return False
 
-    def pull_channel_count(self, source_channels: int | None) -> int | None:
+    def pull_channel_count(
+        self, source_channels: int | None, joining: Sequence[PlayerProtocol] = ()
+    ) -> int | None:
         """
         Return the channel count this protocol pulls the audio of a source in, or None.
 
@@ -772,6 +803,7 @@ class PlayerProtocol(ABC):
 
         :param source_channels: Channel count of the source, None for the most channels the
             protocol pulls any source in.
+        :param joining: Protocols that are to join the group of this one before it plays.
         """
         return None
 
@@ -1020,6 +1052,16 @@ class PlayerProtocol(ABC):
         or the state is (currently) unknown, this property may return None.
         """
         return self._attr_volume_muted
+
+    @property
+    def can_glide_volume(self) -> bool:
+        """
+        Return if the volume can glide to a new level right now.
+
+        Only consulted for a player that supports PlayerFeature.SMOOTH_VOLUME. Override this
+        for one that takes a quick series of levels only some of the time.
+        """
+        return True
 
     @property
     def active_source(self) -> str | None:

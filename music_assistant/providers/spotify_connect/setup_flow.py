@@ -15,10 +15,7 @@ setup finishes successfully.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
-
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
-from music_assistant_models.enums import ConfigEntryType
+from typing import TYPE_CHECKING, cast
 
 from music_assistant.helpers.config_entries import (
     CONF_CONNECTED_PLAYERS,
@@ -33,17 +30,12 @@ from . import (
     CONF_BACKEND,
     CONF_SOLOIST_CONSENT,
 )
-from .soloist import UnsupportedPlatformError, find_reusable_api_key, verify_platform_supported
+from .soloist import ask_soloist_api_key, ask_soloist_terms, find_reusable_api_key
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
 
     from music_assistant.models.setup_flow import SetupSession
-
-# Minimum plausible length of a pasted Soloist API key: anything shorter is a
-# partial paste. No further format rules are applied locally — Spotify rejects
-# an invalid key when soloist authenticates.
-MIN_API_KEY_LENGTH = 16
 
 
 async def run_setup(session: SetupSession) -> None:
@@ -67,7 +59,15 @@ async def run_setup(session: SetupSession) -> None:
     connected_players: list[str] = []
     choice_errors: dict[str, str | SetupFlowError] | None = None
     while True:
-        selected = await _choose_backend(session, current, selected, consent, choice_errors)
+        selected = await ask_soloist_terms(
+            session,
+            backend_key=CONF_BACKEND,
+            other_backend=BACKEND_GO_LIBRESPOT,
+            current=current,
+            selected=selected,
+            consent=consent,
+            errors=choice_errors,
+        )
         choice_errors = None
         # rebuild from the stored setup data each round so a failed soloist
         # attempt does not leak partial values into a later selection
@@ -79,7 +79,7 @@ async def run_setup(session: SetupSession) -> None:
             if reused_key:
                 collected[CONF_API_KEY] = reused_key
             else:
-                await _ask_api_key(session, collected)
+                await ask_soloist_api_key(session, collected)
         elif stored_backend == BACKEND_SOLOIST:
             # switching away from soloist: overwrite the soloist secrets; they
             # only reach the stored setup_data when finish() succeeds, so an
@@ -95,113 +95,6 @@ async def run_setup(session: SetupSession) -> None:
             return
         except SetupFlowError as err:
             choice_errors = {"base": err}
-
-
-async def _choose_backend(
-    session: SetupSession,
-    current: str,
-    selected: str,
-    consent: bool,
-    errors: dict[str, str | SetupFlowError] | None,
-) -> str:
-    """
-    Show the Soloist step until a usable backend is selected.
-
-    The step asks for the Soloist download consent. Its backend choice is an
-    advanced setting while the setup is on Soloist and Soloist is preselected.
-
-    :param session: The setup session driving the flow.
-    :param current: Backend the setup runs on, Soloist for a new setup.
-    :param selected: Backend to preselect (the stored or previously chosen one).
-    :param consent: Whether the Soloist download consent is already given.
-    :param errors: Optional errors to display on the first render.
-    :return: The selected backend; Soloist only with the download consent given.
-    """
-    soloist_supported = _soloist_supported()
-    while True:
-        if selected == BACKEND_SOLOIST and not soloist_supported:
-            # Soloist cannot run here: the way out is preselected and in sight
-            selected = BACKEND_GO_LIBRESPOT
-            errors = {"base": "soloist_unsupported_platform"}
-        values = await session.form(
-            [
-                ConfigEntry(
-                    key=CONF_BACKEND,
-                    type=ConfigEntryType.STRING,
-                    required=True,
-                    default_value=BACKEND_SOLOIST,
-                    value=selected,
-                    options=[
-                        ConfigValueOption(BACKEND_SOLOIST),
-                        ConfigValueOption(BACKEND_GO_LIBRESPOT),
-                    ],
-                    expanded_options=True,
-                    # go-librespot is on its way out at Spotify: only a setup that is on
-                    # it, or that cannot run Soloist, gets the choice without asking
-                    advanced=current == selected == BACKEND_SOLOIST,
-                ),
-                ConfigEntry(
-                    key=CONF_SOLOIST_CONSENT,
-                    type=ConfigEntryType.BOOLEAN,
-                    required=False,
-                    default_value=False,
-                    value=consent,
-                    depends_on=CONF_BACKEND,
-                    depends_on_value=BACKEND_SOLOIST,
-                ),
-            ],
-            step_id="soloist_terms",
-            errors=errors,
-        )
-        selected = str(values[CONF_BACKEND])
-        consent = bool(values.get(CONF_SOLOIST_CONSENT))
-        if selected != BACKEND_SOLOIST:
-            return selected
-        if soloist_supported:
-            if consent:
-                return selected
-            errors = {CONF_SOLOIST_CONSENT: "soloist_consent_required"}
-
-
-def _soloist_supported() -> bool:
-    """Return whether Spotify Soloist has a build for this system."""
-    try:
-        verify_platform_supported()
-    except UnsupportedPlatformError:
-        return False
-    return True
-
-
-async def _ask_api_key(session: SetupSession, collected: dict[str, Any]) -> None:
-    """
-    Collect the Soloist API key.
-
-    An already stored key (reconfigure) is kept when the field is left empty;
-    it is never shown back to the user.
-
-    :param session: The setup session driving the flow.
-    :param collected: The values collected so far; updated in place.
-    """
-    has_stored_key = bool(collected.get(CONF_API_KEY))
-    errors: dict[str, str] | None = None
-    while True:
-        entries = [
-            ConfigEntry(
-                key=CONF_API_KEY,
-                type=ConfigEntryType.SECURE_STRING,
-                required=not has_stored_key,
-            ),
-        ]
-        if has_stored_key:
-            entries.insert(0, ConfigEntry(key="soloist_api_key_hint", type=ConfigEntryType.LABEL))
-        values = await session.form(entries, step_id="soloist_api_key", errors=errors)
-        api_key = str(values.get(CONF_API_KEY) or "").strip()
-        if api_key or not has_stored_key:
-            if len(api_key) < MIN_API_KEY_LENGTH:
-                errors = {CONF_API_KEY: "soloist_api_key_invalid"}
-                continue
-            collected[CONF_API_KEY] = api_key
-        return
 
 
 async def _choose_players(session: SetupSession, selected: list[str]) -> list[str]:

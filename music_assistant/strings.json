@@ -202,9 +202,13 @@
       "label": "Smooth volume transitions",
       "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it."
     },
+    "smooth_volume_follow_protocol": {
+      "label": "[%key:common::config_entries::smooth_volume::label%]",
+      "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it. This player only does that with \"Volume control\" set to \"Follow protocol\", while it plays over a protocol such as AirPlay."
+    },
     "output_channels": {
       "label": "Output channel mode",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players.",
+      "description": "Which channels of the music this player plays. Left or right channel only plays one side, mono plays both sides mixed together.",
       "options": {
         "stereo": "Stereo (both channels)",
         "left": "Left channel only",
@@ -214,11 +218,23 @@
     },
     "output_channels_multi_channel": {
       "label": "[%key:common::config_entries::output_channels::label%]",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music as set in \"Stereo upmix\".",
+      "description": "Which channels this player plays. Stereo suits two speakers: surround music is mixed down to it. Pick 5.1 or 7.1 for a player with surround speakers: surround music then plays on all of them, and a track that has a surround version plays that one. How stereo music plays on them is set in \"Stereo upmix\". Left or right channel only plays one side of the music, mono plays both sides mixed together.",
       "options": {
         "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
         "5.1": "5.1 surround",
         "7.1": "7.1 surround",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
+    "output_channels_multi_channel_items_only": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "Which channels this player plays. With Stereo, surround music is mixed down to stereo. Pick a surround mode to play surround music in surround: a track that has a surround version then plays that one. Stereo music always plays in stereo, and the player decides how that sounds on its speakers. Left or right channel only plays one side of the music, mono plays both sides mixed together.",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "[%key:common::config_entries::output_channels_multi_channel::options::5.1%]",
+        "7.1": "[%key:common::config_entries::output_channels_multi_channel::options::7.1%]",
         "left": "[%key:common::config_entries::output_channels::options::left%]",
         "right": "[%key:common::config_entries::output_channels::options::right%]",
         "mono": "[%key:common::config_entries::output_channels::options::mono%]"
@@ -233,9 +249,9 @@
         "upmix": "Surround upmix"
       }
     },
-    "play_original_formats": {
-      "label": "Play untouched",
-      "description": "Sends local music files in the selected formats to this player exactly as they are, so it decodes them itself, including the height effects of Dolby Atmos. These tracks play without DSP, room correction, volume normalization and crossfade. Works for files in a folder, on a connected drive or on an SMB or NFS share (not WebDAV or cloud drives), while the output channel mode is 5.1 and the player plays on its own.",
+    "passthrough_formats": {
+      "label": "Audio passthrough",
+      "description": "Passes local music files in the selected formats on to this player exactly as they are, so it decodes them itself, including the height effects of Dolby Atmos. These tracks play without DSP, room correction, volume normalization and crossfade. Works for files in a folder, on a connected drive or on an SMB or NFS share (not WebDAV or cloud drives), while the output channel mode is 5.1 and the player plays on its own.",
       "options": {
         "dolby_atmos": "Dolby Atmos"
       }
@@ -355,14 +371,6 @@
     "volume_normalization_target": {
       "label": "Target level for volume normalization (LUFS)",
       "description": "Adjust average (perceived) loudness to this target level, default is -14 LUFS\n\n**WARNING:** Setting the level too high may result in clipping!"
-    },
-    "zeroconf_interfaces": {
-      "label": "mDNS/Zeroconf discovery interface(s)",
-      "description": "In normal circumstances, Music Assistant will automatically discover all players on the network using multicast discovery on the (L2) local network, such as mDNS or UPNP.\n\nBy default, Music Assistant uses mDNS on the network interfaces of your local network(s) and leaves out the virtual interfaces of Docker, virtual machines, VPNs and Thread. Change this setting to 'All interfaces' to use mDNS on those as well.\n\nA change takes effect after restarting Music Assistant.",
-      "options": {
-        "default": "Local network interfaces",
-        "all": "All interfaces"
-      }
     },
     "plugin_enable": {
       "label": "Enable {0} on this player",
@@ -1483,6 +1491,9 @@
     "passkey_sign_in_failed": "This passkey does not belong to an account on this server, or it could not be verified. Choose another one, or sign in another way.",
     "passkey_not_found": "This passkey does not belong to this user.",
     "passkey_name_invalid": "A passkey name must be between 1 and {0} characters long.",
+    "device_name_invalid": "A device name must be between 1 and {0} characters long.",
+    "device_sign_in_code_invalid": "This code is not correct, has expired or was already used. Check the code on your device, or start its sign-in again.",
+    "device_sign_in_denied": "This sign-in was denied.",
     "own_sign_in_unlink_refused": "You can not remove your own password or sign-in this way. Unlink a sign-in or change your password in your profile.",
     "login_role_unavailable": "No account could be created the way this sign-in method is set up. An administrator finds the reason in the Music Assistant log.",
     "idp_refused": "The sign-in was cancelled or refused at the identity provider.",
@@ -1497,6 +1508,9 @@
     "playlist_not_owned": "Only the owner of this playlist may change it.",
     "playlist_changed": "The playlist changed in the meantime. Please try again.",
     "playlist_follows_source": "This playlist follows the sharing of its music source.",
+    "source_playlists_owner_only": "Only the owner of this music source can change its playlists.",
+    "library_item_of_other_user": "This item is in the library of another user's music source. Only its owner can remove it.",
+    "library_removal_affects_other_user": "Removing this would also remove items that are in the library of another user's music source. Only its owner can remove them.",
     "playlist_owner_must_be_member": "Only a member can own a playlist",
     "source_available_to_everyone": "{0} is always available to everyone",
     "provider_can_not_be_disabled": "{0} cannot be disabled",
@@ -1510,6 +1524,7 @@
     "already_registered": "This item is already registered.",
     "setup_failed": "Setup failed. Please check the configuration and try again.",
     "login_failed": "Login failed. Please check your credentials and try again.",
+    "login_needs_https": "The login was not sent, because the site that asks for it does not use https.",
     "provider_account_changed": "This is a different account than the one this provider was set up with. To use another account, remove this provider and add it again.",
     "audio_error": "An error occurred while processing audio.",
     "provider_stream_limit": "{0} has reached its limit of {1} simultaneous streams. Stop playback on another player and try again.",

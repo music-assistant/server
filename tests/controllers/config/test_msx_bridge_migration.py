@@ -14,6 +14,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
@@ -32,6 +33,7 @@ async def test_msx_bridge_retired_settings_migrate(
     data: dict[str, Any] = {
         CONF_DSP_GAINS_MIGRATED: True,
         CONF_DSP_LIMITER_MIGRATED: True,
+        CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: True,
         "providers": {
             "msx_bridge_instance": {
                 "domain": "msx_bridge",

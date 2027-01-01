@@ -41,6 +41,9 @@ class ChromecastProvider(PlayerProvider):
 
     protocol_priority: ClassVar[int | None] = 30
     mz_mgr: MultizoneManager | None = None
+    # the browser holds on to the zeroconf instance for the network of the players
+    reload_on_streams_network_change = True
+
     browser: CastBrowser | None = None
     _discover_lock: threading.Lock
 
@@ -68,7 +71,7 @@ class ChromecastProvider(PlayerProvider):
                 remove_callback=self._on_chromecast_removed,
                 update_callback=self._on_chromecast_discovered,
             ),
-            self.mass.discovery.aiozc.zeroconf,
+            self.mass.discovery.player_aiozc.zeroconf,
             known_hosts=manual_ip_config,
         )
         self._discovery_running = False
@@ -251,7 +254,7 @@ class ChromecastProvider(PlayerProvider):
             self.logger.debug("Discovered new chromecast %s", disc_info)
 
             cast_info = ChromecastInfo.from_cast_info(disc_info)
-            cast_info.fill_out_missing_chromecast_info(self.mass.discovery.aiozc.zeroconf)
+            cast_info.fill_out_missing_chromecast_info(self.mass.discovery.player_aiozc.zeroconf)
             if cast_info.is_dynamic_group:
                 self.logger.debug("Discovered a dynamic cast group which will be ignored.")
                 return
@@ -325,7 +328,8 @@ class ChromecastProvider(PlayerProvider):
             castplayer.last_multichannel_check = time.monotonic()
             cast_info = ChromecastInfo.from_cast_info(disc_info)
             await asyncio.to_thread(
-                cast_info.fill_out_missing_chromecast_info, self.mass.discovery.aiozc.zeroconf
+                cast_info.fill_out_missing_chromecast_info,
+                self.mass.discovery.player_aiozc.zeroconf,
             )
             if cast_info.is_multichannel_child and self.get_protocol(protocol_id):
                 self.logger.info(

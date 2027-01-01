@@ -27,6 +27,9 @@ class AlbumListing:
     # by instance: its own entry of a track that is listed as another source's entry, by the
     # track's uri
     own_entries: dict[str, dict[str, Track]] = field(default_factory=dict)
+    # by instance: every item id it lists a track under that the track is mapped under on that
+    # instance, by the track's uri
+    copy_ids: dict[str, dict[str, set[str]]] = field(default_factory=dict)
 
 
 def select_album_tracks(library: list[Track], listings: Sequence[Sequence[Track]]) -> list[Track]:
@@ -56,6 +59,7 @@ def album_listing(
     that instance's own entry of the track; a library row a listing hands back counts under
     its own copies on that listing's instance. An instance that lists a track more than once
     lists it under an id the track is mapped under on that instance, else under the lowest.
+    The ids of all copies it lists of the track that way are kept next to it.
 
     :param library: The album's library rows.
     :param listings: The album's tracklists, each with the provider instance that served it.
@@ -64,20 +68,21 @@ def album_listing(
     slots = _place(entries)
     listed_ids: dict[str, dict[str, str]] = {}
     own_entries: dict[str, dict[str, Track]] = {}
+    copy_ids: dict[str, dict[str, set[str]]] = {}
     for instance, tracks in listings:
         for track in tracks:
             if track.provider == "library":
                 for mapping in track.provider_mappings:
                     if mapping.provider_instance == instance:
-                        _list(listed_ids, instance, track, mapping.item_id)
+                        _list(listed_ids, instance, track, mapping.item_id, copy_ids)
             elif (slot := slots.joined.get(id(track))) is not None:
                 listed = slots.tracks[slot]
-                _list(listed_ids, instance, listed, track.item_id)
+                _list(listed_ids, instance, listed, track.item_id, copy_ids)
                 if track is not listed and _same_track(track, listed, entries):
                     _keep_own_entry(own_entries, instance, listed, track)
             elif (row := _library_row(track, entries)) is not None:
-                _list(listed_ids, instance, row, track.item_id)
-    return AlbumListing([*library, *slots.listed()], listed_ids, own_entries)
+                _list(listed_ids, instance, row, track.item_id, copy_ids)
+    return AlbumListing([*library, *slots.listed()], listed_ids, own_entries, copy_ids)
 
 
 def mapped_album_listing(tracks: list[Track]) -> AlbumListing:
@@ -85,7 +90,7 @@ def mapped_album_listing(tracks: list[Track]) -> AlbumListing:
     Return the tracks of an album, each listed by every instance it has a copy on.
 
     For an album whose listings are not at hand: an instance lists a track under the lowest
-    id it has a copy of it under.
+    id it has a copy of it under. Which of its other copies are of this album is not known.
 
     :param tracks: The album's tracks.
     """
@@ -459,7 +464,13 @@ def _same_track(entry: Track, track: Track, entries: _Entries) -> bool:
     )
 
 
-def _list(listed_ids: dict[str, dict[str, str]], instance: str, track: Track, item_id: str) -> None:
+def _list(
+    listed_ids: dict[str, dict[str, str]],
+    instance: str,
+    track: Track,
+    item_id: str,
+    copy_ids: dict[str, dict[str, set[str]]] | None = None,
+) -> None:
     """
     Record that an instance lists a track under an item id.
 
@@ -470,6 +481,8 @@ def _list(listed_ids: dict[str, dict[str, str]], instance: str, track: Track, it
     :param instance: The provider instance that lists the track.
     :param track: The track as the album lists it.
     :param item_id: The provider item id the instance lists it under.
+    :param copy_ids: Every id each instance lists that the track is mapped under, by the track's
+        uri, if those are to be kept as well.
     """
     listed = listed_ids.setdefault(instance, {})
     uri = cast("str", track.uri)
@@ -479,6 +492,8 @@ def _list(listed_ids: dict[str, dict[str, str]], instance: str, track: Track, it
         if mapping.provider_instance == instance
     }
     listed[uri] = min(item_id, listed.get(uri, item_id), key=lambda x: (x not in mapped, x))
+    if copy_ids is not None and item_id in mapped:
+        copy_ids.setdefault(instance, {}).setdefault(uri, set()).add(item_id)
 
 
 def _keep_own_entry(

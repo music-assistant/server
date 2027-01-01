@@ -21,6 +21,7 @@ from music_assistant.providers.spotify_connect import (
     CONF_SOLOIST_CONSENT,
 )
 from music_assistant.providers.spotify_connect import setup_flow as spotify_flow
+from music_assistant.providers.spotify_connect.soloist import setup_steps
 from music_assistant.providers.spotify_connect.soloist.runtime import UnsupportedPlatformError
 
 if TYPE_CHECKING:
@@ -50,7 +51,7 @@ _PLAYERS = [
 @pytest.fixture(autouse=True)
 def platform_check() -> Iterator[mock.Mock]:
     """Let Soloist run on the machine the tests run on, whatever its platform."""
-    with mock.patch.object(spotify_flow, "verify_platform_supported") as check:
+    with mock.patch.object(setup_steps, "verify_platform_supported") as check:
         yield check
 
 

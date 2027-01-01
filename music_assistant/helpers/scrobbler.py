@@ -66,7 +66,7 @@ class ScrobblerHelper:
             return False
 
         # ideally we want more precise control
-        # but because the event is triggered every 30s
+        # but because reports are periodic (every 30s) and on state/item changes
         # and we don't have full queue details to determine
         # the exact context in which the event was fired
         # we can only rely on fully_played for now

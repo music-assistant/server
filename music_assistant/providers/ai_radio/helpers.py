@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from music_assistant_models.errors import InsufficientPermissions, MusicAssistantError
+from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -184,3 +185,10 @@ def check_player_access(*player_ids: str | None) -> None:
     for player_id in player_ids:
         if player_id is not None and not has_player_access(player_id):
             raise InsufficientPermissions(f"No access to player {player_id}")
+
+
+def station_custom_image(station: dict[str, Any] | None) -> MediaItemImage | None:
+    """Return the picture uploaded for a station, if it has one."""
+    if station and (image := station.get("image")):
+        return MediaItemImage.from_dict(image)
+    return None

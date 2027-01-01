@@ -665,6 +665,7 @@ async def test_source_cancelled_feed_still_ends_the_input() -> None:
     try:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.create_task(_feed_ffmpeg_stdin(proc, _cancelled_fade_in()))
-        assert await proc.wait_with_timeout(2) == 0
+        # the timeout only bounds the failure: without the EOF the child never exits
+        assert await proc.wait_with_timeout(15) == 0
     finally:
         await proc.close()

@@ -570,7 +570,7 @@ class TestDiscoveredControllers:
     @staticmethod
     def _mass(cache_names: list[str]) -> MagicMock:
         mass = MagicMock()
-        mass.discovery.aiozc.zeroconf.cache.cache = dict.fromkeys(cache_names)
+        mass.discovery.player_aiozc.zeroconf.cache.cache = dict.fromkeys(cache_names)
         return mass
 
     async def test_returns_only_resolvable_amplipi_records(

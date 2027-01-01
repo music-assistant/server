@@ -1,4 +1,4 @@
-"""A local Dolby Atmos file that a player gets untouched, because it decodes the format itself."""
+"""Audio passthrough of a local Dolby Atmos file to a player that decodes the format itself."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlayerFeature,
     RepeatMode,
+    SpatialFormat,
     StreamType,
     VolumeNormalizationMode,
 )
@@ -27,15 +28,15 @@ from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
     CONF_OUTPUT_CHANNELS,
-    CONF_PLAY_ORIGINAL_FORMATS,
+    CONF_PASSTHROUGH_FORMATS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_QUEUES,
     PlaybackMethod,
     PlaybackQuality,
 )
-from music_assistant.controllers.streams import original_file
-from music_assistant.controllers.streams.hls_stream import PLAYLIST_NAME
+from music_assistant.controllers.streams import passthrough
+from music_assistant.controllers.streams.hls_stream import MEDIA_PLAYLIST_NAME, PLAYLIST_NAME
 from music_assistant.helpers.ffmpeg import FFMpegStreamInfo, probe_audio_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
@@ -78,7 +79,7 @@ SOUNDBAR_FORMATS = [
         (16,),
         (Delivery.HLS,),
         channels=(2, 6),
-        plays_original=True,
+        passthrough=True,
     ),
 ]
 
@@ -99,7 +100,7 @@ def probed(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
                 setattr(info, field, value)
         return info
 
-    monkeypatch.setattr(original_file, "probe_audio_stream", _probe)
+    monkeypatch.setattr(passthrough, "probe_audio_stream", _probe)
     return told
 
 
@@ -110,7 +111,7 @@ async def soundbar(
     probed: dict[str, Any],  # noqa: ARG001
 ) -> PlayerProtocol:
     """
-    Return a player that plays Dolby Atmos itself and is set to get it untouched.
+    Return a player that plays Dolby Atmos itself and is set to get it passed through.
 
     :param mass: The booted server the player is of.
     :param monkeypatch: Gives the player its formats.
@@ -126,7 +127,7 @@ async def soundbar(
         (CONF_PLAYBACK_METHOD, PlaybackMethod.PLAYER_QUEUE),
         (CONF_PLAYBACK_QUALITY, PlaybackQuality.LOSSLESS_COMPRESSED),
         (CONF_OUTPUT_CHANNELS, "5.1"),
-        (CONF_PLAY_ORIGINAL_FORMATS, ["dolby_atmos"]),
+        (CONF_PASSTHROUGH_FORMATS, ["dolby_atmos"]),
     ):
         mass.config.set_protocol_value(PLAYER_ID, key, value)
     return player
@@ -234,6 +235,27 @@ async def _get(mass: MusicAssistant, url: str) -> bytes:
         return await response.read()
 
 
+def _item_url(mass: MusicAssistant, item: QueueItem) -> str:
+    """Return the url the parts of the HLS stream of an item are under."""
+    return (
+        f"{mass.streams.base_url}/single/{SESSION_ID}/{item.queue_id}/{item.queue_item_id}"
+        f"/{PLAYER_ID}.eac3/"
+    )
+
+
+def _multivariant_playlist(media_playlist: str) -> str:
+    """Return the playlist of a passed through item, which names its media playlist."""
+    return (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Dolby Atmos",DEFAULT=YES,'
+        f'AUTOSELECT=YES,CHANNELS="16/JOC",URI="{media_playlist}"\n'
+        f'#EXT-X-STREAM-INF:BANDWIDTH={BIT_RATE * 1000},CODECS="ec-3",AUDIO="audio"\n'
+        f"{media_playlist}\n"
+    )
+
+
 async def _fetch(
     mass: MusicAssistant, item: QueueItem, parts: slice = slice(None)
 ) -> tuple[str, bytes, list[bytes]]:
@@ -243,7 +265,7 @@ async def _fetch(
     :param mass: The booted server.
     :param item: The queue item.
     :param parts: The segments to fetch.
-    :return: The playlist, the init segment and the segments.
+    :return: The playlist that lists the segments, the init segment and the segments.
     """
     url = await mass.streams.resolve_stream_url(
         PLAYER_ID,
@@ -258,6 +280,8 @@ async def _fetch(
     base = url.removesuffix(PLAYLIST_NAME)
     async with asyncio.timeout(60):
         playlist = (await _get(mass, url)).decode()
+        if "#EXT-X-STREAM-INF:" in playlist:
+            playlist = (await _get(mass, base + playlist.splitlines()[-1])).decode()
         (init,) = re.findall(r'#EXT-X-MAP:URI="([^"]+)"', playlist)
         names = [line for line in playlist.splitlines() if line and not line.startswith("#")]
         return (
@@ -303,7 +327,7 @@ async def test_the_player_gets_every_frame_of_the_file_untouched(
 
     playlist, init, segments = await _fetch(mass, item)
 
-    assert mass.streams.plays_original(item)
+    assert mass.streams.passes_through(item)
     assert _playlist_seconds(playlist) == [8.0, 8.0, 3.2]
     assert _frames(init + b"".join(segments)) == frames
     assert [len(_frames(init + segment)) for segment in segments] == [250, 250, 100]
@@ -325,6 +349,109 @@ async def test_two_runs_of_the_copy_give_the_same_segments(
 
     assert second_init == init
     assert last == segments[2]
+
+
+async def test_the_playlist_of_the_item_tells_that_it_is_atmos(
+    mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
+) -> None:
+    """The url of the item gives the multivariant playlist, which names the one with the segments."""
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+    base = _item_url(mass, item)
+
+    playlist = (await _get(mass, base + PLAYLIST_NAME)).decode()
+    media_playlist = (await _get(mass, base + MEDIA_PLAYLIST_NAME)).decode()
+
+    assert playlist == _multivariant_playlist("media.m3u8")
+    assert media_playlist == (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-TARGETDURATION:8\n"
+        "#EXT-X-MEDIA-SEQUENCE:0\n"
+        "#EXT-X-PLAYLIST-TYPE:VOD\n"
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        '#EXT-X-MAP:URI="init.mp4"\n'
+        "#EXTINF:8.000000,\n0.m4s\n"
+        "#EXTINF:8.000000,\n1.m4s\n"
+        "#EXTINF:3.200000,\n2.m4s\n"
+        "#EXT-X-ENDLIST\n"
+    )
+
+
+async def test_the_media_playlist_is_that_of_the_play_it_was_named_in(
+    mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
+) -> None:
+    """Its url keeps the start and the round, also once the next play of the item is loaded."""
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+    assert item.streamdetails is not None
+    item.streamdetails.seek_position = 11
+    base = _item_url(mass, item)
+
+    unnamed = (await _get(mass, f"{base}{PLAYLIST_NAME}")).decode()
+    first = (await _get(mass, f"{base}{PLAYLIST_NAME}?round=1")).decode()
+    # the next play of an item that repeats itself starts at its start
+    item.streamdetails.seek_position = 0
+    repeat = (await _get(mass, f"{base}{PLAYLIST_NAME}?round=2")).decode()
+    first_media = (await _get(mass, base + first.splitlines()[-1])).decode()
+    repeat_media = (await _get(mass, base + repeat.splitlines()[-1])).decode()
+
+    assert unnamed == _multivariant_playlist("media.m3u8?start=11")
+    assert first == _multivariant_playlist("media.m3u8?start=11&round=1")
+    assert repeat == _multivariant_playlist("media.m3u8?round=2")
+    assert "\n0.m4s?start=11\n" in first_media
+    assert len(_playlist_seconds(first_media)) == 2
+    assert "?" not in repeat_media
+    assert _playlist_seconds(repeat_media) == [8.0, 8.0, 3.2]
+
+
+async def test_both_playlists_are_of_one_play(
+    mass: MusicAssistant,
+    soundbar: PlayerProtocol,
+    file_source: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They come from one stream, and the item loads once and is served once."""
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+    base = _item_url(mass, item)
+    loaded = MagicMock(wraps=mass.player_queues.track_loaded_in_buffer)
+    monkeypatch.setattr(mass.player_queues, "track_loaded_in_buffer", loaded)
+    served = MagicMock(wraps=mass.streams._queue_stream_requests.mark_served_to_end)
+    monkeypatch.setattr(mass.streams._queue_stream_requests, "mark_served_to_end", served)
+    made = MagicMock(wraps=mass.streams._passthrough_hls_stream)
+    monkeypatch.setattr(mass.streams, "_passthrough_hls_stream", made)
+
+    await _get(mass, base + PLAYLIST_NAME)
+    # the setting counts from the next play on
+    mass.config.set_protocol_value(PLAYER_ID, CONF_PASSTHROUGH_FORMATS, [])
+    await _get(mass, base + MEDIA_PLAYLIST_NAME)
+    loaded.assert_not_called()
+    _, init, segments = await _fetch(mass, item)
+
+    assert _frames(init + b"".join(segments)) == _frames(tmp_path / "atmos.mp4")
+    made.assert_called_once()
+    loaded.assert_called_once_with(item.queue_id, item.queue_item_id)
+    served.assert_called_once_with(item.queue_id, SESSION_ID, item.queue_item_id)
+
+
+async def test_an_encode_in_the_same_codec_has_no_multivariant_playlist(
+    mass: MusicAssistant,
+    soundbar: PlayerProtocol,
+    file_source: str,
+    tmp_path: Path,
+    probed: dict[str, Any],
+) -> None:
+    """The url of an item in 5.1 that is encoded again gives the playlist with the segments."""
+    probed["profile"] = "Dolby Digital Plus"
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+
+    playlist = (await _get(mass, f"{_item_url(mass, item)}{PLAYLIST_NAME}?round=0")).decode()
+
+    assert not mass.streams.passes_through(item)
+    assert playlist.startswith("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:8\n")
+    assert '\n#EXT-X-MAP:URI="init.mp4"\n' in playlist
+    assert "\n0.m4s\n" in playlist
+    assert "STREAM-INF" not in playlist
+    assert MEDIA_PLAYLIST_NAME not in playlist
 
 
 @pytest.mark.parametrize("extension", ["mp4", "ec3", "mka"])
@@ -364,7 +491,7 @@ async def test_the_init_segment_is_that_of_the_file(
     assert described[start : start + size] in init
 
 
-async def test_a_file_that_opens_with_its_cover_plays_untouched(
+async def test_a_file_that_opens_with_its_cover_is_passed_through(
     mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
 ) -> None:
     """The audio of a file counts, also when a scan of its first stream found a picture."""
@@ -375,7 +502,7 @@ async def test_a_file_that_opens_with_its_cover_plays_untouched(
 
     _, init, segments = await _fetch(mass, item, slice(1))
 
-    assert mass.streams.plays_original(item)
+    assert mass.streams.passes_through(item)
     assert item.streamdetails is not None
     assert item.streamdetails.audio_format.codec_type == ContentType.EAC3
     assert _frames(init + segments[0]) == _frames(path)[:SEGMENT_FRAMES]
@@ -407,7 +534,7 @@ async def test_only_an_atmos_file_in_5_1_at_48_khz_qualifies(
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_a_file_without_atmos_gets_the_normal_stream(
@@ -423,7 +550,7 @@ async def test_a_file_without_atmos_gets_the_normal_stream(
 
     _, init, segments = await _fetch(mass, item, slice(1))
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
     assert not set(_frames(init + segments[0])) & set(_frames(tmp_path / "atmos.mp4"))
 
 
@@ -439,7 +566,7 @@ async def test_a_file_its_provider_does_not_open_gets_the_normal_stream(
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_a_streaming_provider_never_qualifies(
@@ -449,12 +576,12 @@ async def test_a_streaming_provider_never_qualifies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The audio of a music service is not handed on untouched, also not from a file it opens."""
+    """The audio of a music service is not passed through, also not from a file it opens."""
     monkeypatch.setattr(LocalFileSystemProvider, "is_streaming_provider", True)
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 @pytest.mark.parametrize(
@@ -480,19 +607,19 @@ async def test_only_a_track_in_one_local_file_qualifies(
     for key, value in changes.items():
         setattr(details, key, value)
 
-    assert await original_file.OriginalFiles(mass.streams.audio).identify(details) is None
+    assert await passthrough.PassthroughFiles(mass.streams.audio).identify(details) is None
 
 
-async def test_nothing_plays_untouched_unless_the_user_picked_it(
+async def test_nothing_is_passed_through_unless_the_user_picked_it(
     mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
 ) -> None:
     """Without the setting an Atmos file is not even looked at, and plays as before."""
-    mass.config.set_protocol_value(PLAYER_ID, CONF_PLAY_ORIGINAL_FORMATS, [])
+    mass.config.set_protocol_value(PLAYER_ID, CONF_PASSTHROUGH_FORMATS, [])
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
-    assert mass.streams.audio.original_files.get(item.streamdetails) is None
+    assert not mass.streams.passes_through(item)
+    assert mass.streams.audio.passthrough_files.get(item.streamdetails) is None
     assert mass.streams.queue_item_codec(soundbar, item) == ContentType.EAC3
 
 
@@ -515,7 +642,7 @@ async def test_a_player_that_does_not_declare_the_format_gets_the_normal_stream(
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_a_player_set_to_stereo_gets_the_normal_stream(
@@ -526,32 +653,32 @@ async def test_a_player_set_to_stereo_gets_the_normal_stream(
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_a_group_gets_the_normal_stream(
     mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
 ) -> None:
-    """One stream for several players is never the untouched file."""
+    """One stream for several players is never a passthrough."""
     soundbar._attr_group_members = [PLAYER_ID, OTHER_PLAYER_ID]
     soundbar.update_state()
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_a_player_that_gets_company_gets_the_normal_stream(
     mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
 ) -> None:
-    """An item that was to play untouched goes out as usual once the player leads a group."""
+    """An item that was to be passed through goes out as usual once the player leads a group."""
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
-    assert mass.streams.plays_original(item)
+    assert mass.streams.passes_through(item)
 
     soundbar._attr_group_members = [PLAYER_ID, OTHER_PLAYER_ID]
     soundbar.update_state()
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
     assert mass.streams.queue_item_codec(soundbar, item) == ContentType.FLAC
 
 
@@ -563,7 +690,7 @@ async def test_a_queue_that_plays_as_one_stream_gets_the_normal_stream(
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 @pytest.mark.parametrize(
@@ -579,7 +706,7 @@ async def test_another_speed_or_no_length_gives_the_normal_stream(
     """The file plays at normal speed, as an HLS stream that lists its length."""
     item = await _load_atmos(mass, soundbar, file_source, tmp_path, changes=changes)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_an_overlay_gives_the_normal_stream(
@@ -593,7 +720,7 @@ async def test_an_overlay_gives_the_normal_stream(
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_a_fade_into_the_item_gives_the_normal_stream(
@@ -606,7 +733,7 @@ async def test_a_fade_into_the_item_gives_the_normal_stream(
 
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 async def test_the_answer_stands_for_the_playback_session(
@@ -614,16 +741,16 @@ async def test_the_answer_stands_for_the_playback_session(
 ) -> None:
     """An item keeps its stream while its session plays, and is asked about again in the next."""
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
-    mass.config.set_protocol_value(PLAYER_ID, CONF_PLAY_ORIGINAL_FORMATS, [])
-    assert mass.streams.plays_original(item)
+    mass.config.set_protocol_value(PLAYER_ID, CONF_PASSTHROUGH_FORMATS, [])
+    assert mass.streams.passes_through(item)
 
     mass.player_queues.queue_data(item.queue_id).session_id = "next session"
 
-    assert not mass.streams.plays_original(item)
+    assert not mass.streams.passes_through(item)
 
 
 @pytest.mark.parametrize("atmos_first", [True, False])
-async def test_an_untouched_item_is_never_crossfaded(
+async def test_a_passed_through_item_is_never_crossfaded(
     mass: MusicAssistant,
     soundbar: PlayerProtocol,
     file_source: str,
@@ -640,7 +767,7 @@ async def test_an_untouched_item_is_never_crossfaded(
     items = await _load(mass, soundbar, file_source, *(files if atmos_first else reversed(files)))
     mass.player_queues.set_crossfade(items[0].queue_id, True)
 
-    assert [mass.streams.plays_original(item) for item in items] == [atmos_first, not atmos_first]
+    assert [mass.streams.passes_through(item) for item in items] == [atmos_first, not atmos_first]
     assert not mass.streams.audio.crossfade_allowed(
         items[0],
         crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE,
@@ -654,7 +781,7 @@ async def test_an_untouched_item_is_never_crossfaded(
     assert _frames(init + b"".join(segments)) == _frames(atmos)
 
 
-async def test_a_repeated_item_plays_untouched_with_crossfade_on(
+async def test_a_repeated_item_is_passed_through_with_crossfade_on(
     mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
 ) -> None:
     """A file has no mixes, so a queue that repeats it can serve the same stream again."""
@@ -685,6 +812,7 @@ async def test_the_setting_wins_over_the_dsp_and_the_report_tells_so(
     assert details is not None
     assert details.audio_format.codec_type == ContentType.EAC3
     assert details.audio_format.channels == 6
+    assert details.audio_format.spatial_format == SpatialFormat.DOLBY_ATMOS
     assert details.volume_normalization_mode == VolumeNormalizationMode.DISABLED
     chain = details.audio_processing
     assert chain is not None
@@ -699,6 +827,7 @@ async def test_the_setting_wins_over_the_dsp_and_the_report_tells_so(
     assert output.output_format.content_type == ContentType.EAC3
     assert (output.output_format.sample_rate, output.output_format.channels) == (RATE, 6)
     assert output.output_format.bit_rate == BIT_RATE
+    assert output.output_format.spatial_format == SpatialFormat.DOLBY_ATMOS
     assert output.fidelity.bit_perfect
 
 
@@ -740,10 +869,10 @@ async def test_playback_starts_and_goes_on_without_decoded_audio(
     )
 
 
-async def test_an_untouched_item_is_not_decoded_ahead(
+async def test_a_passed_through_item_is_not_decoded_ahead(
     mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
 ) -> None:
-    """The preparation of the next item makes no buffer for one that plays untouched."""
+    """The preparation of the next item makes no buffer for one that is passed through."""
     plain, atmos = tmp_path / "plain.flac", tmp_path / "atmos.mp4"
     first, after = await _load(
         mass,
@@ -757,7 +886,7 @@ async def test_an_untouched_item_is_not_decoded_ahead(
     assert preparation is not None
     await preparation
 
-    assert mass.streams.plays_original(after)
+    assert mass.streams.passes_through(after)
     assert after.streamdetails is not None
     assert after.streamdetails.buffer is None
 
@@ -765,9 +894,9 @@ async def test_an_untouched_item_is_not_decoded_ahead(
 async def test_a_stream_that_carries_the_item_some_other_way_is_decoded(
     mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
 ) -> None:
-    """A reader of the decoded audio gets it, also of an item that was to play untouched."""
+    """A reader of the decoded audio gets it, also of an item that was to be passed through."""
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
-    assert mass.streams.plays_original(item)
+    assert mass.streams.passes_through(item)
     pcm_format = AudioFormat(
         content_type=ContentType.PCM_S16LE, sample_rate=RATE, bit_depth=16, channels=2
     )
@@ -819,18 +948,18 @@ async def test_only_a_file_that_can_hold_the_format_is_probed(
     path = tmp_path / name
     path.touch()
     probe = AsyncMock(return_value=None)
-    monkeypatch.setattr(original_file, "probe_audio_stream", probe)
+    monkeypatch.setattr(passthrough, "probe_audio_stream", probe)
     details = file_details(path, AudioFormat(content_type=ContentType.UNKNOWN), file_source)
 
-    assert await original_file.OriginalFiles(mass.streams.audio).identify(details) is None
+    assert await passthrough.PassthroughFiles(mass.streams.audio).identify(details) is None
 
     assert probe.await_count == probes
 
 
 def test_the_local_source_scans_every_file_that_can_hold_a_format() -> None:
     """An extension that is never in the library would be listed for nothing."""
-    for original_format in original_file.ORIGINAL_FORMATS:
-        assert original_format.extensions <= TRACK_EXTENSIONS
+    for passthrough_format in passthrough.PASSTHROUGH_FORMATS:
+        assert passthrough_format.extensions <= TRACK_EXTENSIONS
 
 
 @pytest.mark.parametrize("part", ["init.mp4", "0.m4s"])
@@ -843,10 +972,7 @@ async def test_a_file_that_is_gone_fails_the_item(
 ) -> None:
     """A request for either part of a removed file tells the queue that its source failed."""
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
-    base = (
-        f"{mass.streams.base_url}/single/{SESSION_ID}/{item.queue_id}/{item.queue_item_id}"
-        f"/{PLAYER_ID}.eac3/"
-    )
+    base = _item_url(mass, item)
     await _get(mass, base + PLAYLIST_NAME)
     (tmp_path / "atmos.mp4").unlink()
 

@@ -60,6 +60,7 @@ from music_assistant.constants import DYNAMIC_PLAYLIST_SAMPLE_SIZE
 from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.music.constants import DYNAMIC_RADIO_BASE_SAMPLE_SIZE
 from music_assistant.controllers.music.favorites import with_user_favorites
+from music_assistant.controllers.music.listing_cache import invalidate_listings
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     set_current_user,
@@ -567,6 +568,7 @@ class SmartPlaylistProvider(PluginProvider):
         await self._save_rules(prov_id, parsed_rules)
 
         if library_item:
+            await invalidate_listings(self.mass, library_item)
             await self._update_playlist_description(
                 library_item.item_id, self._description_for(prov_id, parsed_rules)
             )
@@ -1429,7 +1431,7 @@ class SmartPlaylistProvider(PluginProvider):
                 self.logger.warning("Could not resolve seed %s: %s", uri, exc)
                 continue
             try:
-                seeds.append(await ctrl.get(item_id, provider))
+                seeds.append(await ctrl.get(item_id, provider, allow_update_metadata=False))
             except (MusicAssistantError, OSError, ClientError) as exc:
                 self.logger.warning("Could not resolve seed %s: %s", uri, exc)
         if not seeds:

@@ -138,12 +138,19 @@ async def test_non_hi_res_model_plays_every_codec_in_16_bit() -> None:
 def test_a_soundbar_with_dolby_digital_plus_plays_5_1_in_that_codec_only(
     model: str, model_id: str | None
 ) -> None:
-    """Such a soundbar lists six channels in that codec, and in nothing else."""
+    """Such a soundbar lists six channels in that codec alone, and decodes its Atmos itself."""
     player = _make_player(model, model_id=model_id)
 
     six_channel_formats = [x for x in player.playable_formats if 6 in x.channels]
     assert six_channel_formats == [
-        PlayableFormat(ContentType.EAC3, (48000,), (16, 24), (Delivery.HLS,), channels=(2, 6))
+        PlayableFormat(
+            ContentType.EAC3,
+            (48000,),
+            (16, 24),
+            (Delivery.HLS,),
+            channels=(2, 6),
+            passthrough=True,
+        )
     ]
     assert [x for x in player.playable_formats if x not in six_channel_formats] == _make_player(
         "Beam"
@@ -168,6 +175,7 @@ def test_a_speaker_that_is_not_listed_for_5_1_stays_stereo(
     player = _make_player(model, model_id=model_id)
 
     assert {x.channels for x in player.playable_formats} == {(2,)}
+    assert not any(x.passthrough for x in player.playable_formats)
 
 
 def test_dolby_digital_plus_is_no_playback_quality() -> None:

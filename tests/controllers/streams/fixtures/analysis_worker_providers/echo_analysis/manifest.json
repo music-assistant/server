@@ -1,0 +1,9 @@
+{
+  "type": "audio_analysis",
+  "domain": "echo_analysis",
+  "name": "Echo analysis",
+  "description": "Analysis provider without models, for the boot test of the analysis worker.",
+  "codeowners": ["@music-assistant"],
+  "multi_instance": false,
+  "builtin": false
+}
