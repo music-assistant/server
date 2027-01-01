@@ -1,6 +1,7 @@
 """Fixtures for testing Music Assistant."""
 
 import asyncio
+import gc
 import logging
 import os
 import pathlib
@@ -67,6 +68,17 @@ def pytest_report_to_serializable() -> Generator[None, object, object]:
     """
     data = yield
     return utf8_safe(data)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def freeze_objects_of_earlier_tests() -> None:
+    """Leave the objects that are alive when a test file starts out of garbage collection."""
+    # A full collection holds the whole process still while it walks every object it tracks:
+    # seconds on a CI runner once a process holds the millions of objects of thousands of
+    # tests, inside whatever test runs then. Frozen objects are skipped, but never freed, so
+    # this runs per file: a test's objects are often still referenced as the next test starts.
+    gc.collect()
+    gc.freeze()
 
 
 @pytest.fixture(autouse=True)
