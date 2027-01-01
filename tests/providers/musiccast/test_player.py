@@ -424,7 +424,7 @@ async def test_group_leader_lists_its_members(
 async def test_capabilities_become_player_options(
     network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each capability of the zone is an option of the matching type, sensors read only."""
+    """Each capability of the zone but the volume in dB is an option of the matching type."""
     player = network.player("A___main")
     add_capabilities(player.zone_device.zone_data)
     player.upnp_update_helper = UpnpUpdateHelper(

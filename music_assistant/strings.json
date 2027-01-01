@@ -1281,11 +1281,23 @@
     "adaptive_drc": {
       "name": "Adaptive DRC"
     },
+    "adaptive_dsp_level": {
+      "name": "Adaptive DSP level"
+    },
     "audio_delay": {
       "name": "Audio delay"
     },
     "audio_input_format": {
       "name": "Audio input format"
+    },
+    "auro_3d_listening_mode": {
+      "name": "Auro-3D listening mode"
+    },
+    "auro_matic_preset": {
+      "name": "Auro-Matic preset"
+    },
+    "auro_matic_strength": {
+      "name": "Auro-Matic strength"
     },
     "balance": {
       "name": "Balance"
@@ -1329,6 +1341,15 @@
     "extra_bass": {
       "name": "Extra bass"
     },
+    "hdmi_out_1": {
+      "name": "HDMI out 1"
+    },
+    "hdmi_out_2": {
+      "name": "HDMI out 2"
+    },
+    "hdmi_out_3": {
+      "name": "HDMI out 3"
+    },
     "ir_repeater": {
       "name": "IR repeater"
     },
@@ -1346,6 +1367,9 @@
     },
     "loudness": {
       "name": "Loudness"
+    },
+    "mono": {
+      "name": "Mono"
     },
     "music_surround_level": {
       "name": "Surround level (music)"
