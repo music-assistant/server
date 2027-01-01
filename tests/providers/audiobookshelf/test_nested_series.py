@@ -4,17 +4,23 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aioaudiobookshelf.schema.library import LibraryMediaType as AbsLibraryMediaType
 from aioaudiobookshelf.schema.shelf import SeriesShelf, ShelfSeries
 from aioaudiobookshelf.schema.shelf import ShelfId as AbsShelfId
 from aioaudiobookshelf.schema.shelf import ShelfType as AbsShelfType
+from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import MediaItemCollection, MediaItemType
 
+from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audiobookshelf import Audiobookshelf
 from music_assistant.providers.audiobookshelf.constants import CONF_NEST_SERIES
-from music_assistant.providers.audiobookshelf.helpers import LibraryHelper, get_series_ancestors
+from music_assistant.providers.audiobookshelf.helpers import (
+    LibrariesHelper,
+    get_series_ancestors,
+)
 
 from .abs_items import expanded_book
 
@@ -56,6 +62,21 @@ def _nest_series(provider: Audiobookshelf, enabled: bool = True) -> Mock:
     listing = Mock(side_effect=_pages)
     provider._client.get_library_series = listing  # type: ignore[method-assign]
     return listing
+
+
+async def _sync(provider: Audiobookshelf) -> None:
+    """Sync the audiobooks, without storing any. The podcast library has no series to ask for."""
+    libraries = [
+        SimpleNamespace(id_="lib1", name="Audiobooks", media_type=AbsLibraryMediaType.BOOK),
+        SimpleNamespace(id_="lib2", name="Podcasts", media_type=AbsLibraryMediaType.PODCAST),
+    ]
+    provider._client.get_all_libraries = AsyncMock(return_value=libraries)  # type: ignore[method-assign]
+    provider._client.get_my_user = AsyncMock()  # type: ignore[method-assign]
+    with (
+        patch.object(MusicProvider, "sync_library", AsyncMock()),
+        patch.object(provider, "_set_playlog_from_user", AsyncMock()),
+    ):
+        await provider.sync_library(MediaType.AUDIOBOOK)
 
 
 @pytest.mark.parametrize(
@@ -133,27 +154,24 @@ async def test_audiobook_series(
         )
     )
 
-    for _ in range(2):
-        book = await provider.get_audiobook("book1")
-        assert book.metadata.collections == expected
+    await _sync(provider)
+    # the option only counts from the next sync on, until then the library keeps its series
+    provider.config.get_value.side_effect = (  # type: ignore[attr-defined]
+        lambda key, default=None: not enabled if key == CONF_NEST_SERIES else default
+    )
+    # as after a restart
+    provider.libraries = LibrariesHelper.from_dict(provider.libraries.to_dict())
+
+    book = await provider.get_audiobook("book1")
+
+    assert book.metadata.collections == expected
     assert listing.call_count == listings
-
-
-async def test_discover_lists_no_series_of_podcast_libraries(provider: Audiobookshelf) -> None:
-    """The rows on Discover only ask for the series of the audiobook library."""
-    listing = _nest_series(provider)
-    provider.libraries.podcasts["lib2"] = LibraryHelper(name="Podcasts")
-    provider.mass.music.audiobooks.library_items = AsyncMock(return_value=[])  # type: ignore[method-assign]
-    provider._client.get_library_personalized_view = AsyncMock(return_value=[])  # type: ignore[method-assign]
-
-    await provider._fetch_recommendation_payload()
-
-    assert [x.kwargs for x in listing.call_args_list] == [{"library_id": "lib1"}]
 
 
 async def test_shelf_with_a_nested_series(provider: Audiobookshelf) -> None:
     """A series shelf also shows a nested series, which the collapsed listing does not have."""
     _nest_series(provider)
+    await _sync(provider)
     top_level = SimpleNamespace(item_id=f"audiobook___{INSTANCE_ID}___Cosmere")
     nested = SimpleNamespace(item_id=f"audiobook___{INSTANCE_ID}___Cosmere/Mistborn")
     provider.mass.music.audiobooks.get_collection = AsyncMock(  # type: ignore[method-assign]
@@ -171,7 +189,7 @@ async def test_shelf_with_a_nested_series(provider: Audiobookshelf) -> None:
         [shelf],
         items_by_shelf_id,
         {top_level.item_id: top_level},  # type: ignore[dict-item]
-        await provider._get_series_ancestors("lib1"),
+        provider._get_series_ancestors("lib1"),
     )
 
     assert items_by_shelf_id == {AbsShelfId.CONTINUE_SERIES: [[nested, top_level]]}

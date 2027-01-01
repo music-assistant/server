@@ -131,6 +131,7 @@ from music_assistant.helpers.collections import (
     get_collection_item_id,
     get_collection_path_from_item_id,
     merge_collections,
+    order_items_below,
     place_subfolders,
 )
 from music_assistant.helpers.compare import compare_media_item
@@ -1077,6 +1078,11 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if db_row["name"] is None:
                 own_items.extend(row_items)
             elif row_items:
+                row_items = UniqueList(
+                    order_items_below(
+                        path._replace(titles=(*path.titles, db_row["name"])), row_items
+                    )
+                )
                 subfolders.append(
                     self._parse_collection_row(
                         db_row, row_items, hidden_sources, parents=path.titles

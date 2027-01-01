@@ -14,14 +14,6 @@ if TYPE_CHECKING:
 
 
 @dataclass(kw_only=True)
-class LibraryHelper(DataClassDictMixin):
-    """Lib name + media items' uuids."""
-
-    name: str
-    item_ids: set[str] = field(default_factory=set)
-
-
-@dataclass(kw_only=True)
 class NarratorHelper(DataClassDictMixin):
     """Store narrator's name and id."""
 
@@ -34,11 +26,21 @@ class NarratorHelper(DataClassDictMixin):
 
 
 @dataclass(kw_only=True)
-class SeriesHelper:
+class SeriesHelper(DataClassDictMixin):
     """Store series' name and id."""
 
     id_: str
     name: str
+
+
+@dataclass(kw_only=True)
+class LibraryHelper(DataClassDictMixin):
+    """Lib name + media items' uuids."""
+
+    name: str
+    item_ids: set[str] = field(default_factory=set)
+    # ABS series id -> the series above it, as of the last sync
+    series_ancestors: dict[str, list[SeriesHelper]] = field(default_factory=dict)
 
 
 @dataclass(kw_only=True)

@@ -1,7 +1,9 @@
 """Helpers for collections."""
 
-from collections import deque
+from collections import defaultdict
 from collections.abc import Container, Iterable, Iterator, Sequence
+from contextlib import suppress
+from operator import itemgetter
 from typing import Any, NamedTuple
 from urllib.parse import quote, unquote
 
@@ -14,6 +16,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import COLLECTION_ITEM_ID_SEPARATOR
+from music_assistant.helpers.json import json_loads
 
 
 class CollectionPath(NamedTuple):
@@ -146,33 +149,47 @@ def place_subfolders[ItemT: MediaItem](
     :param subfolders: The subfolders of the folder, which keep their order otherwise.
     :param own_items: The items directly in the folder, in order.
     """
-    placed = [
+
+    def _position(item: ItemT | MediaCollection[ItemT]) -> tuple[Any, ...]:
+        if isinstance(item, MediaCollection):
+            return _get_position(path, item.items, item.name)
+        return _get_position(path, (item,))
+
+    return sorted((*subfolders, *own_items), key=_position)
+
+
+def order_items_below[ItemT: MediaItem](
+    path: CollectionPath, items: Iterable[ItemT]
+) -> list[ItemT]:
+    """
+    Return all items below a folder in the order of its content, at every level.
+
+    :param path: The path of the folder.
+    :param items: The items in the folder and its subfolders.
+    """
+    level = len(path.titles)
+    own_items: list[ItemT] = []
+    by_subfolder: defaultdict[str, list[ItemT]] = defaultdict(list)
+    for item in items:
+        for entry in item.metadata.collections or ():
+            titles = (*entry.parents, entry.title)
+            if entry.provider_instance != path.provider_instance or titles[:level] != path.titles:
+                continue
+            if len(titles) == level:
+                own_items.append(item)
+            else:
+                by_subfolder[titles[level]].append(item)
+    parts = [
         (
-            min(
-                (
-                    key
-                    for item in subfolder.items
-                    for key in _sequence_keys(item, path, subfolder.name)
-                ),
-                default=None,
-            ),
-            subfolder,
+            _get_position(path, below, title),
+            order_items_below(path._replace(titles=(*path.titles, title)), below),
         )
-        for subfolder in subfolders
+        for title, below in by_subfolder.items()
     ]
-    pending = deque(sorted(placed, key=lambda x: (x[0] is not None, x[0] or ())))
-    result: list[ItemT | MediaCollection[ItemT]] = []
-    for item in own_items:
-        item_key = min(_sequence_keys(item, path), default=None)
-        while pending:
-            subfolder_key, subfolder = pending[0]
-            if subfolder_key is not None and item_key is not None and subfolder_key >= item_key:
-                break
-            result.append(subfolder)
-            pending.popleft()
-        result.append(item)
-    result.extend(subfolder for _, subfolder in pending)
-    return result
+    parts.extend((_get_position(path, (item,)), [item]) for item in own_items)
+    parts.sort(key=itemgetter(0))
+    # an item can be in several subfolders
+    return list(dict.fromkeys(item for _, part in parts for item in part))
 
 
 def has_available_item(items: Iterable[MediaItem | MediaCollection[Any]]) -> bool:
@@ -185,6 +202,16 @@ def has_available_item(items: Iterable[MediaItem | MediaCollection[Any]]) -> boo
     # a collapsed collection carries no provider mappings of its own, so its
     # inherited `available` is always false: look at the items it holds instead
     return any(item.available for item in flatten_collection(items))
+
+
+def _get_position(
+    path: CollectionPath, items: Iterable[MediaItem], subfolder: str | None = None
+) -> tuple[Any, ...]:
+    """Return the sort key of an item in a folder, or of a subfolder with the given items."""
+    first = min((x for item in items for x in _sequence_keys(item, path, subfolder)), default=None)
+    if first is None:
+        return (2,) if subfolder is None else (0,)
+    return (1, first, subfolder is not None)
 
 
 def _sequence_keys(
@@ -203,8 +230,12 @@ def _sequence_keys(
             or (sequence := sequences[level - 1]) is None
         ):
             continue
-        # numbers before text, like the order of the items within a collection
-        try:
-            yield (False, float(sequence), "")
-        except ValueError:
-            yield (True, 0, sequence.lower() if isinstance(sequence, str) else "")
+        # numbers before text, like the listing query, which takes a text as JSON for that
+        number = sequence
+        if isinstance(sequence, str):
+            with suppress(ValueError):
+                number = json_loads(sequence)
+        if isinstance(number, int | float) and not isinstance(number, bool):
+            yield (False, float(number), "")
+        else:
+            yield (True, 0, str(sequence).lower())

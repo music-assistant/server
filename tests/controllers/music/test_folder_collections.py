@@ -403,7 +403,7 @@ async def test_audiobook_folders_next_to_a_series(mass: MusicAssistant) -> None:
 
 
 async def test_nested_series_is_placed_by_its_first_book(mass: MusicAssistant) -> None:
-    """A nested series sits among the books of its parent, or first when its place is unknown."""
+    """A nested series sits among the books of its parent, at every level."""
     books: tuple[tuple[str, str, str | None, list[float | str | None]], ...] = (
         ("Book 10", "Saga", "10", []),
         ("Book 1", "Saga", "1", []),
@@ -413,11 +413,12 @@ async def test_nested_series_is_placed_by_its_first_book(mass: MusicAssistant) -
         ("Book 2", "Arc", "1", ["2"]),
         ("Book 11", "Late Arc", "1", ["11"]),
         ("Extra", "Unplaced", "1", [None]),
+        ("Book 2b", "Inner Arc", "1", ["2.5", "1.5"]),
     )
     for name, title, sequence, parent_sequences in books:
         entry = MediaItemCollection(
             title=title,
-            parents=["Saga"][: len(parent_sequences)],
+            parents=["Saga", "Arc"][: len(parent_sequences)],
             provider_instance=ACCOUNT_A,
             sequence=sequence,
             parent_sequences=parent_sequences,
@@ -435,7 +436,7 @@ async def test_nested_series_is_placed_by_its_first_book(mass: MusicAssistant) -
         "Late Arc",
         "No number",
     ]
-    assert [x.name for x in flatten_collection(saga.items)][2:4] == ["Book 2", "Book 3"]
+    assert [x.name for x in flatten_collection(saga.items)][2:5] == ["Book 2", "Book 2b", "Book 3"]
 
 
 @pytest.mark.parametrize(
