@@ -21,7 +21,7 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, cast
 
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.media_items import MediaItemPalette
 
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
@@ -86,10 +86,9 @@ REPORT_DELAY_SECONDS = 0.25
 # How long a tap waits for more audio, or for a player to play, before it looks
 # again at what plays and at the frames that are due.
 IDLE_POLL_SECONDS = 0.5
-# The analysis of a track that plays for the first time lands ~5-10s into it.
-# Capped so a track that will never have one stops asking.
+# How often a tap looks for the analysis of a track that plays for the first time. That
+# needs all audio of the track, so it lands seconds into it, or minutes for a long one.
 ANALYSIS_RETRY_SECONDS = 3.0
-ANALYSIS_RETRY_ATTEMPTS = 30
 # How far behind now a viewer still gets frames. It draws the newest past frame at
 # once, and the rest is the lead ahead.
 BACKLOG_PAST_SECONDS = 1.0
@@ -724,15 +723,19 @@ class VisualizerSource:
         )
 
     async def _hydrate_analysis(self, tap: Tap, item: QueueItem, cursor: TrackCursor) -> None:
-        """Wait for the analysis of a track and fan it out."""
+        """Wait for the analysis of a track, as long as it plays, and fan it out."""
         streamdetails = item.streamdetails
         if streamdetails is None:
             return
-        # smart_fades is the only AA provider that produces beats. Without it,
-        # no amount of waiting will turn any up.
-        if not self.mass.streams.audio_analysis.smart_fades_provider_available:
+        # smart_fades is the only AA provider that produces beats, and it only takes tracks.
+        # Without it, or for anything else, no amount of waiting will turn any up.
+        if (
+            streamdetails.media_type is not MediaType.TRACK
+            or not self.mass.streams.audio_analysis.smart_fades_provider_available
+        ):
             return
-        for _ in range(ANALYSIS_RETRY_ATTEMPTS):
+        # the next timeline cancels this, but there is none once the last subscriber is gone
+        while tap.subscribers:
             analysis = await self.mass.streams.audio_analysis.get_audio_analysis(
                 streamdetails.item_id,
                 streamdetails.provider,
@@ -740,13 +743,10 @@ class VisualizerSource:
                 priority=(SMART_FADES_ANALYSIS_DOMAIN,),
             )
             if analysis is not None:
-                break
+                tap.analysis = (item.queue_item_id, analysis)
+                self._fan_out_analysis(tap, item, analysis, cursor)
+                return
             await asyncio.sleep(ANALYSIS_RETRY_SECONDS)
-        else:
-            self.logger.debug("No analysis for %s", streamdetails.uri)
-            return
-        tap.analysis = (item.queue_item_id, analysis)
-        self._fan_out_analysis(tap, item, analysis, cursor)
 
     def _fan_out_analysis(
         self, tap: Tap, item: QueueItem, analysis: AudioAnalysisData, cursor: TrackCursor

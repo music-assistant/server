@@ -26,7 +26,7 @@ unsubscribe = self.mass.streams.visualizer.subscribe(
 
 The callback gets a `VisualizerFrame`, a `VisualizerReset`, the `VisualizerColors` or a `VisualizerTrack`. These are the messages of the [wire format](#wire-format) below: `data` of a frame is its payload, a reset is `stream/clear` or `stream/end`.
 
-The numbers and values of the types are those of the visualizer role of Sendspin, with the waveform and the track added, so a client can draw both with the same code. That role itself only has the audio of players that play over Sendspin. Spectrum, loudness and onsets are computed by `aiosendspin`, which comes with the Sendspin provider: a server without it offers waveform, beats and colors only.
+The numbers and values of the types are those of the visualizer role of Sendspin, with the waveform and the track added, so a client can draw both with the same code. That role itself only has the audio of players that play over Sendspin. Spectrum, loudness and onsets are computed by `aiosendspin`, which comes with the Sendspin provider: a server without it offers waveform, beats, colors and the track only.
 
 ## From a Position to the Clock
 
@@ -64,7 +64,11 @@ Five seconds is too short to build up to something. So a visualizer can ask for 
 
 Every new timeline starts with one, so what a visualizer knew of the last track ends there. Without an analysis it holds the length only, and another one follows when the analysis is ready. Of a live stream nothing is known.
 
-Smart Fades analyzes a track while it plays for the first time, and needs all of its audio for it. Most sources hand that out in a few seconds. One that does so at playing speed (`StreamDetails.is_realtime`) has it at the end of the track only, so there it counts from the second play on.
+Smart Fades analyzes a track while it plays for the first time, and needs all of its audio for it. A tap looks for that analysis as long as the track plays:
+
+- Most sources hand out their audio in a few seconds. A track that does not fit in the playback buffer takes longer, until enough of it has played.
+- A source that hands it out at playing speed (`StreamDetails.is_realtime`) has all of it at the end of the track only, so there it counts from the second play on.
+- A track in which Smart Fades finds no beat never gets an analysis, and neither does one over half an hour, an audiobook or a podcast.
 
 ## One Level for Every Track
 

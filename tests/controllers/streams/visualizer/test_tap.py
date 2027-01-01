@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.media_items import AudioFormat, MediaItemPalette
 
 from music_assistant.controllers.player_queues.state import ReportedPosition
@@ -105,8 +105,9 @@ def _source() -> VisualizerSource:
 
 
 def _item(loudness: float | None = None, item_id: str = "item-1") -> Mock:
-    """Return a queue item of 200 seconds, with its loudness in LUFS when that is known."""
-    return Mock(queue_item_id=item_id, duration=200, streamdetails=Mock(loudness=loudness))
+    """Return a track of 200 seconds in a queue, with its loudness in LUFS when that is known."""
+    streamdetails = Mock(loudness=loudness, media_type=MediaType.TRACK)
+    return Mock(queue_item_id=item_id, duration=200, streamdetails=streamdetails)
 
 
 def _buffer(**fields: Any) -> Mock:
@@ -822,6 +823,7 @@ async def test_hydrate_analysis_caches_the_fetched_analysis() -> None:
         return_value=analysis
     )
     tap = Tap("player-1")
+    _watch(tap, VisualizerType.BEAT)
     cursor = _cursor(anchor_us=server_now_us())
     await source._hydrate_analysis(tap, _item(), cursor)
     assert tap.analysis == ("item-1", analysis)
@@ -829,16 +831,41 @@ async def test_hydrate_analysis_caches_the_fetched_analysis() -> None:
 
 
 async def test_an_analysis_is_waited_for_until_it_is_there() -> None:
-    """A first play has none yet, and one without beats still tells of the track."""
+    """It needs all audio of the track, which takes minutes when that outgrows the buffer."""
     source = VisualizerSource(Mock(), Mock())
     analysis = AudioAnalysisData(rms_energy=[1.0])
-    fetch = AsyncMock(side_effect=[None, None, analysis])
+    fetch = AsyncMock(side_effect=[*[None] * 200, analysis])
     source.mass.streams.audio_analysis.get_audio_analysis = fetch  # type: ignore[method-assign]
     tap = Tap("player-1")
     messages = _watch(tap, VisualizerType.TRACK)
     with patch(ANALYSIS_RETRY_SECONDS, 0):
         await source._hydrate_analysis(tap, _item(), _cursor(anchor_us=5))
     assert messages == [VisualizerTrack(start_us=5, duration=200, energy=b"\xff")]
+
+
+@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.PODCAST_EPISODE])
+async def test_only_a_track_waits_for_an_analysis(media_type: MediaType) -> None:
+    """Anything else never gets one, and a station plays for hours."""
+    source = VisualizerSource(Mock(), Mock())
+    fetch = AsyncMock(return_value=None)
+    source.mass.streams.audio_analysis.get_audio_analysis = fetch  # type: ignore[method-assign]
+    tap = Tap("player-1")
+    _watch(tap, VisualizerType.TRACK)
+    item = _item()
+    item.streamdetails.media_type = media_type
+    async with asyncio.timeout(1):
+        await source._hydrate_analysis(tap, item, _cursor())
+    fetch.assert_not_awaited()
+
+
+async def test_nothing_waits_for_an_analysis_once_nobody_is_left() -> None:
+    """The last subscriber can drop out on the very message that starts a timeline."""
+    source = VisualizerSource(Mock(), Mock())
+    fetch = AsyncMock(return_value=None)
+    source.mass.streams.audio_analysis.get_audio_analysis = fetch  # type: ignore[method-assign]
+    async with asyncio.timeout(1):
+        await source._hydrate_analysis(Tap("player-1"), _item(), _cursor())
+    fetch.assert_not_awaited()
 
 
 async def test_beats_that_come_after_a_move_are_on_the_moved_timeline(clock: Mock) -> None:
@@ -852,6 +879,7 @@ async def test_beats_that_come_after_a_move_are_on_the_moved_timeline(clock: Moc
     source = _source()
     source.mass.streams.audio_analysis.get_audio_analysis = analyse  # type: ignore[method-assign]
     tap = Tap("player-1")
+    _watch(tap, VisualizerType.BEAT)
     item = _item()
     cursor = source._align(tap, None, item, 5.0, _buffer())
     hydrating = asyncio.create_task(source._hydrate_analysis(tap, item, cursor))
