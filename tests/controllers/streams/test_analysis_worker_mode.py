@@ -707,12 +707,12 @@ async def test_a_refused_protocol_is_told_as_the_reason(
 @pytest.mark.parametrize(
     "first_message",
     [
-        (MessageType.AUDIO, b"\x00" * 8),
+        (MessageType.END, START[1]),
         (MessageType.START, b"[]"),
         (MessageType.START, json.dumps({"sample_rate": 48000, "duration": 3.0}).encode()),
         (MessageType.START, json.dumps({"sample_rate": "fast", "providers": {}}).encode()),
     ],
-    ids=["audio first", "no fields", "no providers", "no sample rate"],
+    ids=["no start", "no fields", "no providers", "no sample rate"],
 )
 async def test_a_link_that_does_not_start_with_a_valid_start_is_closed(
     virtual_clock: None,  # noqa: ARG001
@@ -1010,6 +1010,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
         finally:
             await mass.stop_analysis_worker()
         assert [*states, mass.state] == [CoreState.RUNNING, CoreState.STOPPED]
+        assert worker._http_session is not None
+        assert worker._http_session.closed
         await _wait_until(lambda: rig.pool.connections_of(WORKER_ID) == [], "the end of the links")
 
         # a worker that starts again is still paired, until the server removes it

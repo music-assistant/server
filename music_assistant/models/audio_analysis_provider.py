@@ -433,8 +433,6 @@ class AudioAnalysisProvider(Provider):
         :param settings: Values of analysis_settings to use in place of the config.
         :raises AudioAnalysisError: When the analysis fails, with its reason and retry time.
         """
-        if self.unloading:
-            return None
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return None
         session_id = uuid4().hex
