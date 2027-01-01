@@ -78,7 +78,7 @@ def _record(
     :param b_reflection: Delay in samples after B's direct sound and level in dB of a reflection.
     :param wobble_s: How far the speakers' playback timing wanders back and forth.
     :param roll_off_hz: Below this both speakers play steeply quieter, like small speakers.
-    :param drift_ppm: How fast the phone's clock runs, in parts per million.
+    :param drift_ppm: Parts per million the phone's clock runs fast, a divisor of a million.
     """
     played = np.concatenate([np.zeros((int(LEAD_S * FS), 2)), schedule.audio])
     if wobble_s:
@@ -167,10 +167,12 @@ def test_analysis_times_the_direct_sound_before_a_stronger_reflection(schedule: 
 
 
 def test_analysis_times_a_long_schedule() -> None:
-    """Markers are found where a fast clock moves them far over a long schedule."""
-    long_schedule = build_schedule(ScheduleSpec(["A", "B"], sweep_l=1.0))
+    """Markers are found on a fast clock in a noisy room's schedule with the level check."""
+    long_schedule = build_schedule(
+        ScheduleSpec(["A", "B"], sweep_l=1.0, level_check_db=0.0, level_check_gap_s=3.0)
+    )
 
-    # a clock this fast moves the last marker 15 ms away from its place in the schedule
+    # a clock this fast moves the last marker 19 ms away from its place in the schedule
     result = analyze_spot(_record(long_schedule, drift_ppm=250.0), FS, long_schedule)
 
     assert not result.issues
