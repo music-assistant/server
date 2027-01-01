@@ -18,6 +18,7 @@ def _provider(selected: list[str]) -> HomeAssistantPlayerProvider:
     provider.config = MagicMock(instance_id="hass_players")
     provider.config.get_value.return_value = selected
     provider._entity_players = {entity_id: MagicMock() for entity_id in selected}
+    provider._updates_in_setup = {entity_id: [({"s": "idle"}, ())] for entity_id in selected}
     return provider
 
 
@@ -32,6 +33,7 @@ def test_a_forgotten_entity_leaves_the_entities_of_the_provider() -> None:
         "hass_players", CONF_PLAYERS, ["media_player.kitchen"]
     )
     assert list(provider._entity_players) == ["media_player.kitchen"]
+    assert list(provider._updates_in_setup) == ["media_player.kitchen"]
 
 
 def test_an_entity_that_was_not_selected_changes_nothing() -> None:
