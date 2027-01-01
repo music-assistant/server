@@ -20,6 +20,7 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
+    AnalysisSessionData,
     AudioAnalysisProvider,
     InstrumentedSemaphore,
     RemoteOnlyAnalysisProvider,
@@ -28,7 +29,7 @@ from music_assistant.models.audio_analysis_provider import (
 from tests.common import collect_loop_errors
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from music_assistant_models.streamdetails import StreamDetails
 
@@ -1299,3 +1300,256 @@ async def test_a_provider_without_analysis_audio_gets_the_stream_as_it_is() -> N
     assert len(provider.chunks) == 1
     assert provider.chunks[0] is chunk
     run_offloaded.assert_not_called()
+
+
+class _AnalysingProvider(_StubProvider):
+    """Provider for the tests of analyse(): it keeps what it is handed and ends as it is told."""
+
+    analysis_settings = ("preset",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.accepts = True
+        self.result: AudioAnalysisData | None = AudioAnalysisData(duration=3.0)
+        self.start_error: Exception | None = None
+        self.finalize_error: Exception | None = None
+        self.on_chunk: Callable[[str], Awaitable[None]] | None = None
+        self.started: list[tuple[str, StreamDetails, AudioFormat]] = []
+        self.chunks: list[bytes] = []
+        self.presets: list[Any] = []
+        self.finalized = 0
+        self.cancelled: list[str] = []
+
+    async def _start_analysis(
+        self, session_id: str, streamdetails: StreamDetails, audio_format: AudioFormat
+    ) -> bool:
+        if self.start_error is not None:
+            raise self.start_error
+        self.started.append((session_id, streamdetails, audio_format))
+        self.presets.append(self._analysis_setting(session_id, "preset", "DEFAULT"))
+        return self.accepts
+
+    async def process_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
+        self.chunks.append(pcm_chunk)
+        if self.on_chunk is not None:
+            await self.on_chunk(session_id)
+
+    async def _finalize(self, session_id: str) -> AudioAnalysisData | None:
+        self.finalized += 1
+        if self.finalize_error is not None:
+            raise self.finalize_error
+        return self.result
+
+    async def cancel(self, session_id: str) -> None:
+        self.cancelled.append(session_id)
+        await super().cancel(session_id)
+
+
+class _OwnSessionProvider(_AnalysingProvider):
+    """Provider that puts session data of its own in place of that of the base class."""
+
+    async def _start_analysis(
+        self, session_id: str, streamdetails: StreamDetails, audio_format: AudioFormat
+    ) -> bool:
+        self._sessions[session_id] = AnalysisSessionData(streamdetails, audio_format)
+        return True
+
+    async def process_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
+        self.presets.append(self._analysis_setting(session_id, "preset", "DEFAULT"))
+
+
+_ANALYSIS_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=1
+)
+
+
+async def _audio(*chunks: bytes) -> AsyncGenerator[bytes]:
+    """Yield the chunks of a track."""
+    for chunk in chunks:
+        yield chunk
+
+
+async def _endless_audio() -> AsyncGenerator[bytes]:
+    """Yield chunks of a track that never ends."""
+    while True:
+        yield b"chunk"
+        await asyncio.sleep(0)
+
+
+def _assert_nothing_is_kept(provider: _AnalysingProvider) -> None:
+    """Assert that a call of analyse() left no session, no stored result and no failure."""
+    analysis_store = cast("MagicMock", provider.mass.streams.audio_analysis)
+    assert provider._sessions == {}
+    analysis_store.set_audio_analysis.assert_not_awaited()
+    analysis_store.record_analysis_failure.assert_not_awaited()
+    analysis_store.get_audio_analysis_version.assert_not_awaited()
+    analysis_store.worker_pool.take.assert_not_called()
+
+
+async def test_analyse_returns_the_result_and_stores_nothing() -> None:
+    """The result comes back to the caller; the server's own store never sees it."""
+    provider = _AnalysingProvider(*_provider_arguments())
+    post_analysis = AsyncMock()
+
+    with patch.object(provider, "post_analysis", post_analysis):
+        result = await provider.analyse(_audio(b"a", b"b", b"c"), _ANALYSIS_FORMAT, 180.0)
+
+    assert result is provider.result
+    assert provider.chunks == [b"a", b"b", b"c"]
+    assert provider.finalized == 1
+    post_analysis.assert_not_awaited()
+    _assert_nothing_is_kept(provider)
+    # the provider is told the format and the duration, and nothing that names an item
+    session_id, streamdetails, audio_format = provider.started[0]
+    assert audio_format is _ANALYSIS_FORMAT
+    assert streamdetails.duration == 180.0
+    assert (streamdetails.item_id, streamdetails.provider) == (session_id, provider.domain)
+    assert streamdetails.path is None
+
+
+@pytest.mark.parametrize("declined", [False, True], ids=["no result", "declined"])
+async def test_analyse_returns_none_without_a_result(declined: bool) -> None:
+    """A provider that has no result or declines the audio gives None, and no failure."""
+    provider = _AnalysingProvider(*_provider_arguments())
+    provider.result = None
+    provider.accepts = not declined
+
+    assert await provider.analyse(_audio(b"a"), _ANALYSIS_FORMAT) is None
+
+    assert provider.chunks == ([] if declined else [b"a"])
+    assert provider.finalized == (0 if declined else 1)
+    _assert_nothing_is_kept(provider)
+
+
+_RETRY_AT = datetime(2027, 1, 2, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("stage", "error", "reason", "retry_at"),
+    [
+        ("start", AudioAnalysisError("no models", _RETRY_AT), "no models", _RETRY_AT),
+        ("start", RuntimeError("boom"), "audio processing failed (boom)", None),
+        ("chunk", AudioAnalysisError("bad audio", _RETRY_AT), "bad audio", _RETRY_AT),
+        ("chunk", RuntimeError(), "audio processing failed (RuntimeError)", None),
+        ("abort", None, "gave up", _RETRY_AT),
+        ("finalize", AudioAnalysisError("no frames", _RETRY_AT), "no frames", _RETRY_AT),
+        ("finalize", RuntimeError("boom"), "boom", None),
+    ],
+)
+async def test_analyse_raises_the_failure_and_records_none(
+    stage: str, error: Exception | None, reason: str, retry_at: datetime | None
+) -> None:
+    """A failure at any stage reaches the caller with its reason and retry time, unrecorded."""
+    provider = _AnalysingProvider(*_provider_arguments())
+
+    async def _fail_on_chunk(session_id: str) -> None:
+        if error is None:
+            await provider.abort(session_id, reason, retry_at)
+        else:
+            raise error
+
+    if stage == "start":
+        provider.start_error = error
+    elif stage == "finalize":
+        provider.finalize_error = error
+    else:
+        provider.on_chunk = _fail_on_chunk
+
+    with pytest.raises(AudioAnalysisError) as raised:
+        await provider.analyse(_audio(b"a", b"b"), _ANALYSIS_FORMAT)
+
+    assert (raised.value.reason, raised.value.retry_at) == (reason, retry_at)
+    assert len(provider.chunks) == (0 if stage == "start" else 2 if stage == "finalize" else 1)
+    # a session that did not finalize is cancelled, which frees what the provider holds for it
+    assert len(provider.cancelled) == (0 if stage == "finalize" else 1)
+    _assert_nothing_is_kept(provider)
+
+
+async def test_analyse_returns_a_result_the_provider_has_before_the_audio_ends() -> None:
+    """A provider that finalizes itself ends the call; the rest of the audio is not read."""
+    provider = _AnalysingProvider(*_provider_arguments())
+
+    async def _finalize_at_the_second_chunk(session_id: str) -> None:
+        if len(provider.chunks) == 2:
+            await provider.finalize(session_id)
+
+    provider.on_chunk = _finalize_at_the_second_chunk
+
+    async with asyncio.timeout(5):
+        result = await provider.analyse(_endless_audio(), _ANALYSIS_FORMAT)
+
+    assert result is provider.result
+    assert len(provider.chunks) == 2
+    assert provider.finalized == 1
+    _assert_nothing_is_kept(provider)
+
+
+async def test_cancelling_analyse_cancels_its_session() -> None:
+    """A cancelled call cancels the session of the provider and stores nothing."""
+    provider = _AnalysingProvider(*_provider_arguments())
+    call = asyncio.create_task(provider.analyse(_endless_audio(), _ANALYSIS_FORMAT))
+    while not provider.chunks:
+        await asyncio.sleep(0)
+    session_id = provider.started[0][0]
+
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    assert provider.cancelled == [session_id]
+    assert provider.finalized == 0
+    _assert_nothing_is_kept(provider)
+
+
+@pytest.mark.parametrize(
+    ("settings", "used"),
+    [({"preset": "thorough"}, "thorough"), ({"preset": None}, "GLOBAL"), (None, "GLOBAL")],
+    ids=["given", "given without a value", "not given"],
+)
+@pytest.mark.parametrize("provider_class", [_AnalysingProvider, _OwnSessionProvider])
+async def test_analyse_uses_the_settings_it_is_given_in_place_of_the_config(
+    provider_class: type[_AnalysingProvider], settings: dict[str, Any] | None, used: str
+) -> None:
+    """A setting given with the audio wins over the config, also with session data of its own."""
+    provider = provider_class(*_provider_arguments())
+
+    result = await provider.analyse(_audio(b"a"), _ANALYSIS_FORMAT, settings=settings)
+
+    assert provider.presets == [used]
+    # the result of a provider with session data of its own reaches the caller as well
+    assert result is provider.result
+    _assert_nothing_is_kept(provider)
+    # outside a session of analyse() the config is what counts
+    assert provider._analysis_setting("no such session", "preset") == "GLOBAL"
+
+
+@pytest.mark.parametrize("unloading", [False, True], ids=["models fail to load", "unloading"])
+async def test_analyse_returns_none_when_the_provider_can_not_start(unloading: bool) -> None:
+    """Without its models, or on its way out, a provider has no result and starts nothing."""
+    provider = _AnalysingProvider(*_provider_arguments())
+    provider.has_unloadable_models = True
+    provider.unloading = unloading
+    load_models = AsyncMock(side_effect=RuntimeError("no disk space"))
+
+    with patch.object(provider, "_load_models", load_models):
+        assert await provider.analyse(_audio(b"a"), _ANALYSIS_FORMAT) is None
+
+    assert load_models.await_count == (0 if unloading else 1)
+    assert provider.started == []
+    _assert_nothing_is_kept(provider)
+
+
+async def test_analyse_loads_the_models_of_the_provider_first() -> None:
+    """The models are resident before the provider starts on the audio."""
+    provider = _AnalysingProvider(*_provider_arguments())
+    provider.has_unloadable_models = True
+    loaded_at_start: list[bool] = []
+
+    async def _note_the_models(_session_id: str) -> None:
+        loaded_at_start.append(provider._models_loaded)
+
+    provider.on_chunk = _note_the_models
+
+    assert await provider.analyse(_audio(b"a"), _ANALYSIS_FORMAT) is provider.result
+
+    assert loaded_at_start == [True]

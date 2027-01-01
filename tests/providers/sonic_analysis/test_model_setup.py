@@ -13,9 +13,18 @@ from music_assistant_models.errors import SetupFailedError, UnsupportedSystemErr
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_LOG_LEVEL
+from music_assistant.models.audio_analysis_provider import AnalysisSessionData
 from music_assistant.providers import sonic_analysis
-from music_assistant.providers.sonic_analysis.constants import CLAP_SAMPLING_FAST
-from music_assistant.providers.sonic_analysis.provider import SonicAnalysisProvider
+from music_assistant.providers.sonic_analysis.constants import (
+    CLAP_SAMPLING_FAST,
+    CLAP_SAMPLING_THOROUGH,
+    CONF_CLAP_SAMPLING,
+)
+from music_assistant.providers.sonic_analysis.provider import (
+    CLAP_WINDOW_COUNTS,
+    SonicAnalysisProvider,
+    SonicSessionData,
+)
 from music_assistant.providers.sonic_analysis.remote_only import RemoteOnlySonicAnalysisProvider
 
 SETUP_TASK_ID = "sonic_analysis.model_setup.instance-1"
@@ -356,6 +365,30 @@ async def test_start_analysis_proceeds_when_clap_loaded() -> None:
 
     assert result is True
     assert "session-ok" in provider._sessions
+
+
+@pytest.mark.asyncio
+async def test_a_session_plans_its_clap_windows_with_the_sampling_it_is_given() -> None:
+    """The sampling given with the audio of a session wins over the setting of this provider."""
+    provider = _make_provider()
+    provider._clap_model = MagicMock(name="clap_model")
+    audio_format = _make_audio_format()
+    streamdetails = _make_streamdetails(duration=600.0)
+    given = AnalysisSessionData(streamdetails, audio_format)
+    given.settings = {CONF_CLAP_SAMPLING: CLAP_SAMPLING_THOROUGH}
+    provider._sessions["given"] = given
+
+    await provider._start_analysis("given", streamdetails, audio_format)
+    await provider._start_analysis("own", streamdetails, audio_format)
+
+    windows = {}
+    for session_id, session in provider._sessions.items():
+        assert isinstance(session, SonicSessionData)
+        windows[session_id] = len(session.clap_target_starts)
+    assert windows == {
+        "given": CLAP_WINDOW_COUNTS[CLAP_SAMPLING_THOROUGH],
+        "own": CLAP_WINDOW_COUNTS[CLAP_SAMPLING_FAST],
+    }
 
 
 @pytest.mark.asyncio

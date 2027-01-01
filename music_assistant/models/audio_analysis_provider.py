@@ -10,11 +10,13 @@ from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
+from uuid import uuid4
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
 from music_assistant_models.errors import UnsupportedSystemError
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.helpers.audio import pcm_to_float
 from music_assistant.helpers.util import join_task, verify_system_meets_requirements
@@ -23,17 +25,17 @@ from music_assistant.models.audio_analysis import AudioAnalysisError
 from .provider import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterable, Callable, Mapping
     from datetime import datetime
     from typing import Any, Literal
 
     import numpy as np
     import numpy.typing as npt
     import soxr
-    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
     from music_assistant_models.enums import ProviderFeature
     from music_assistant_models.provider import ProviderManifest
-    from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
+    from music_assistant_models.streamdetails import StreamMetadata
 
     from music_assistant.controllers.streams.analysis_workers import WorkerConnection
     from music_assistant.mass import MusicAssistant
@@ -227,6 +229,13 @@ class AnalysisSessionData:
     analysis_audio: AnalysisAudio | None = field(default=None, init=False, repr=False)
     # the link of the analysis worker that runs this session, None when this server does
     worker: WorkerConnection | None = field(default=None, init=False, repr=False)
+    # set for a session of analyse(): it takes the result or the failure of the session,
+    # which is then not stored
+    outcome: asyncio.Future[AudioAnalysisData | AudioAnalysisError | None] | None = field(
+        default=None, init=False, repr=False
+    )
+    # the values of analysis_settings this session uses in place of the config
+    settings: Mapping[str, ConfigValueType] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def stored(self) -> bool:
@@ -406,6 +415,71 @@ class AudioAnalysisProvider(Provider):
         for chunk in await self._run_offloaded(session.analysis_audio.convert, pcm_chunk):
             await self.process_pcm_chunk(session_id, chunk)
 
+    async def analyse(
+        self,
+        audio: AsyncIterable[bytes],
+        audio_format: AudioFormat,
+        duration: float | None = None,
+        settings: Mapping[str, ConfigValueType] | None = None,
+    ) -> AudioAnalysisData | None:
+        """
+        Analyse audio and return the result, without storing anything.
+
+        Returns None when the provider has no result. May return before the audio ends.
+
+        :param audio: The audio in chunks, in the format this provider takes.
+        :param audio_format: PCM format of that audio.
+        :param duration: Duration of the audio in seconds, if known.
+        :param settings: Values of analysis_settings to use in place of the config.
+        :raises AudioAnalysisError: When the analysis fails, with its reason and retry time.
+        """
+        if self.unloading:
+            return None
+        if self.has_unloadable_models and not await self.ensure_models_loaded():
+            return None
+        session_id = uuid4().hex
+        # the audio is of no item: the session id stands in where a provider logs one
+        streamdetails = StreamDetails(
+            provider=self.domain, item_id=session_id, audio_format=audio_format, duration=duration
+        )
+        session = AnalysisSessionData(streamdetails, audio_format)
+        outcome = session.outcome = asyncio.get_running_loop().create_future()
+        session.settings = settings or {}
+        self._sessions[session_id] = session
+        try:
+            try:
+                if not await self._start_analysis(session_id, streamdetails, audio_format):
+                    return None
+                # looked up again, as a provider may have put session data of its own in its place
+                started = self._sessions.get(session_id)
+                if started is not None and started is not session:
+                    started.outcome, started.settings = outcome, session.settings
+                    session = started
+                async for chunk in audio:
+                    if outcome.done() or self._sessions.get(session_id) is not session:
+                        break
+                    await self.process_pcm_chunk(session_id, chunk)
+            except AudioAnalysisError:
+                raise
+            except Exception as err:
+                # _start_analysis and process_pcm_chunk are provider-implemented, with an
+                # open-ended failure surface
+                self.logger.error(
+                    "Analysis of session %s failed: %s", session_id, err, exc_info=err
+                )
+                reason = f"audio processing failed ({str(err) or type(err).__name__})"
+                raise AudioAnalysisError(reason) from err
+            if not outcome.done() and self._sessions.get(session_id) is session:
+                await self.finalize(session_id)
+            # without an outcome the session was cancelled
+            answer = outcome.result() if outcome.done() else None
+            if isinstance(answer, AudioAnalysisError):
+                raise answer
+            return answer
+        finally:
+            if session_id in self._sessions:
+                await self.cancel(session_id)
+
     @abstractmethod
     async def process_pcm_chunk(
         self,
@@ -467,7 +541,11 @@ class AudioAnalysisProvider(Provider):
                 )
                 if session is not None:
                     await self._record_failure(session, str(err), None)
-            if analysis is not None and session is not None and session.stored:
+            if session is not None and session.outcome is not None:
+                # handed to the caller of analyse(), unless the session failed
+                if not session.outcome.done():
+                    session.outcome.set_result(analysis)
+            elif analysis is not None and session is not None and session.stored:
                 try:
                     await self.mass.streams.audio_analysis.set_audio_analysis(
                         item_id=session.streamdetails.item_id,
@@ -680,6 +758,15 @@ class AudioAnalysisProvider(Provider):
         if self._sessions.get(session_id) is session:
             await self.abort(session_id, reason, retry_at)
 
+    def _analysis_setting(
+        self, session_id: str, key: str, default: ConfigValueType = None
+    ) -> ConfigValueType:
+        """Return the value of one of analysis_settings for a session: its own, else the config's."""
+        session = self._sessions.get(session_id)
+        if session is not None and (value := session.settings.get(key)) is not None:
+            return value
+        return self.config.get_value(key, default)
+
     async def _load_models(self) -> None:
         """Load heavy models into memory. Override when has_unloadable_models is True."""
         return
@@ -796,7 +883,11 @@ class AudioAnalysisProvider(Provider):
         reason: str,
         retry_at: datetime | None,
     ) -> None:
-        """Record a failure for this session's track."""
+        """Record a failure for this session's track, or hand it to the caller of analyse()."""
+        if session.outcome is not None:
+            if not session.outcome.done():
+                session.outcome.set_result(AudioAnalysisError(reason, retry_at))
+            return
         if not session.stored:
             return
         # Swallow DB write errors so a failed recorder write never breaks the session

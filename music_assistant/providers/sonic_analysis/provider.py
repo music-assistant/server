@@ -475,7 +475,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
                 audio_format.channels,
             )
             return False
-        preset = str(self.config.get_value(CONF_CLAP_SAMPLING, CLAP_SAMPLING_FAST))
+        preset = str(self._analysis_setting(session_id, CONF_CLAP_SAMPLING, CLAP_SAMPLING_FAST))
         preset_n = CLAP_WINDOW_COUNTS.get(preset, 1)
         target_starts = compute_clap_target_starts(
             streamdetails.duration, preset_n, audio_format.sample_rate
