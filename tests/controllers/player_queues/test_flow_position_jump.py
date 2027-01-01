@@ -222,6 +222,8 @@ def test_next_track_position_keeps_the_outgoing_tracks_progress() -> None:
     """A normal player already at 0 s in the next track must not rewrite this track's progress."""
     ctrl, queue = _normal_player_queue()
     ctrl.on_player_elapsed_time_corrected(_player(PlaybackState.PLAYING, 0, playing_item="c"))
+    # this track is still the current one, so it does not show the time of the next one
+    assert queue.elapsed_time == 200
     prev_state = ctrl._queue_data[QUEUE_ID].prev_state
     assert prev_state is not None
     assert prev_state["last_playing_elapsed_time"] == 200
