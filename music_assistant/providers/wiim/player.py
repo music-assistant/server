@@ -912,16 +912,10 @@ class WiimPlayer(PlayerProtocol):
         self._update_ma_state_from_sdk_cache()
 
     def _restart_position_on_next_stream(self) -> None:
-        """Start the position over once the device went on to the stream enqueued on it."""
+        """Start the position over once the device went on to another stream of ours."""
         uri = self._loaded_uri()
         played = self._attr_current_media
-        if (
-            # play_media sets the position of a stream it hands over
-            self._ma_stream_uri is not None
-            or played is None
-            or uri == played.uri
-            or not is_own_stream(uri, self._own_stream_hosts)
-        ):
+        if played is None or uri == played.uri or not is_own_stream(uri, self._own_stream_hosts):
             return
         # the event brings no position, so the one of the previous stream would count on
         self._attr_elapsed_time = 0

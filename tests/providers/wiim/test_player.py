@@ -1389,26 +1389,11 @@ class TestPositionOnNextStream:
 
         self._load(mock_wiim_device, "http://192.168.1.99/app.flac", position=120)
         player._handle_sdk_av_transport_event(MagicMock(), [])
+        assert player._attr_elapsed_time == 58
+
         await player._sync_position()
 
         assert player._attr_elapsed_time == 120
-
-    async def test_a_handed_over_file_keeps_its_start_check(
-        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
-    ) -> None:
-        """A file of play_media is still checked when the device first reports the old stream."""
-        player = self._play_first(mock_provider, mock_wiim_device)
-        mock_provider.mass.streams.resolve_stream_url = AsyncMock(return_value=self.NEXT_URL)
-        mock_provider.mass.streams.stream_url_serves_as_file = MagicMock(return_value=True)
-
-        await player.play_media(PlayerMedia(uri="library://track/2", title="Song"))
-        player._handle_sdk_av_transport_event(MagicMock(), [])
-        self._load(mock_wiim_device, self.NEXT_URL, position=58)
-        player._handle_sdk_av_transport_event(MagicMock(), [])
-        await player._sync_position()
-
-        # the device loads the file at 58 s, so it gets the file a second time
-        assert mock_wiim_device.async_play.await_count == 2
 
 
 class TestPollRefreshesTransportState:
