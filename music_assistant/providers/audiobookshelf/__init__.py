@@ -132,7 +132,7 @@ from music_assistant.constants import (
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.cache import forget_cached, use_cache
-from music_assistant.helpers.datetime import from_utc_timestamp
+from music_assistant.helpers.datetime import from_utc_timestamp, utc_timestamp
 from music_assistant.helpers.playlists import move_playlist_block
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
@@ -418,6 +418,7 @@ for more details.
 
         # safe guard user updates
         self._pending_user_update: User | None = None
+        self._pending_user_update_received_at = 0
         self._user_update_task: asyncio.Task[None] | None = None
         # catch up on progresses changed while mass was offline
         await self._socket_abs_user_updated(abs_user)
@@ -559,8 +560,9 @@ for more details.
         await self._cache_set_helper_libraries()
 
         # update playlog
+        requested_at = int(utc_timestamp())
         user = await self._client.get_my_user()
-        await self._set_playlog_from_user(user)
+        await self._set_playlog_from_user(user, requested_at)
 
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Get authors and narrators."""
@@ -1893,6 +1895,7 @@ for more details.
             return
         # a full playlog sync per progress patch would be far too much, so coalesce
         self._pending_user_update = user
+        self._pending_user_update_received_at = int(utc_timestamp())
         if self._user_update_task is None or self._user_update_task.done():
             self._user_update_task = self.mass.create_task(self._sync_pending_user_update())
 
@@ -1900,9 +1903,10 @@ for more details.
         while self._pending_user_update is not None:
             await asyncio.sleep(USER_UPDATED_DEBOUNCE_SECONDS)
             user = self._pending_user_update
+            received_at = self._pending_user_update_received_at
             self._pending_user_update = None
             await forget_cached(self._media_progress)
-            await self._set_playlog_from_user(user)
+            await self._set_playlog_from_user(user, received_at)
 
     async def _socket_abs_playlist_changed(self, abs_playlist: AbsPlaylistExpanded) -> None:
         if time.time() - self.playlist_last < 5:
@@ -2034,7 +2038,7 @@ for more details.
 
         return known_ids
 
-    async def _set_playlog_from_user(self, user: User) -> None:
+    async def _set_playlog_from_user(self, user: User, user_timestamp: int) -> None:
         """
         Update on user callback.
 
@@ -2044,10 +2048,14 @@ for more details.
         initial progress update, an unchanged update will not trigger a (useless) playlog update.
 
         We do not sync removed progresses for the sake of simplicity.
-        """
-        await self._set_playlog_from_user_sync(user.media_progress)
 
-    async def _set_playlog_from_user_sync(self, progresses: list[MediaProgress]) -> None:
+        :param user_timestamp: When abs sent the user (epoch seconds).
+        """
+        await self._set_playlog_from_user_sync(user.media_progress, user_timestamp)
+
+    async def _set_playlog_from_user_sync(
+        self, progresses: list[MediaProgress], progresses_timestamp: int
+    ) -> None:
         # for debugging
         __updated_items = 0
 
@@ -2093,6 +2101,8 @@ for more details.
         )
         ma_ids_with_progress = {x for _, x in ma_playlog_state}
         discarded_progress_ids = ma_ids_with_progress.difference(abs_ids_with_progress)
+        # an item played after abs sent its progresses is missing in them, but not discarded:
+        # the timestamp keeps it
         for discarded_progress_id in discarded_progress_ids:
             if len(discarded_progress_id.split(" ")) == 1:
                 if discarded_item := await self.mass.music.get_library_item_by_prov_id(
@@ -2102,14 +2112,18 @@ for more details.
                 ):
                     self.progress_guard.add_progress(discarded_progress_id)
                     await self.mass.music.mark_item_unplayed(
-                        discarded_item, provider_instance_id=self.instance_id
+                        discarded_item,
+                        provider_instance_id=self.instance_id,
+                        progress_timestamp=progresses_timestamp,
                     )
             else:
                 with suppress(MediaNotFoundError):
                     discarded_item = await self._get_playlog_podcast_episode(discarded_progress_id)
                     self.progress_guard.add_progress(*discarded_progress_id.split(" "))
                     await self.mass.music.mark_item_unplayed(
-                        discarded_item, provider_instance_id=self.instance_id
+                        discarded_item,
+                        provider_instance_id=self.instance_id,
+                        progress_timestamp=progresses_timestamp,
                     )
             self.logger.debug("Discarded item %s ", discarded_progress_id)
 
