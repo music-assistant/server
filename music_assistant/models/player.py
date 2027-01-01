@@ -402,6 +402,11 @@ class Player:
         return self._state.can_group_with
 
     @property
+    def grouping_locked(self) -> bool:
+        """Return whether the provider of the player keeps its grouping read-only."""
+        return self._state.grouping_locked
+
+    @property
     def synced_to(self) -> str | None:
         """Return the id of the player the player is synced to, if any."""
         return self._state.synced_to

@@ -270,7 +270,7 @@ def test_a_picked_playback_quality_wins(
 def test_a_picked_flac_plays_on_bluesound_with_every_playback_method(
     method: PlaybackMethod,
 ) -> None:
-    """FLAC picked for a Bluesound player plays as HLS, with every playback method."""
+    """FLAC picked for a Bluesound player plays with every playback method."""
     protocol = _protocol(BluesoundPlayer, {"_cache": {}}, "lossless_compressed", method.value)
 
     assert protocol.output_codec_for(MediaType.TRACK) == FLAC

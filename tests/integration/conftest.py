@@ -159,6 +159,9 @@ async def e2e_mass(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]:
             "music_assistant.providers.musicbrainz.api_client.MusicBrainzAPIClient.get_browse_data",
             new=AsyncMock(return_value=None),
         ),
+        # leaving the startup objects out of garbage collection starts with a full collection,
+        # and the stop gives back every frozen object of the process
+        patch.object(MusicAssistant, "_freeze_startup_objects", autospec=True),
         # hermetic: no auto-loaded device providers and no host-audio bridging
         suppress_auto_loaded_providers(),
         # no library sync starting on its own inside a running test

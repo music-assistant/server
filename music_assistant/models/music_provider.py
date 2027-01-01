@@ -105,6 +105,8 @@ STREAM_SLOT_RESERVATION: Final[float] = 5.0
 # one user action never costs a number of requests that grows with the catalogue (usage policy);
 # someone scrolling on through the releases gets the next ones this many at a time
 ARTIST_ALBUMS_LIMIT: Final[int] = 100
+# a music service stops paging through an artist's tracks at this many, for the same reason
+ARTIST_TRACKS_LIMIT: Final[int] = 100
 # a provider-wide payload change fails every single item, so only the first failures
 # of a sync run are logged in full to keep the (rotating) log file usable
 MAX_LOGGED_SYNC_FAILURES: Final[int] = 25
@@ -740,6 +742,14 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         """Get full artist details by id."""
         raise NotImplementedError
 
+    async def get_artist_playlists(self, prov_artist_id: str) -> list[Playlist]:
+        """
+        Return public playlists created by the given artist, capped at 100 items.
+
+        Only called if the provider supports ProviderFeature.ARTIST_PLAYLISTS.
+        """
+        raise NotImplementedError
+
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
         """
         Get a list of albums for the given artist.
@@ -769,8 +779,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
 
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
         """
-        Get a list of all tracks for the given artist.
+        Get a list of tracks for the given artist.
 
+        A music service stops paging through the tracks at ARTIST_TRACKS_LIMIT tracks.
         Only called if provider supports ProviderFeature.ARTIST_TRACKS.
         """
         raise NotImplementedError
@@ -2330,6 +2341,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     elif (
                         self._library_item_needs_update(sync_details, prov_item)
                         or sync_details.authors_narrators_changed(prov_item)
+                        or sync_details.collections_changed(prov_item)
                         or sync_details.resume_point_changed(prov_item)
                     ):
                         library_item = await self.mass.music.audiobooks.update_item_in_library(

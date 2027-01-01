@@ -27,6 +27,7 @@ from music_assistant.models.audio_analysis_provider import (
 )
 
 from . import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
+from .constants import ANALYSIS_VERSION
 from .dbn_postprocessor import DBNDownBeatTracker
 from .feature_extractor import AdvancedBeatFeatureExtractor
 from .helpers import (
@@ -113,8 +114,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
     """Smart fades audio analysis provider using Beat This for beat tracking."""
 
     max_analysis_duration = ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS
-    # v3: FireRed AED vocal activity
-    analysis_version = 3
+    analysis_version = ANALYSIS_VERSION
     # We only want to analyze tracks
     media_types = frozenset({MediaType.TRACK})
     has_unloadable_models = True

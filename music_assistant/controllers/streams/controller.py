@@ -25,7 +25,12 @@ from aiohttp import web
 from mashumaro import DataClassDictMixin
 from music_assistant_models.audio_processing import AudioQueueProcessing
 from music_assistant_models.auth import Scope
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption, ConfigValueType
+from music_assistant_models.config_entries import (
+    ConfigActionResult,
+    ConfigEntry,
+    ConfigValueOption,
+    ConfigValueType,
+)
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -49,7 +54,7 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
-    CONF_BACKGROUND_SCAN_CONCURRENCY,
+    CONF_ANALYSIS_SPEED,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_CROSSFADE_MODE,
@@ -57,13 +62,13 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
     CONF_PUBLISH_IP,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_ALL_NETWORKS,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
-    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     DEFAULT_HOST,
     DEFAULT_STREAM_HEADERS,
     DLNA_CONTENT_FEATURES,
@@ -73,9 +78,15 @@ from music_assistant.constants import (
     MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
+    AnalysisSpeed,
     IcyMetadata,
+    SmartCrossfadeStyle,
 )
 from music_assistant.controllers.players.helpers import AnnounceData
+from music_assistant.controllers.streams.analysis_worker_settings import (
+    handle_worker_config_action,
+    worker_config_entries,
+)
 from music_assistant.controllers.streams.announcements import (
     DEFAULT_RENDER_TIMEOUT,
     AnnouncementRenderer,
@@ -83,6 +94,7 @@ from music_assistant.controllers.streams.announcements import (
 from music_assistant.controllers.streams.audio import (
     StreamsAudio,
     bit_depth_of_source,
+    fade_window_seconds,
     overlay_mixed_in,
     tail_crossfade_mode,
 )
@@ -98,6 +110,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_SMART_FADES_LOG_LEVEL,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
+    DEFAULT_ITEM_AUDIO_FORMAT,
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
@@ -165,12 +178,12 @@ from music_assistant.controllers.streams.queue_stream_requests import (
     REQUEST_QUEUE_ITEM_ID,
     QueueStreamRequests,
 )
-from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
     source_length_is_known,
     source_length_is_pending,
 )
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
+from music_assistant.controllers.streams.visualizer import VisualizerRelay, VisualizerSource
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
@@ -308,6 +321,8 @@ class StreamsController(CoreController):
         self.manifest.icon = "cast-audio"
         self.announcement_renderer = AnnouncementRenderer()
         self.live_announcements = LiveAnnouncementManager(mass, self.logger)
+        self.visualizer = VisualizerSource(mass, self.logger)
+        self.visualizer_relay = VisualizerRelay(mass, self.logger, self.visualizer)
         self._bind_ip: str = "0.0.0.0"  # noqa: S104 - listen on all interfaces by default
         self._use_all_networks = False
         self._base_url: str = ""
@@ -466,12 +481,13 @@ class StreamsController(CoreController):
         return self._configured_publish_ip
 
     @property
-    def smart_fades_available(self) -> bool:
+    def smart_fades_use_analysis(self) -> bool:
         """
-        Return whether smart crossfade can be used on this server.
+        Return whether smart crossfade uses the analysis of the tracks on this server.
 
         Requires a large-enough audio buffer (at least balanced) and a loaded
-        smart fades audio analysis provider.
+        smart fades audio analysis provider. Otherwise smart crossfade only follows
+        how a track ends.
         """
         buffer_size = BufferSize(
             self.mass.config.get_raw_core_config_value(
@@ -486,26 +502,41 @@ class StreamsController(CoreController):
         """
         Return the effective crossfade mode for a queue.
 
-        Combines the per-play on/off toggle with the crossfade_mode setting and smart fades
-        availability: smart when enabled, selected and available; standard when enabled but smart
-        is not selected/available; disabled otherwise.
+        Disabled while crossfade is off for the queue, else the crossfade_mode setting. Smart
+        is the default where it uses the analysis of the tracks, standard elsewhere.
 
         :param queue: The queue to return the crossfade mode for.
         """
         if not queue.crossfade_enabled:
             return CrossfadeMode.DISABLED
-        # default to smart when this server can use it, else standard
         default_mode = (
             CrossfadeMode.SMART_CROSSFADE
-            if self.smart_fades_available
+            if self.smart_fades_use_analysis
             else CrossfadeMode.STANDARD_CROSSFADE
         )
         mode = self.mass.config.get_effective_player_queue_config_value(
             queue.queue_id, CONF_CROSSFADE_MODE, default_mode
         )
-        if mode == CrossfadeMode.SMART_CROSSFADE and self.smart_fades_available:
+        if mode == CrossfadeMode.SMART_CROSSFADE:
             return CrossfadeMode.SMART_CROSSFADE
         return CrossfadeMode.STANDARD_CROSSFADE
+
+    def plans_smart_fades(self, queue_id: str) -> bool:
+        """
+        Return whether the smart crossfades of a queue are planned from the analysis of the tracks.
+
+        Otherwise they only follow how a track ends: always without the analysis, and with it on
+        a queue that is set to radio style. Says nothing of the crossfade mode of the queue.
+
+        :param queue_id: The queue to return it for.
+        """
+        return (
+            self.smart_fades_use_analysis
+            and self.mass.config.get_effective_player_queue_config_value(
+                queue_id, CONF_SMART_CROSSFADE_STYLE, SmartCrossfadeStyle.AUTOMATIC
+            )
+            != SmartCrossfadeStyle.RADIO
+        )
 
     def source_normalizes_audio(self, streamdetails: StreamDetails) -> bool:
         """
@@ -706,13 +737,22 @@ class StreamsController(CoreController):
                 advanced=True,
             ),
             ConfigEntry(
-                key=CONF_BACKGROUND_SCAN_CONCURRENCY,
-                type=ConfigEntryType.INTEGER,
-                range=(1, 16),
-                default_value=DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
+                key=CONF_ANALYSIS_SPEED,
+                type=ConfigEntryType.STRING,
+                default_value=AnalysisSpeed.BALANCED,
+                options=[ConfigValueOption(speed) for speed in AnalysisSpeed],
                 category="audio_analysis",
             ),
+            *worker_config_entries(self._audio_analysis.worker_pool),
         )
+
+    async def handle_config_action(
+        self, action: str
+    ) -> tuple[ConfigEntry, ...] | ConfigActionResult | None:
+        """Run the action of a button, and show the analysis workers as they are after it."""
+        if await handle_worker_config_action(self._audio_analysis.worker_pool, action):
+            return await self.get_config_entries()
+        return await super().handle_config_action(action)
 
     async def setup(self, config: CoreConfig) -> None:
         """Async initialize of module."""
@@ -832,12 +872,16 @@ class StreamsController(CoreController):
         # the inbound half of a live announcement rides on the webserver: it is the only
         # one of the two servers that authenticates (and that browsers reach over https)
         self.live_announcements.setup()
+        self.visualizer_relay.setup()
+        # analysis workers open their links on the webserver as well
+        self._audio_analysis.worker_pool.setup()
 
     async def close(self) -> None:
         """Cleanup on exit."""
         self.audio.close()
         await self._audio_analysis.close()
         await self.live_announcements.close()
+        await self.visualizer_relay.close()
         await self._server.close()
 
     async def update_config(self, config: CoreConfig, changed_keys: set[str]) -> None:
@@ -1177,6 +1221,22 @@ class StreamsController(CoreController):
         :param queue_item_id: The queue item.
         """
         return self._item_delivery.sent_in_parts(queue_id, queue_item_id)
+
+    def start_after_fade(self, player: PlayerProtocol, queue_item: QueueItem) -> float | None:
+        """
+        Return the position a queue item starts at in the stream its player already fetched.
+
+        :param player: The player that fetches the stream.
+        :param queue_item: The queue item the stream carries.
+        :return: The position in seconds that the fade into the item left it at, None when the
+            player gets the item in a stream that is still to be made, or without a fade.
+        """
+        session_id = self.mass.player_queues.queue_data(queue_item.queue_id).session_id
+        if session_id is None or not self.serves_in_parts(player, queue_item):
+            return None
+        item = (session_id, queue_item.queue_id, queue_item.queue_item_id)
+        start = self._file_streams.start_after_fade(*item)
+        return self._hls_streams.start_after_fade(*item) if start is None else start
 
     def release_queue_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
@@ -1535,12 +1595,12 @@ class StreamsController(CoreController):
     def get_item_stream(
         self,
         item: Track | Audiobook | PodcastEpisode | str,
-        pcm_format: AudioFormat,
+        audio_format: AudioFormat | None = None,
         seek_position: int = 0,
         queue_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
         """
-        Get the audio of one media item as raw PCM, at playback speed after a head start.
+        Get the audio of one media item, at playback speed after a head start.
 
         For a provider that needs the audio of an item itself. It is the plain audio of the
         item, without volume normalization, crossfade or DSP. It does not count as a play and
@@ -1553,13 +1613,15 @@ class StreamsController(CoreController):
         raised where the stream is read.
 
         :param item: A track, audiobook or podcast episode, or its uri.
-        :param pcm_format: The PCM format to deliver the audio in.
+        :param audio_format: The format to deliver the audio in: raw PCM, WAV, FLAC, MP3 or
+            AAC, the last two at its bit rate. 16 bit stereo PCM at 44.1 kHz when omitted.
+            The header of a WAV or FLAC tells no length.
         :param seek_position: Position in seconds to start from.
         :param queue_id: The queue the audio is for, which gets it from the music sources of
             the user it plays for. Without one these are the sources of the user of the current
             request, or the ones everyone may use when there is no such user.
         :raises InvalidDataError: If the item has no end, like a radio station or a live source,
-            or the format is not PCM.
+            or is not delivered in the format.
         :raises MediaNotFoundError: If none of the music sources has the item.
         :raises ProviderStreamLimitError: If the music source has no stream to spare.
         :raises AudioError: If the music source does not deliver the audio, or not from the
@@ -1567,7 +1629,39 @@ class StreamsController(CoreController):
         """
         # the user is read here, as the stream may be read outside of the request
         return self.audio.get_item_stream(
-            item, pcm_format, seek_position, queue_id, get_current_user()
+            item,
+            audio_format or DEFAULT_ITEM_AUDIO_FORMAT,
+            seek_position,
+            queue_id,
+            get_current_user(),
+        )
+
+    def get_item_download(
+        self,
+        item: Track | Audiobook | PodcastEpisode | str,
+        audio_format: AudioFormat | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Get the audio of one media item from the user's own files, as fast as it can be read.
+
+        For a provider that copies the audio, to a device that plays it offline for example.
+        Only the user's own files may be copied, so an item that only a music service has is not
+        found. It is the plain audio of the item, as `get_item_stream()` gives it. Errors are
+        raised where the audio is read.
+
+        :param item: A track, audiobook or podcast episode, or its uri.
+        :param audio_format: The format to deliver the audio in: raw PCM, WAV, FLAC, MP3 or
+            AAC, the last two at its bit rate. 16 bit stereo PCM at 44.1 kHz when omitted.
+            The header of a WAV or FLAC tells no length.
+        :raises InvalidDataError: If the item has no end, like a radio station or a live source,
+            or is not delivered in the format.
+        :raises MediaNotFoundError: If the item is not in the files the user of the current
+            request may use, or everyone when there is no such user.
+        :raises AudioError: If the file can not be read.
+        """
+        # the user is read here, as the audio may be read outside of the request
+        return self.audio.get_item_download(
+            item, audio_format or DEFAULT_ITEM_AUDIO_FORMAT, get_current_user()
         )
 
     async def get_preview_stream(
@@ -2880,10 +2974,17 @@ class StreamsController(CoreController):
         end_ms = start_position * 1000 + -(-frames * 1000 // output_format.sample_rate)
         # what a mix is made from at most; a declared length can be a second too long
         tail_ms = end_ms - (standard_crossfade_duration + 1) * 1000
+        with_analysis = False
         if mix_mode == CrossfadeMode.SMART_CROSSFADE:
-            tail_ms = end_ms - (SMART_CROSSFADE_DURATION + 1) * 1000
-            frames += SMART_FADE_STRETCH * output_format.sample_rate
-            end_ms += SMART_FADE_STRETCH * 1000
+            with_analysis = self.plans_smart_fades(queue_item.queue_id)
+            window = fade_window_seconds(
+                mix_mode, standard_crossfade_duration, with_analysis=with_analysis
+            )
+            tail_ms = end_ms - (int(window) + 1) * 1000
+            if with_analysis:
+                # only a planned fade slows the end of the track down
+                frames += SMART_FADE_STRETCH * output_format.sample_rate
+                end_ms += SMART_FADE_STRETCH * 1000
         if mix_mode is None:
             return frames, None
         session_id = request.match_info["session_id"]
@@ -2900,6 +3001,7 @@ class StreamsController(CoreController):
                 standard_crossfade_duration=standard_crossfade_duration,
                 session_id=session_id,
                 player_id=request.match_info["player_id"],
+                with_analysis=with_analysis,
             ),
             partial(
                 self.audio.get_queue_item_stream,
@@ -3736,6 +3838,8 @@ class StreamsController(CoreController):
                 consumer_connected=consumer_connected,
                 player_id=player_id,
                 pulled=pulled,
+                with_analysis=crossfade_mode == CrossfadeMode.SMART_CROSSFADE
+                and self.plans_smart_fades(queue.queue_id),
             )
         else:
             # no crossfade, just a regular single item stream

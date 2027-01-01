@@ -103,6 +103,7 @@ from music_assistant.providers.plex.constants import (
     CONF_PLEX_FAVORITE_THRESHOLD,
     CONF_PLEX_LIKE_RATING,
     CONF_PLEX_UNLIKE_RATING,
+    CONF_SERVER_ID,
     CONF_STREAM_QUALITY,
     CONF_SYNC_ON_LIBRARY_CHANGE,
     ERR_ARTIST_INVALID_ID,
@@ -138,6 +139,7 @@ from music_assistant.providers.plex.helpers import (
     SUPPORTED_FEATURES,
     PlexServerAccessError,
     configure_plex_identity,
+    connect_account_server,
     disable_plexapi_auto_reload,
     extract_library_name,
     get_explicit,
@@ -371,15 +373,26 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         logging.getLogger("plexapi").setLevel(self.logger.level + 10)
 
         library_name = extract_library_name(str(self.get_setup_value(CONF_LIBRARY_ID)))
-        # an http local server has nothing to verify
+        server_id = self.get_setup_value(CONF_SERVER_ID)
+        # an http local server has nothing to verify, and the https addresses plex.tv lists
+        # for a server have a valid certificate
         self._verify_ssl = (
             bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
-            if self.get_setup_value(CONF_LOCAL_SERVER_SSL)
+            if self.get_setup_value(CONF_LOCAL_SERVER_SSL) and not server_id
             else True
         )
 
         def connect() -> PlexServer:
             try:
+                if server_id:
+                    plex_server = connect_account_server(
+                        str(self.get_setup_value(CONF_AUTH_TOKEN)),
+                        str(server_id),
+                        myplex_account=self._myplex_account,
+                        logger=self.logger,
+                    )
+                    self._baseurl = plex_server._baseurl
+                    return plex_server
                 session = requests.Session()
                 session.verify = (
                     bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
@@ -767,7 +780,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             fully_played = bool(getattr(plex_track, "viewCount", 0) > 0)
             timestamp = getattr(plex_track, "lastViewedAt", None)
             if timestamp is not None and timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=UTC)
+                timestamp = timestamp.astimezone(UTC)
             resume_position_ms = getattr(plex_track, "viewOffset", 0) or 0
             return fully_played, resume_position_ms, timestamp
         else:
@@ -793,12 +806,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id,
             )
 
-        fully_played = bool(getattr(plex_album, "viewCount", 0) > 0)
         timestamp = getattr(plex_album, "lastViewedAt", None)
         if timestamp is not None and timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=UTC)
+            timestamp = timestamp.astimezone(UTC)
 
-        resume_position_ms = await self._calc_resume_position_ms(plex_album, fully_played)
+        fully_played, resume_position_ms = await self._get_album_progress(plex_album, media_type)
         return fully_played, resume_position_ms, timestamp
 
     async def on_playback_progress(
@@ -1446,7 +1458,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 async with self.mass.http_session.ws_connect(
                     url,
                     headers=self._plex_server._headers(),
-                    ssl=bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT)),
+                    ssl=self._verify_ssl,
                     heartbeat=30,
                 ) as socket:
                     async for message in socket:
@@ -2341,15 +2353,27 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             episode.metadata.description = plex_track.summary
         return episode
 
-    async def _calc_resume_position_ms(self, plex_album: PlexAlbum, fully_played: bool) -> int:
-        """Calculate resume position from per-track viewOffset values."""
+    async def _get_album_progress(
+        self, plex_album: PlexAlbum, media_type: MediaType
+    ) -> tuple[bool, int]:
+        """Return completion and the resume position in milliseconds."""
         plex_tracks = cast("list[PlexTrack]", await self._run_async(plex_album.tracks))
         plex_tracks.sort(key=lambda t: (t.parentIndex or 0, t.trackNumber or 0))
 
+        # Plex increments the album play count even when only one chapter has played,
+        # so a book in several files is finished once its last chapter has played.
+        check_chapters = media_type == MediaType.AUDIOBOOK and len(plex_tracks) > 1
+        if check_chapters:
+            fully_played = bool(plex_tracks[-1].viewCount)
+        else:
+            fully_played = plex_album.viewCount > 0
+
         # Per-track durations and viewOffset are in milliseconds (Plex native).
         resume_position_ms = 0
+        last_played_end_ms = 0
         cumulative_ms = 0
         for plex_track in plex_tracks:
+            await asyncio.sleep(0)
             track_offset = getattr(plex_track, "viewOffset", 0) or 0
             if track_offset > 0:
                 # Use the last non-zero offset — for sequential listening this
@@ -2357,12 +2381,16 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 # skipping better than first-match.
                 resume_position_ms = cumulative_ms + track_offset
             cumulative_ms += getattr(plex_track, "duration", 0) or 0
+            if check_chapters and plex_track.viewCount:
+                last_played_end_ms = cumulative_ms
 
-        if resume_position_ms == 0 and fully_played:
-            album_duration = getattr(plex_album, "duration", 0) or 0
-            resume_position_ms = int(album_duration)
+        if resume_position_ms == 0:
+            if fully_played:
+                resume_position_ms = int(getattr(plex_album, "duration", 0) or 0)
+            else:
+                resume_position_ms = last_played_end_ms
 
-        return resume_position_ms
+        return fully_played, resume_position_ms
 
     async def _find_track_for_position(
         self, plex_album: PlexAlbum, position: int

@@ -3,10 +3,6 @@
     "discover_intro": {
       "label": "Music Assistant will search your network for LIFX lights. Make sure they are powered (they may be switched off in the app) and on the same network as Music Assistant."
     },
-    "broadcast_address": {
-      "label": "Broadcast address",
-      "description": "Address the discovery broadcast is sent to. Keep 255.255.255.255 unless your lights are not found, then try your subnet's broadcast address (e.g. 192.168.1.255)."
-    },
     "extra_hosts": {
       "label": "Additional light IP addresses",
       "description": "Optional comma separated IP addresses of LIFX lights to probe directly, for networks that block broadcasts."

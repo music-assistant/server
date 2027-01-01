@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,10 +13,19 @@ from music_assistant_models.errors import SetupFailedError, UnsupportedSystemErr
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_LOG_LEVEL
-from music_assistant.providers.sonic_analysis import (
+from music_assistant.models.audio_analysis_provider import AnalysisSessionData
+from music_assistant.providers import sonic_analysis
+from music_assistant.providers.sonic_analysis.constants import (
     CLAP_SAMPLING_FAST,
-    SonicAnalysisProvider,
+    CLAP_SAMPLING_THOROUGH,
+    CONF_CLAP_SAMPLING,
 )
+from music_assistant.providers.sonic_analysis.provider import (
+    CLAP_WINDOW_COUNTS,
+    SonicAnalysisProvider,
+    SonicSessionData,
+)
+from music_assistant.providers.sonic_analysis.remote_only import RemoteOnlySonicAnalysisProvider
 
 SETUP_TASK_ID = "sonic_analysis.model_setup.instance-1"
 
@@ -33,6 +41,7 @@ class _FakeMass:
 
     def __init__(self) -> None:
         self.streams = MagicMock()
+        self.streams.audio_analysis.worker_pool.workers = []
         self.cache = MagicMock()
         self.tracked: dict[str, asyncio.Task[Any]] = {}
         self.task_ids: list[str | None] = []
@@ -103,16 +112,6 @@ def _make_streamdetails(item_id: str = "track-1", duration: float | None = 60.0)
     return sd
 
 
-@pytest.fixture(autouse=True)
-def _stub_ml_inference_gate() -> Generator[None]:
-    """Stub the hardware gate so these unit tests never spawn the real capability probe."""
-    with patch(
-        "music_assistant.providers.sonic_analysis.verify_system_meets_requirements",
-        new=AsyncMock(),
-    ):
-        yield
-
-
 # --- handle_async_init ---
 
 
@@ -152,7 +151,7 @@ async def test_load_is_offloaded_to_a_thread() -> None:
     provider = _make_provider()
 
     with patch(
-        "music_assistant.providers.sonic_analysis.asyncio.to_thread",
+        "music_assistant.providers.sonic_analysis.provider.asyncio.to_thread",
         new=AsyncMock(return_value=_fake_models()),
     ) as to_thread_mock:
         await provider.handle_async_init()
@@ -162,21 +161,77 @@ async def test_load_is_offloaded_to_a_thread() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unsupported_system_fails_before_any_download() -> None:
-    """An unsupported host must fail before the checkpoint is fetched."""
-    provider = _make_provider()
-
+async def test_unsupported_system_fails_before_the_provider_module_is_imported() -> None:
+    """An unsupported host must fail before the model libraries are imported."""
     with (
         patch(
-            "music_assistant.providers.sonic_analysis.verify_system_meets_requirements",
+            "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
             side_effect=UnsupportedSystemError("unsupported system"),
         ),
-        patch.object(SonicAnalysisProvider, "_load_clap") as load_clap_mock,
-        pytest.raises(UnsupportedSystemError),
+        patch(
+            "music_assistant.providers.sonic_analysis.import_module_in_thread", new=AsyncMock()
+        ) as import_module,
+        pytest.raises(UnsupportedSystemError, match="unsupported system"),
     ):
-        await provider.handle_async_init()
+        await sonic_analysis.setup(_FakeMass(), MagicMock(), MagicMock())  # type: ignore[arg-type]
 
-    load_clap_mock.assert_not_called()
+    import_module.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_supported_system_is_checked_once_and_gets_the_provider() -> None:
+    """A host that passes the hardware check gets the provider, which does not check again."""
+    manifest = MagicMock()
+    manifest.domain = "sonic_analysis"
+    config = MagicMock()
+    config.get_value = MagicMock(return_value="GLOBAL")
+
+    with patch(
+        "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
+        new=AsyncMock(),
+    ) as hardware_check:
+        provider = await sonic_analysis.setup(_FakeMass(), manifest, config)  # type: ignore[arg-type]
+        with patch.object(provider, "_load_clap", return_value=_fake_models()):
+            await provider.handle_async_init()
+
+    assert isinstance(provider, SonicAnalysisProvider)
+    hardware_check.assert_awaited_once_with(
+        feature_name="Sonic Analysis",
+        min_memory_gb=4.0,
+        min_cpu_cores=2,
+        require_ml_inference=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        "analysis_version",
+        "max_analysis_duration",
+        "media_types",
+        "takes_analysis_audio",
+        "analysis_settings",
+    ],
+)
+def test_class_for_a_host_that_can_not_analyse_matches_the_provider(attribute: str) -> None:
+    """A track gets the same sessions, and its result the same version, on either class."""
+    assert getattr(RemoteOnlySonicAnalysisProvider, attribute) == getattr(
+        SonicAnalysisProvider, attribute
+    )
+
+
+@pytest.mark.asyncio
+async def test_settings_a_worker_analyses_with_are_those_of_the_provider() -> None:
+    """Every setting that goes to a worker is the same entry on either class."""
+    provider = _make_provider()
+    remote_only = RemoteOnlySonicAnalysisProvider(provider.mass, provider.manifest, provider.config)
+
+    entries = {entry.key: entry for entry in await provider.get_config_entries()}
+    remote_entries = {entry.key: entry for entry in await remote_only.get_config_entries()}
+
+    assert SonicAnalysisProvider.analysis_settings
+    for key in SonicAnalysisProvider.analysis_settings:
+        assert remote_entries[key] is entries[key]
 
 
 @pytest.mark.asyncio
@@ -186,9 +241,9 @@ async def test_slow_load_fails_setup_but_keeps_running() -> None:
     provider = _make_provider(mass)
 
     with (
-        patch("music_assistant.providers.sonic_analysis.MODEL_SETUP_GRACE_SECONDS", 0.05),
+        patch("music_assistant.providers.sonic_analysis.provider.MODEL_SETUP_GRACE_SECONDS", 0.05),
         patch(
-            "music_assistant.providers.sonic_analysis.asyncio.to_thread",
+            "music_assistant.providers.sonic_analysis.provider.asyncio.to_thread",
             new=lambda *_a: asyncio.Event().wait(),
         ),
         pytest.raises(SetupFailedError) as exc_info,
@@ -217,10 +272,14 @@ async def test_retry_joins_the_running_load_and_gets_its_result() -> None:
         await release.wait()
         return models
 
-    with patch("music_assistant.providers.sonic_analysis.asyncio.to_thread", new=_blocked_load):
+    with patch(
+        "music_assistant.providers.sonic_analysis.provider.asyncio.to_thread", new=_blocked_load
+    ):
         first = _make_provider(mass)
         with (
-            patch("music_assistant.providers.sonic_analysis.MODEL_SETUP_GRACE_SECONDS", 0.05),
+            patch(
+                "music_assistant.providers.sonic_analysis.provider.MODEL_SETUP_GRACE_SECONDS", 0.05
+            ),
             pytest.raises(SetupFailedError),
         ):
             await first.handle_async_init()
@@ -306,6 +365,30 @@ async def test_start_analysis_proceeds_when_clap_loaded() -> None:
 
     assert result is True
     assert "session-ok" in provider._sessions
+
+
+@pytest.mark.asyncio
+async def test_a_session_plans_its_clap_windows_with_the_sampling_it_is_given() -> None:
+    """The sampling given with the audio of a session wins over the setting of this provider."""
+    provider = _make_provider()
+    provider._clap_model = MagicMock(name="clap_model")
+    audio_format = _make_audio_format()
+    streamdetails = _make_streamdetails(duration=600.0)
+    given = AnalysisSessionData(streamdetails, audio_format)
+    given.settings = {CONF_CLAP_SAMPLING: CLAP_SAMPLING_THOROUGH}
+    provider._sessions["given"] = given
+
+    await provider._start_analysis("given", streamdetails, audio_format)
+    await provider._start_analysis("own", streamdetails, audio_format)
+
+    windows = {}
+    for session_id, session in provider._sessions.items():
+        assert isinstance(session, SonicSessionData)
+        windows[session_id] = len(session.clap_target_starts)
+    assert windows == {
+        "given": CLAP_WINDOW_COUNTS[CLAP_SAMPLING_THOROUGH],
+        "own": CLAP_WINDOW_COUNTS[CLAP_SAMPLING_FAST],
+    }
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -50,10 +51,10 @@ def moved(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("moved")
-async def test_installed_with_the_switch_off(
+async def test_installed_with_the_catalog_enabled(
     tmp_path: Path, registry: Registry, github: GitHub
 ) -> None:
-    """A moved provider with a settings entry is installed at start, loads and has the notice."""
+    """A moved provider with a settings entry is installed at start, and the catalog enabled."""
     folder = tmp_path / "data" / "community_providers"
     registry.document = _index(
         {MOVED: _publish(github, MOVED), "other_one": _publish(github, "other_one")}
@@ -61,11 +62,12 @@ async def test_installed_with_the_switch_off(
     _seed_instance(tmp_path, MOVED)
 
     async with _server(tmp_path) as mass:
-        assert mass.community_catalog.config.get_value(CONF_ENABLED) is False
+        assert mass.community_catalog.config.get_value(CONF_ENABLED) is True
         _assert_loaded(mass, folder, MOVED)
         providers = await mass.community_catalog.get_providers()
         assert [(p.domain, p.state, p.notice) for p in providers] == [
-            (MOVED, CommunityProviderState.INSTALLED, "moved")
+            (MOVED, CommunityProviderState.INSTALLED, "moved"),
+            ("other_one", CommunityProviderState.AVAILABLE, None),
         ]
         state = _state(folder)
         assert state["moved"] == [MOVED]
@@ -77,6 +79,35 @@ async def test_installed_with_the_switch_off(
 
 
 @pytest.mark.usefixtures("moved")
+async def test_catalog_enabled_for_an_earlier_move(
+    tmp_path: Path, registry: Registry, github: GitHub
+) -> None:
+    """A server that installed a moved provider before gets the catalog enabled at its next start."""
+    await _move(tmp_path, registry, github)
+    _store_switch(tmp_path, None)
+
+    async with _server(tmp_path) as mass:
+        assert mass.community_catalog.config.get_value(CONF_ENABLED) is True
+
+
+@pytest.mark.usefixtures("moved")
+async def test_catalog_stays_disabled_by_the_admin(
+    tmp_path: Path, registry: Registry, github: GitHub
+) -> None:
+    """A server whose admin disabled the catalog gets the moved provider and nothing else."""
+    registry.document = _index(
+        {MOVED: _publish(github, MOVED), "other_one": _publish(github, "other_one")}
+    )
+    _seed_instance(tmp_path, MOVED)
+    _store_switch(tmp_path, False)
+
+    async with _server(tmp_path) as mass:
+        assert mass.community_catalog.config.get_value(CONF_ENABLED) is False
+        _assert_loaded(mass, tmp_path / "data" / "community_providers", MOVED)
+        assert [p.domain for p in await mass.community_catalog.get_providers()] == [MOVED]
+
+
+@pytest.mark.usefixtures("moved")
 async def test_switch_goes_off_with_a_moved_provider(
     tmp_path: Path, registry: Registry, github: GitHub
 ) -> None:
@@ -85,7 +116,6 @@ async def test_switch_goes_off_with_a_moved_provider(
     await _move(tmp_path, registry, github)
 
     async with _server(tmp_path) as mass:
-        await _switch(mass, enabled=True)
         await _switch(mass, enabled=False)
 
         assert mass.community_catalog.config.get_value(CONF_ENABLED) is False
@@ -93,6 +123,7 @@ async def test_switch_goes_off_with_a_moved_provider(
     requests = len(registry.requests)
 
     async with _server(tmp_path) as mass:
+        assert mass.community_catalog.config.get_value(CONF_ENABLED) is False
         assert len(registry.requests) == requests + 1
         assert _INDEX_CHECK in mass._tracked_timers
         _assert_loaded(mass, folder, MOVED)
@@ -111,8 +142,8 @@ async def test_switch_leaves_a_running_check_to_finish(
         check = mass.create_task(mass.community_catalog._check_index(), task_id=_INDEX_CHECK)
         await asyncio.sleep(0)
 
-        await mass.config.save_core_config("community_catalog", {CONF_ENABLED: True})
         await mass.config.save_core_config("community_catalog", {CONF_ENABLED: False})
+        await mass.config.save_core_config("community_catalog", {CONF_ENABLED: True})
 
         assert mass.get_task(_INDEX_CHECK) is check
         await check
@@ -229,6 +260,7 @@ async def test_not_installed_again_after_a_remove(
     folder = tmp_path / "data" / "community_providers"
     await _move(tmp_path, registry, github)
     async with _server(tmp_path) as mass:
+        await _switch(mass, enabled=False)
         await mass.community_catalog.remove_provider(MOVED)
     requests = len(registry.requests)
 
@@ -315,6 +347,17 @@ async def _move(tmp_path: Path, registry: Registry, github: GitHub) -> None:
     _seed_instance(tmp_path, MOVED)
     async with _server(tmp_path) as mass:
         assert mass.get_provider(MOVED) is not None
+
+
+def _store_switch(tmp_path: Path, value: bool | None) -> None:
+    """Store the switch in the settings of a stopped server; None makes it one never saved."""
+    path = tmp_path / "data" / "settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings.setdefault("core", {})["community_catalog"] = {
+        "domain": "community_catalog",
+        "values": {} if value is None else {CONF_ENABLED: value},
+    }
+    path.write_text(json.dumps(settings), encoding="utf-8")
 
 
 async def _notice(mass: MusicAssistant) -> str | None:

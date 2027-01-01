@@ -29,6 +29,7 @@ from music_assistant.providers.smart_fades.provider import (
     LoadedModels,
     SmartFadesProvider,
 )
+from music_assistant.providers.smart_fades.remote_only import RemoteOnlySmartFadesProvider
 from music_assistant.providers.smart_fades.vocal_activity import (
     FIRERED_MEL_BINS,
     infer_firered_chunk,
@@ -106,6 +107,8 @@ def mass_mock() -> Mock:
     mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
     mass.streams.audio_analysis.set_audio_analysis = AsyncMock()
     mass.streams.audio_analysis.playback_active = Mock(return_value=False)
+    mass.streams.audio_analysis.worker_pool.take = Mock(return_value=None)
+    mass.streams.audio_analysis.worker_pool.workers = []
     mass.config = Mock()
     mass.config.get = Mock(return_value={})
     return mass
@@ -460,7 +463,7 @@ async def test_setup_raises_when_requirements_not_met(
 
     with (
         patch(
-            "music_assistant.providers.smart_fades.verify_system_meets_requirements",
+            "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
             side_effect=SetupFailedError("unsupported system"),
         ),
         pytest.raises(SetupFailedError),
@@ -1018,7 +1021,7 @@ async def test_auto_setup_refused_below_recommended_hardware(
     with (
         patch("music_assistant.helpers.util.get_total_system_memory", return_value=3.8),
         patch("music_assistant.helpers.util.os.process_cpu_count", return_value=4),
-        patch("music_assistant.providers.smart_fades.verify_system_meets_requirements"),
+        patch("music_assistant.models.audio_analysis_provider.verify_system_meets_requirements"),
         patch("music_assistant.providers.smart_fades.import_module_in_thread") as import_module,
     ):
         if auto_setup:
@@ -1028,3 +1031,20 @@ async def test_auto_setup_refused_below_recommended_hardware(
         else:
             await smart_fades.setup(mass_mock, manifest_mock, config_mock)
             import_module.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        "analysis_version",
+        "max_analysis_duration",
+        "media_types",
+        "takes_analysis_audio",
+        "analysis_settings",
+    ],
+)
+def test_class_for_a_host_that_can_not_analyse_matches_the_provider(attribute: str) -> None:
+    """A track gets the same sessions, and its result the same version, on either class."""
+    assert getattr(RemoteOnlySmartFadesProvider, attribute) == getattr(
+        SmartFadesProvider, attribute
+    )

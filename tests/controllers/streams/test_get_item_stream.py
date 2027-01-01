@@ -1,9 +1,9 @@
 """
-Tests for the audio of one media item outside a queue (StreamsController.get_item_stream).
+Tests for the audio of one media item outside a queue, as a stream and as a download.
 
 The streams run over real music providers, each with one stream slot, so what a source hands
-over and when it is opened, refused and closed is real. Only ffmpeg is left out: the audio of
-the source passes through as it is.
+over and when it is opened, refused and closed is real. Only the decoder is left out: the audio
+of the source passes through as it is.
 """
 
 from __future__ import annotations
@@ -25,7 +25,12 @@ from music_assistant_models.enums import (
     ProviderType,
     StreamType,
 )
-from music_assistant_models.errors import AudioError, InvalidDataError, MediaNotFoundError
+from music_assistant_models.errors import (
+    AudioError,
+    InvalidDataError,
+    MediaNotFoundError,
+    MusicAssistantError,
+)
 from music_assistant_models.media_items import (
     Audiobook,
     AudioFormat,
@@ -55,12 +60,18 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     user_auth_context,
 )
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream, probe_audio_stream
 from music_assistant.helpers.provider_access import visible_provider
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 from tests.common import set_music_source_access, virtual_loop_clock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from pathlib import Path
+    from types import AsyncGeneratorType
+
+# the two functions, for what they have in common
+STREAM_AND_DOWNLOAD = ("get_item_stream", "get_item_download")
 
 # 16000 bytes per second
 PCM_FORMAT = AudioFormat(
@@ -141,6 +152,8 @@ class _Source(MusicProvider):
         self.is_realtime = False
         self.duration: float | None = 180
         self.allow_seek = True
+        # whether it holds the user's own files
+        self.own_files = False
         # raised for the stream details of an item, and once the seconds are delivered
         self.details_error: Exception | None = None
         self.audio_error: Exception | None = None
@@ -157,6 +170,11 @@ class _Source(MusicProvider):
     def max_concurrent_streams(self) -> int:
         """Return one stream slot."""
         return 1
+
+    @property
+    def allow_file_download(self) -> bool:
+        """Return whether the audio may be copied."""
+        return self.own_files
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return the details of a stream that this source delivers itself."""
@@ -205,7 +223,7 @@ class _Source(MusicProvider):
 
 
 @pytest.fixture(autouse=True)
-def no_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> None:
+def no_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pass the audio of a source through as it is."""
     monkeypatch.setattr(audio_mod, "FFMpeg", _PassThroughFFMpeg)
 
@@ -275,9 +293,26 @@ async def _played(stream: AsyncGenerator[bytes]) -> list[str]:
     return [chunk.rstrip(b"\x00").decode() async for chunk in stream]
 
 
+async def _read_out(stream: AsyncGenerator[bytes]) -> int:
+    """Read a stream to its end, close it, and return its size in bytes."""
+    async with aclosing(stream):
+        return sum([len(chunk) async for chunk in stream])
+
+
 def _from(instance_id: str, seconds: int = 3, start: int = 0) -> list[str]:
     """Return what `_played` gives for audio of one source only."""
     return [f"{instance_id}@{second}" for second in range(start, seconds)]
+
+
+def _format(content_type: ContentType, bit_rate: int | None = None) -> AudioFormat:
+    """Return a format in which the audio of a source keeps its length."""
+    return AudioFormat(
+        content_type=content_type,
+        sample_rate=PCM_FORMAT.sample_rate,
+        bit_depth=PCM_FORMAT.bit_depth,
+        channels=PCM_FORMAT.channels,
+        bit_rate=bit_rate,
+    )
 
 
 def _holds_slot(source: _Source) -> bool:
@@ -373,10 +408,11 @@ async def test_a_uri_is_looked_up_on_the_sources_of_its_user(
     assert within_reach == sources
 
 
+@pytest.mark.parametrize("function", STREAM_AND_DOWNLOAD)
 @pytest.mark.parametrize("by_uri", [False, True], ids=["item", "uri"])
 @pytest.mark.parametrize("item_cls", [Radio, AudioSource], ids=["radio station", "live source"])
 async def test_an_item_without_an_end_is_refused(
-    item_cls: type[Radio | AudioSource], by_uri: bool
+    item_cls: type[Radio | AudioSource], by_uri: bool, function: str
 ) -> None:
     """A radio station and a live source are refused before their source is asked for anything."""
     controller = _controller(source := _Source(HOME_DEEZER))
@@ -388,22 +424,126 @@ async def test_an_item_without_an_end_is_refused(
     )
     cast("MagicMock", controller.mass).music.get_item_by_uri = AsyncMock(return_value=item)
 
-    stream = controller.get_item_stream(URI if by_uri else cast("Any", item), PCM_FORMAT)
+    stream = getattr(controller, function)(URI if by_uri else item, PCM_FORMAT)
     with pytest.raises(InvalidDataError, match=item_cls.__name__):
         await _played(stream)
 
     assert source.requested == []
 
 
-async def test_only_pcm_is_delivered() -> None:
-    """A format that can not be paced is refused before the source is asked for anything."""
+@pytest.mark.parametrize("function", STREAM_AND_DOWNLOAD)
+async def test_a_format_nothing_is_encoded_in_is_refused(function: str) -> None:
+    """A format that is not delivered is refused before the source is asked for anything."""
     controller = _controller(source := _Source(HOME_DEEZER))
-    flac = AudioFormat(content_type=ContentType.FLAC)
+    source.own_files = True
+    stream = getattr(controller, function)(
+        _track(_mapping(HOME_DEEZER)), AudioFormat(content_type=ContentType.OPUS)
+    )
 
-    with pytest.raises(InvalidDataError, match="flac"):
-        await _played(controller.get_item_stream(_track(_mapping(HOME_DEEZER)), flac))
+    with pytest.raises(InvalidDataError, match="not delivered as opus"):
+        await _played(stream)
 
     assert source.requested == []
+
+
+@pytest.mark.parametrize("function", STREAM_AND_DOWNLOAD)
+@pytest.mark.parametrize(
+    ("audio_format", "decoded_to"),
+    [
+        # a caller that names no format gets one that is always the same
+        (
+            None,
+            AudioFormat(
+                content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=2
+            ),
+        ),
+        (
+            AudioFormat(content_type=ContentType.FLAC, sample_rate=96000, bit_depth=24, channels=6),
+            AudioFormat(
+                content_type=ContentType.PCM_S24LE, sample_rate=96000, bit_depth=24, channels=6
+            ),
+        ),
+    ],
+    ids=["no format", "hi-res surround"],
+)
+async def test_the_source_is_decoded_in_the_quality_of_the_format(
+    function: str,
+    audio_format: AudioFormat | None,
+    decoded_to: AudioFormat,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing of the quality that is asked for is lost ahead of the encoder."""
+    decoder = MagicMock(side_effect=_PassThroughFFMpeg)
+    monkeypatch.setattr(audio_mod, "FFMpeg", decoder)
+    controller = _controller(source := _Source(HOME_DEEZER))
+    source.own_files = True
+
+    stream = getattr(controller, function)(_track(_mapping(HOME_DEEZER)), audio_format)
+    assert await _read_out(stream)
+
+    assert decoder.call_args.kwargs["output_format"] == decoded_to
+
+
+@pytest.mark.parametrize("function", STREAM_AND_DOWNLOAD)
+@pytest.mark.parametrize(
+    ("content_type", "bit_rate"),
+    [
+        (ContentType.WAV, None),
+        (ContentType.FLAC, None),
+        (ContentType.MP3, 24),
+        (ContentType.MP3, 64),
+        (ContentType.AAC, 32),
+    ],
+)
+async def test_the_audio_is_delivered_in_the_format_asked_for(
+    function: str, content_type: ContentType, bit_rate: int | None, tmp_path: Path
+) -> None:
+    """All audio of the item is encoded, MP3 at the bit rate that the format names."""
+    controller = _controller(source := _Source(HOME_DEEZER))
+    source.own_files = True
+    audio_format = _format(content_type, bit_rate)
+
+    stream = getattr(controller, function)(_track(_mapping(HOME_DEEZER)), audio_format)
+    (encoded := tmp_path / "item").write_bytes(b"".join([chunk async for chunk in stream]))
+
+    info = await probe_audio_stream(str(encoded))
+    assert info is not None
+    assert (info.sample_rate, info.channels) == (PCM_FORMAT.sample_rate, PCM_FORMAT.channels)
+    if content_type == ContentType.MP3:
+        assert (info.codec, info.bit_rate) == (ContentType.MP3, bit_rate)
+    decoded = b"".join(
+        [chunk async for chunk in get_ffmpeg_stream(str(encoded), audio_format, PCM_FORMAT)]
+    )
+    if content_type.is_lossless():
+        source_audio = [
+            second.encode().ljust(PCM_FORMAT.pcm_sample_size, b"\x00")
+            for second in _from(HOME_DEEZER)
+        ]
+        assert decoded == b"".join(source_audio)
+    else:
+        # an encoder pads what it encodes
+        assert 3 <= len(decoded) / PCM_FORMAT.pcm_sample_size < 3.5
+
+
+@pytest.mark.parametrize("function", STREAM_AND_DOWNLOAD)
+@pytest.mark.parametrize("gone", [True, False], ids=["item not found", "source fails"])
+async def test_an_item_without_audio_does_not_reach_the_encoder(
+    gone: bool, function: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller learns why there is no audio, not that an encoder got none."""
+    monkeypatch.setattr(audio_mod, "get_ffmpeg_stream", encoder := MagicMock())
+    controller = _controller(source := _Source(HOME_DEEZER))
+    source.own_files = True
+    source.details_error = AudioError("no subscription")
+    track = _track(*[] if gone else [_mapping(HOME_DEEZER)])
+
+    stream = getattr(controller, function)(track, _format(ContentType.MP3))
+    with pytest.raises(MusicAssistantError) as err:
+        await _played(stream)
+
+    assert type(err.value) is (MediaNotFoundError if gone else AudioError)
+    assert str(err.value).startswith("Song is not" if gone else "no subscription")
+    encoder.assert_not_called()
 
 
 @pytest.mark.parametrize("mapped", [True, False], ids=["source of another user", "no source"])
@@ -456,6 +596,46 @@ async def test_the_source_is_closed_however_the_stream_ends(ending: str) -> None
             await _read_on()
 
     assert not _holds_slot(source)
+
+
+@pytest.mark.parametrize("ending", ["closed", "cancelled", "broken off"])
+async def test_an_encoded_stream_closes_its_source_and_its_encoder(
+    ending: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither of them stays open for a stream that nobody reads any more."""
+    encoders: list[AsyncGeneratorType[bytes]] = []
+
+    def _encode(*args: Any) -> AsyncGenerator[bytes]:
+        encoders.append(cast("AsyncGeneratorType[bytes]", encoded := get_ffmpeg_stream(*args)))
+        return encoded
+
+    monkeypatch.setattr(audio_mod, "get_ffmpeg_stream", _encode)
+    controller = _controller(source := _Source(HOME_DEEZER))
+    # more than the head start and what is read ahead
+    source.seconds = 200
+    if ending == "broken off":
+        source.seconds, source.audio_error = 1, AudioError("the source broke off")
+    stream = controller.get_item_stream(_track(_mapping(HOME_DEEZER)), _format(ContentType.MP3))
+
+    assert await anext(stream)
+    if ending == "broken off":
+        with pytest.raises(AudioError) as err:
+            await _read_out(stream)
+        assert "the source broke off" in str(err.value.__cause__)
+    else:
+        assert _holds_slot(source)
+        if ending == "closed":
+            await stream.aclose()
+        else:
+            reader = asyncio.create_task(_read_out(stream))
+            # the audio past the head start comes at playback speed, so the reader waits for it
+            await asyncio.sleep(0.2)
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+
+    assert not _holds_slot(source)
+    assert [encoder.ag_frame for encoder in encoders] == [None]
 
 
 async def test_a_source_that_is_read_ahead_gives_its_slot_back() -> None:
@@ -688,8 +868,18 @@ async def test_only_a_track_gives_way_to_a_better_copy(media_type: MediaType, so
     assert await _played(stream) == _from(source)
 
 
-async def test_the_audio_goes_out_at_playback_speed_after_a_head_start() -> None:
+@pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.MP3])
+async def test_the_audio_goes_out_at_playback_speed_after_a_head_start(
+    content_type: ContentType, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A minute comes at once, the rest as it plays, and a late reader makes up at twice that."""
+
+    async def _encode(pcm: AsyncGenerator[bytes], *_formats: AudioFormat) -> AsyncGenerator[bytes]:
+        async for chunk in pcm:
+            yield chunk
+
+    # a real process does not follow the virtual clock
+    monkeypatch.setattr(audio_mod, "get_ffmpeg_stream", _encode)
     source = _Source(HOME_DEEZER)
     source.seconds = 100
     controller = _controller(source)
@@ -698,16 +888,19 @@ async def test_the_audio_goes_out_at_playback_speed_after_a_head_start() -> None
 
     with virtual_loop_clock():
         started = loop.time()
-        async for _ in controller.get_item_stream(_track(_mapping(HOME_DEEZER)), PCM_FORMAT):
+        audio_format = _format(content_type)
+        async for _ in controller.get_item_stream(_track(_mapping(HOME_DEEZER)), audio_format):
             received.append(loop.time() - started)
             if len(received) == 80:
-                await asyncio.sleep(10)
+                # off the half-second grid: a stream that gets level with its schedule exactly
+                # on a chunk hands over the next one either way, on a rounding error of the clock
+                await asyncio.sleep(9.75)
 
     assert received[60] == 0
     assert received[61:80] == pytest.approx(range(1, 20))
-    # ten seconds behind after the reader's stall: half a second for each second of audio
-    assert received[80:98] == pytest.approx([29 + 0.5 * second for second in range(18)])
-    assert received[98:] == pytest.approx([38, 39])
+    # behind after the reader's stall: half a second for each second of audio
+    assert received[80:97] == pytest.approx([28.75 + 0.5 * second for second in range(17)])
+    assert received[97:] == pytest.approx([37, 38, 39])
 
 
 async def test_the_audio_of_a_slow_source_is_handed_on_as_it_comes() -> None:
@@ -723,6 +916,63 @@ async def test_the_audio_of_a_slow_source_is_handed_on_as_it_comes() -> None:
         received = [loop.time() - started async for _ in stream]
 
     assert received == pytest.approx(range(1, 11))
+
+
+async def test_only_the_users_own_files_are_downloaded() -> None:
+    """A copy in the user's own files is downloaded, however good the one of a service is."""
+    service, own_files = _Source(LISTENER_TIDAL), _Source(HOME_DEEZER)
+    own_files.own_files = True
+    controller = _controller(service, own_files)
+    track = _track(_mapping(LISTENER_TIDAL), _mapping(HOME_DEEZER, ContentType.MP3))
+
+    assert await _played(controller.get_item_download(track, PCM_FORMAT)) == _from(HOME_DEEZER)
+
+    on_the_service_only = replace(track, provider_mappings={_mapping(LISTENER_TIDAL)})
+    with pytest.raises(MediaNotFoundError, match="own files"):
+        await _played(controller.get_item_download(on_the_service_only, PCM_FORMAT))
+    assert service.requested == [], (
+        "downloading only the user's own files is a usage policy guard: do not add other sources"
+    )
+
+
+@pytest.mark.parametrize(
+    "user", [LISTENER, REQUESTER, None], ids=["owner", "other user", "no user"]
+)
+async def test_a_download_comes_from_the_files_of_its_user(user: User | None) -> None:
+    """The private files of one user are not there for another user, nor for nobody."""
+    controller = _controller(source := _Source(LISTENER_TIDAL), access=PRIVATE_ACCOUNTS)
+    source.own_files = True
+    with user_auth_context(user):
+        download = controller.get_item_download(_track(_mapping(LISTENER_TIDAL)), PCM_FORMAT)
+
+    # read after the request, as by a task that outlives it
+    if user is LISTENER:
+        assert await _played(download) == _from(LISTENER_TIDAL)
+    else:
+        with pytest.raises(MediaNotFoundError):
+            await _played(download)
+        assert source.requested == []
+
+
+async def test_a_download_is_as_fast_as_the_file_is_read() -> None:
+    """Nothing holds a download to playback speed, and it is closed when it is not read on."""
+    controller = _controller(source := _Source(HOME_DEEZER))
+    source.own_files = True
+    source.seconds = 500
+    track = _track(_mapping(HOME_DEEZER))
+    loop = asyncio.get_running_loop()
+
+    with virtual_loop_clock():
+        started = loop.time()
+        download = controller.get_item_download(track, PCM_FORMAT)
+        assert await _played(download) == _from(HOME_DEEZER, 500)
+        assert loop.time() == started
+
+    download = controller.get_item_download(track, PCM_FORMAT)
+    await anext(download)
+    assert _holds_slot(source)
+    await download.aclose()
+    assert not _holds_slot(source)
 
 
 async def test_it_is_no_play_and_leaves_the_queue_alone() -> None:

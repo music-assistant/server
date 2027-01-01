@@ -76,6 +76,8 @@ class MixedTrack:
         self._tail_ms = tail_ms
         self._open_stream = open_stream
         self._open_track = open_track
+        # the position in the track its stream counts from, in seconds, once a fade leads into it
+        self.start_after_fade: float | None = None
         self._lead_in = bytearray()
         # the size of the lead-in and the position in the track that follows it, once known
         self._lead_in_size: int | None = None
@@ -105,6 +107,14 @@ class MixedTrack:
             return self.size
         frames = -(-max(self._end_ms - self._track_ms, 0) * self._sample_rate // 1000)
         return self._lead_in_size + frames * (self._second // self._sample_rate)
+
+    def lead_in_started(self, start_position: float) -> None:
+        """
+        Take the start of the track, for a stream that starts with the fade into it.
+
+        :param start_position: The position in the track its stream counts from, in seconds.
+        """
+        self.start_after_fade = start_position
 
     def lead_in_ended(self, size: int, position_ms: int) -> None:
         """

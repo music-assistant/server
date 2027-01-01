@@ -1124,6 +1124,50 @@ async def test_read_chunk_for_analysis_raises_discarded_on_clear() -> None:
         await asyncio.wait_for(reader, timeout=1.0)
 
 
+@pytest.mark.asyncio
+async def test_read_chunk_for_analysis_serves_what_a_live_stream_handed_out_last() -> None:
+    """A station keeps no played audio, except the last seconds its next start takes."""
+    buf = AudioBuffer(
+        TEST_PCM_FORMAT, mode=BufferMode.ROLLING, ready_threshold=2, is_live_stream=True
+    )
+    for number in range(6):
+        await buf._put(_make_chunk(number))
+    async with aclosing(buf.get_raw_stream()) as stream:
+        for _ in range(4):
+            await anext(stream)
+
+        assert buf.first_buffered_chunk == 4
+        assert buf.first_readable_chunk == 2
+        for number in range(2, 6):
+            assert await buf.read_chunk_for_analysis(number) == _make_chunk(number)
+        with pytest.raises(AudioBufferDiscarded):
+            await buf.read_chunk_for_analysis(1)
+        # it took nothing away from playback
+        assert await anext(stream) == _make_chunk(4)
+    await buf.clear()
+
+
+@pytest.mark.asyncio
+async def test_reader_start_tells_where_the_last_playback_reader_joined() -> None:
+    """A station goes on in its buffer, so a player that asks again starts later in it."""
+    buf = AudioBuffer(
+        TEST_PCM_FORMAT, mode=BufferMode.ROLLING, ready_threshold=2, is_live_stream=True
+    )
+    for number in range(8):
+        await buf._put(_make_chunk(number))
+    async with aclosing(buf.get_raw_stream()) as stream:
+        for _ in range(5):
+            await anext(stream)
+        assert buf.reader_start == 0
+
+    async with aclosing(buf.get_raw_stream()) as stream:
+        assert await anext(stream) == _make_chunk(3)
+        assert buf.reader_start == 3
+        await anext(stream)
+        assert buf.reader_start == 3
+    await buf.clear()
+
+
 # -- Buffer size limits --
 
 
@@ -1274,6 +1318,33 @@ async def test_seekable_buffer_backpressure() -> None:
         async with buf._data_available:
             await buf._data_available.wait_for(lambda: buf._discarded_chunks == 1)
     assert buf.seconds_available == max_size
+
+
+@pytest.mark.asyncio
+async def test_a_read_ahead_of_playback_leaves_its_start_in_the_buffer() -> None:
+    """A read ahead of a full buffer waits where it would lose its start, until it plays."""
+    buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
+    length = buf.max_size_seconds + 30
+    buf.fill(_make_source(length), source_name="test")
+    playing = asyncio.Event()
+    received: list[bytes] = []
+
+    async def _read_ahead() -> None:
+        async for chunk in buf.get_raw_stream(playing=playing):
+            received.append(chunk)
+
+    async with asyncio.timeout(5):
+        await buf.filled_up.wait()
+        reading = asyncio.create_task(_read_ahead())
+        while len(received) < 12:
+            await asyncio.sleep(0)
+    await asyncio.sleep(0.05)
+    assert len(received) == 12
+    assert buf.is_valid(0)
+
+    playing.set()
+    await asyncio.wait_for(reading, 5)
+    assert received == [_make_chunk(number) for number in range(length)]
 
 
 @pytest.mark.asyncio

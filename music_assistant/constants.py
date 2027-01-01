@@ -296,6 +296,7 @@ CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
+CONF_SMART_CROSSFADE_STYLE: Final[str] = "smart_crossfade_style"
 CONF_SOCKS_URL: Final[str] = "socks_url"
 CONF_USE_SSL: Final[str] = "use_ssl"
 CONF_VERIFY_SSL: Final[str] = "verify_ssl"
@@ -305,7 +306,7 @@ CONF_PROTOCOL_KEY_SPLITTER: Final[str] = "||protocol||"
 CONF_PROTOCOL_CATEGORY_PREFIX: Final[str] = "protocol"
 CONF_PLUGIN_KEY_SPLITTER: Final[str] = "||plugin||"
 CONF_DEFAULT_PROVIDERS_SETUP: Final[str] = "default_providers_setup"
-CONF_BACKGROUND_SCAN_CONCURRENCY: Final[str] = "background_scan_concurrency"
+CONF_ANALYSIS_SPEED: Final[str] = "analysis_speed"
 CONF_TAKE_OVER_PLAYBACK: Final[str] = "take_over_playback"
 
 # Tri-state option VALUES for per-queue settings that can follow the global (queue controller)
@@ -324,8 +325,7 @@ CONF_VALUE_ALL_NETWORKS: Final[str] = "all"
 
 
 def _default_background_scan_concurrency() -> int:
-    # Slow and steady by default: at most 2 tracks at once even on big machines. Users who
-    # want faster overnight scans can raise it (up to 16) at the cost of more CPU at night.
+    # At most 2 tracks at once even on big machines; only the Fast analysis speed goes higher.
     cpu_count = os.process_cpu_count() or os.cpu_count() or 4
     if cpu_count >= 4:
         return 2
@@ -340,6 +340,7 @@ DEFAULT_BACKGROUND_SCAN_CONCURRENCY: Final[int] = _default_background_scan_concu
 # common db tables
 DB_TABLE_MEDIA_PROGRESS: Final[str] = "media_progress"
 DB_TABLE_PLAY_HISTORY: Final[str] = "play_history"
+DB_TABLE_LISTENING_SESSIONS: Final[str] = "listening_sessions"
 DB_TABLE_LEGACY_PLAYLOG: Final[str] = "playlog"
 DB_TABLE_ARTISTS: Final[str] = "artists"
 DB_TABLE_ALBUMS: Final[str] = "albums"
@@ -511,6 +512,15 @@ class PlaybackMethod(StrEnum):
     PLAYER_QUEUE = "player_queue"
     # the whole queue as one stream (flow mode)
     CONTINUOUS = "continuous"
+
+
+class SmartCrossfadeStyle(StrEnum):
+    """How smart crossfade mixes two tracks, the value of the smart crossfade style setting."""
+
+    # the transition that suits both tracks, planned from their analysis
+    AUTOMATIC = "automatic"
+    # the next track starts where the playing one winds down
+    RADIO = "radio"
 
 
 class IcyMetadata(StrEnum):
@@ -691,6 +701,14 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     depends_on=CONF_CROSSFADE_MODE,
     depends_on_value=CrossfadeMode.STANDARD_CROSSFADE,
 )
+
+
+class AnalysisSpeed(StrEnum):
+    """How fast the background scan of the audio analysis works."""
+
+    SLOW = "slow"
+    BALANCED = "balanced"
+    FAST = "fast"
 
 
 class PlaybackQuality(StrEnum):

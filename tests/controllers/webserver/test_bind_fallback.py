@@ -77,6 +77,20 @@ async def test_unavailable_bind_ip_falls_back_to_all_interfaces(server: Webserve
         assert response.status == 404
 
 
+async def test_unavailable_bind_ip_fails_the_setup_of_a_server_that_requires_it(
+    server: Webserver,
+) -> None:
+    """A server that refuses the fallback does not start, and listens nowhere."""
+    port = unused_port()
+
+    with pytest.raises(OSError, match="could not bind on any address"):
+        await server.setup(bind_ip=UNBINDABLE_IP, bind_port=port, require_bind_ip=True)
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientConnectorError):
+            await session.get(f"http://127.0.0.1:{port}/info")
+
+
 async def test_available_bind_ip_is_reported(server: Webserver) -> None:
     """A bind that succeeded reports the address it is pinned to."""
     port = unused_port()
