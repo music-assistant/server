@@ -94,12 +94,12 @@ async def test_automatic_setup_stays_refused_with_a_worker_paired(
     import_module.assert_not_awaited()
 
 
-@pytest.mark.parametrize("smart_crossfade", [True, False], ids=["usable", "minimal-buffer"])
+@pytest.mark.parametrize("uses_analysis", [True, False], ids=["analysis-used", "minimal-buffer"])
 async def test_settings_tell_what_this_server_does_with_the_analysis(
-    mass: MagicMock, manifest: MagicMock, config: MagicMock, smart_crossfade: bool
+    mass: MagicMock, manifest: MagicMock, config: MagicMock, uses_analysis: bool
 ) -> None:
-    """The settings name the worker, and tell where smart crossfade is not available."""
-    mass.streams.smart_fades_available = smart_crossfade
+    """The settings name the worker, and tell where smart crossfade does not use the analysis."""
+    mass.streams.smart_fades_use_analysis = uses_analysis
     provider = RemoteOnlySmartFadesProvider(mass, manifest, config, set())
 
     worker_note, crossfade_note = await provider.get_config_entries()
@@ -114,10 +114,10 @@ async def test_settings_tell_what_this_server_does_with_the_analysis(
     )
     assert not worker_note.hidden
     assert (crossfade_note.key, crossfade_note.type) == (
-        "smart_crossfade_unavailable",
+        "analysis_not_used_for_crossfade",
         ConfigEntryType.ALERT,
     )
-    assert crossfade_note.hidden is smart_crossfade
+    assert crossfade_note.hidden is uses_analysis
 
 
 async def test_smart_crossfade_counts_the_provider_without_models_as_loaded(

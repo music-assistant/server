@@ -24,9 +24,9 @@ class RemoteOnlySmartFadesProvider(RemoteOnlyAnalysisProvider):
         return (
             *await super().get_config_entries(),
             ConfigEntry(
-                key="smart_crossfade_unavailable",
+                key="analysis_not_used_for_crossfade",
                 type=ConfigEntryType.ALERT,
                 required=False,
-                hidden=self.mass.streams.smart_fades_available,
+                hidden=self.mass.streams.smart_fades_use_analysis,
             ),
         )

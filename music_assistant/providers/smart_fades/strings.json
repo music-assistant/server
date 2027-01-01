@@ -3,8 +3,8 @@
     "resource_warning": {
       "label": "Smart Fades is powerful but resource-intensive: it loads a machine-learning model into memory to analyze your music. The minimum requirements are 4 GB of RAM, 2 CPU cores and SIMD acceleration (AVX2 on Intel/AMD CPUs, NEON on ARM). For the best experience we recommend 6 GB or more of RAM and 4 CPU cores. On systems near the minimum, or under heavy load, you may still run into out-of-memory situations."
     },
-    "smart_crossfade_unavailable": {
-      "label": "Smart crossfade is not available on this server. It needs the Balanced or Maximum audio buffer size, which takes 4 GB of memory, and this server uses Minimal. The analysis is still used: it gives Sonic Similarity the tempo and key of your tracks, and the visualizer their beat."
+    "analysis_not_used_for_crossfade": {
+      "label": "Smart crossfade on this server follows how a song ends, and does not look at beat, key and vocals. Smart shuffle does not order tracks so that they blend well. For both, the server needs the Balanced or Maximum audio buffer size, which it offers from 4 GB of memory, and this server uses Minimal. The analysis is still used: it gives Sonic Similarity the tempo and key of your tracks, and the visualizer their beat."
     }
   },
   "manifest": {
