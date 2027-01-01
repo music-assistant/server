@@ -260,24 +260,45 @@ async def test_a_pair_request_only_goes_to_a_music_assistant_server(
 @pytest.mark.parametrize(
     "other_site",
     [(200, '{"server_id": "some-id", "server_version": "2.11.0"}')],
-    ids=["a server that takes no pair requests"],
+    ids=["a server without the routes of a worker"],
     indirect=True,
 )
-async def test_a_failed_pair_request_keeps_its_cause_for_the_log(
+async def test_a_server_that_answers_but_opens_no_connection_is_not_called_unreachable(
     bench: _Bench, other_site: _OtherSite, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The reason of a pair request that failed is in plain words, its cause is in the log."""
+    """A server that answers without opening the connection is told apart, in plain words."""
     caplog.set_level(logging.WARNING, "music_assistant.analysis_worker")
+    not_opened = (
+        "The server answered, but did not open the connection. It may run an older "
+        "Music Assistant, or a proxy in front of it may not pass WebSockets"
+    )
     await bench.worker.start()
 
     await bench.worker.request_pairing(other_site.url, "Mac mini")
 
     attempt = _attempt(bench)
-    assert (attempt.state, attempt.reason) == (PairState.FAILED, "Could not reach the server")
+    assert (attempt.state, attempt.reason) == (PairState.FAILED, not_opened)
+    # what the server said is for the log
     [logged] = [text for text in caplog.messages if text.startswith("The pair request to")]
-    assert logged.startswith(
-        f"The pair request to {other_site.url} failed: Could not reach the server (404, "
-    )
+    assert logged.startswith(f"The pair request to {other_site.url} failed: {not_opened} (404, ")
+
+    # a link says the same as a pair request
+    bench.worker.store_pairing(ServerPairing(SERVER_ID, other_site.url, WORKER_ID, bytes(32)))
+    await _wait_until(lambda: bench.worker.link_problem is not None, "the failure of a link")
+    assert bench.worker.link_problem == not_opened
+
+
+async def test_a_link_that_is_closed_without_a_reason_says_no_more(
+    rig: _Rig, bench: _Bench
+) -> None:
+    """A server that closes its links without a word leaves no empty reason behind."""
+    await bench.start_paired(rig)
+
+    for connection in rig.pool.connections_of(WORKER_ID):
+        connection.close()
+    await _wait_until(lambda: bench.worker.link_problem is not None, "the end of the links")
+
+    assert bench.worker.link_problem == "Closed by the other end"
 
 
 async def test_a_pair_request_the_server_has_no_room_for_fails(rig: _Rig, bench: _Bench) -> None:
