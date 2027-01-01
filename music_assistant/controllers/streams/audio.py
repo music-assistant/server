@@ -758,9 +758,56 @@ def bit_depth_of_source(streamdetails: StreamDetails) -> int:
     return decoded_pcm_format(streamdetails).bit_depth
 
 
+class _OverlapRead:
+    """
+    Own an incoming decoder read independently of the mixer's feeder.
+
+    FFmpeg can exit successfully while its stdin feeder awaits the next chunk.
+    Shield that read so cancelling the feeder does not close the track's generator.
+    The flow either reclaims the outstanding chunk or closes the read on teardown.
+    """
+
+    def __init__(self, stream: AsyncGenerator[bytes]) -> None:
+        self.stream = stream
+        self.pending: asyncio.Future[bytes] | None = None
+
+    async def read(self) -> bytes:
+        self.pending = asyncio.ensure_future(anext(self.stream))
+        try:
+            chunk = await asyncio.shield(self.pending)
+        except asyncio.CancelledError:
+            # Ownership remains here until the flow reclaims or closes it.
+            raise
+        except Exception:
+            self.pending = None
+            raise
+        self.pending = None
+        return chunk
+
+    async def reclaim(self, overshoot: bytearray, on_pulled: Callable[[int], None]) -> None:
+        """Return the in-flight chunk to the unblended body after normal mixer exit."""
+        if self.pending is None:
+            return
+        try:
+            chunk = await self.pending
+        except StopAsyncIteration:
+            return
+        finally:
+            self.pending = None
+        overshoot.extend(chunk)
+        on_pulled(len(chunk))
+
+    async def close(self) -> None:
+        """Cancel a blocked read before closing the decoder on flow teardown."""
+        if self.pending is not None:
+            self.pending.cancel()
+            await asyncio.gather(self.pending, return_exceptions=True)
+            self.pending = None
+
+
 async def _incoming_overlap_stream(
     collected: bytes,
-    stream: AsyncGenerator[bytes],
+    reader: _OverlapRead,
     target_size: int,
     overshoot: bytearray,
     on_pulled: Callable[[int], None],
@@ -769,9 +816,8 @@ async def _incoming_overlap_stream(
     Yield exactly the incoming track's overlap: what is in hand, then the live stream.
 
     :param collected: Overlap bytes already collected when the mix starts.
-    :param stream: The incoming track's stream, read further as needed; bytes read
-        beyond the overlap are not lost (see ``overshoot``) and the stream itself
-        stays open for the track's body.
+    :param reader: Incoming track read owner. Bytes read beyond the overlap
+        enter ``overshoot``; a read in flight at mixer exit belongs to the body.
     :param target_size: Exact number of overlap bytes to yield.
     :param overshoot: Receives bytes read beyond the overlap (they open the body).
     :param on_pulled: Called with the size of every chunk taken off the stream here,
@@ -785,7 +831,7 @@ async def _incoming_overlap_stream(
         yield part
     while taken < target_size:
         try:
-            next_chunk = await anext(stream)
+            next_chunk = await reader.read()
         except StopAsyncIteration:
             return
         on_pulled(len(next_chunk))
@@ -3981,9 +4027,10 @@ class StreamsAudio:
                                 nonlocal overlap_pulled
                                 overlap_pulled += count
 
+                            overlap_reader = _OverlapRead(item_stream)
                             overlap_stream = _incoming_overlap_stream(
                                 bytes(crossfade_buffer),
-                                item_stream,
+                                overlap_reader,
                                 incoming_crossfade_size,
                                 overlap_overshoot,
                                 _note_overlap_bytes,
@@ -4025,8 +4072,12 @@ class StreamsAudio:
                                         )
                                         bytes_written += len(mix_chunk) - outgoing_part
                                         crossfade_bytes_written += len(mix_chunk)
+                                # A successful early mixer exit still cancels its feeder.
+                                # Replay the in-flight read instead of losing the song body.
+                                await overlap_reader.reclaim(overlap_overshoot, _note_overlap_bytes)
                                 remaining_bytes = bytes(overlap_overshoot)
                             except Exception as mix_err:
+                                await overlap_reader.close()
                                 if crossfade_bytes_written:
                                     # partial mix already played — concat'd tail would duplicate audio
                                     raise
@@ -4075,6 +4126,8 @@ class StreamsAudio:
                                             return
                                         yield fallback_chunk
                                         bytes_written += len(fallback_chunk)
+                            finally:
+                                await overlap_reader.close()
                             if crossfade_bytes_written:
                                 # the blend really played, so credit both of its sides with it
                                 for faded_item in (queue_track, outgoing_queue_track):

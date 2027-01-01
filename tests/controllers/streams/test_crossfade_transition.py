@@ -826,3 +826,137 @@ async def test_flow_fades_out_over_exactly_the_window(
     assert len(build.await_args.kwargs["fade_out_data"]) == window
     assert build.await_args.kwargs["fade_out_data"] == first_audio[-window:]
     assert bytes(output) == first_audio + second_audio
+
+
+async def test_normal_mixer_exit_does_not_cancel_incoming_decoder() -> None:
+    """The successful mixer EOF may cancel its feeder while it awaits a chunk."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = False
+
+    async def source() -> AsyncGenerator[bytes]:
+        nonlocal cancelled
+        try:
+            yield b"head"
+            started.set()
+            await release.wait()
+            yield b"middle"
+            yield b"body"
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    incoming = source()
+    reader = audio_module._OverlapRead(incoming)
+    overshoot = bytearray()
+    sizes: list[int] = []
+    overlap = audio_module._incoming_overlap_stream(b"", reader, 100, overshoot, sizes.append)
+    assert await anext(overlap) == b"head"
+    feeder = asyncio.ensure_future(anext(overlap))
+    await started.wait()
+    feeder.cancel()
+    await asyncio.gather(feeder, return_exceptions=True)
+    release.set()
+    await reader.reclaim(overshoot, sizes.append)
+    assert overshoot == b"middle"
+    assert sizes == [4, 6]
+    assert await anext(incoming) == b"body"
+    assert not cancelled
+    await incoming.aclose()
+    await reader.close()
+
+
+async def test_aborted_flow_cancels_shielded_overlap_read() -> None:
+    """Stopping the flow still releases a blocked decoder read."""
+    started = asyncio.Event()
+    cancelled = False
+
+    async def source() -> AsyncGenerator[bytes]:
+        nonlocal cancelled
+        try:
+            started.set()
+            await asyncio.Event().wait()
+            yield b"never"
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    incoming = source()
+    reader = audio_module._OverlapRead(incoming)
+    feeder = asyncio.create_task(reader.read())
+    await started.wait()
+    feeder.cancel()
+    await asyncio.gather(feeder, return_exceptions=True)
+    assert not cancelled
+    await reader.close()
+    assert cancelled
+    await incoming.aclose()
+
+
+async def test_flow_keeps_incoming_body_when_mixer_finishes_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A normal early mixer EOF must not skip the rest of the incoming track."""
+    first_item = flow_queue_item("item-1", "First", duration=40)
+    second_item = flow_queue_item("item-2", "Second", duration=20)
+    audio, queue, _mass = two_track_flow_audio(
+        monkeypatch, next_item=second_item, load_next=[second_item, QueueEmpty]
+    )
+    sample_size = TEST_PCM_FORMAT.pcm_sample_size
+    first_chunk = b"\x10\x20" * (sample_size // 2)
+    second_chunk = b"\x30\x40" * (sample_size // 2)
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+    opened: list[str] = []
+    cancelled = False
+
+    async def _item_stream(
+        item: SimpleNamespace, *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[bytes]:
+        nonlocal cancelled
+        opened.append(item.queue_item_id)
+        try:
+            for second in range(40 if item is first_item else 20):
+                if item is second_item and second == 1:
+                    blocked.set()
+                    await release.wait()
+                yield first_chunk if item is first_item else second_chunk
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            if item is second_item:
+                cancelled = True
+            raise
+
+    async def _early_mix(
+        _fade: object,
+        *,
+        fade_in_part: AsyncGenerator[bytes],
+        fade_out_part: bytes,
+        **_kwargs: object,
+    ) -> AsyncGenerator[bytes]:
+        yield fade_out_part
+        yield await anext(fade_in_part)
+        feeder = asyncio.ensure_future(anext(fade_in_part))
+        try:
+            await blocked.wait()
+            # Wait for the feeder to enter the incoming decoder's blocked read.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not feeder.done()
+        finally:
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
+            release.set()
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
+    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _early_mix)
+    stream = audio.get_queue_flow_stream(
+        cast("Any", queue), cast("Any", first_item), TEST_PCM_FORMAT, session_id="session-1"
+    )
+    output = bytearray()
+    async with asyncio.timeout(3):
+        async for chunk in stream:
+            output.extend(chunk)
+    assert not cancelled
+    assert opened == ["item-1", "item-2"]
+    assert bytes(output) == first_chunk * 40 + second_chunk * 20
