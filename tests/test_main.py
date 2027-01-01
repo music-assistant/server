@@ -405,26 +405,44 @@ def test_main_starts_the_page_of_an_analysis_worker_where_it_is_told(
     startup.mass.start_analysis_worker.assert_awaited_once_with("127.0.0.1", 8123)
 
 
-def test_main_ends_with_one_line_when_the_port_of_an_analysis_worker_is_in_use(
+@pytest.mark.parametrize(
+    ("error", "line"),
+    [
+        (
+            errno.EADDRINUSE,
+            "Port 8123 is in use on this machine, so this analysis worker can not start its "
+            "page. Choose another port with --analysis-worker-port or the environment variable "
+            "MASS_ANALYSIS_WORKER_PORT.",
+        ),
+        (
+            errno.EADDRNOTAVAIL,
+            "This machine does not have the address 192.0.2.7 right now, so this analysis "
+            "worker can not start its page on it. Choose another address with "
+            "--analysis-worker-bind-ip or the environment variable "
+            "MASS_ANALYSIS_WORKER_BIND_IP.",
+        ),
+    ],
+    ids=["a port that is in use", "an address this machine does not have"],
+)
+def test_main_ends_with_one_line_when_the_page_of_an_analysis_worker_can_not_listen(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     startup: Startup,
     caplog: pytest.LogCaptureFixture,
+    error: int,
+    line: str,
 ) -> None:
-    """A port that is taken ends the start with what to do about it, and what ran is stopped."""
-    startup.mass.start_analysis_worker.side_effect = OSError(errno.EADDRINUSE, "address in use")
+    """A page that can not listen ends the start with what to do, and what ran is stopped."""
+    startup.mass.start_analysis_worker.side_effect = OSError(error, "what the system said")
+    where = ("--analysis-worker-bind-ip", "192.0.2.7", "--analysis-worker-port", "8123")
 
     with pytest.raises(SystemExit) as stopped:
-        _run_main(monkeypatch, tmp_path, "--analysis-worker", "--analysis-worker-port", "8123")
+        _run_main(monkeypatch, tmp_path, "--analysis-worker", *where)
 
     assert stopped.value.code == 1
     [problem] = [record for record in caplog.records if record.levelno >= logging.WARNING]
     assert problem.exc_info is None
-    assert problem.getMessage() == (
-        "Port 8123 is in use on this machine, so this analysis worker can not start its page. "
-        "Choose another port with --analysis-worker-port or the environment variable "
-        "MASS_ANALYSIS_WORKER_PORT."
-    )
+    assert problem.getMessage() == line
     startup.mass.stop_analysis_worker.assert_awaited_once_with()
 
 

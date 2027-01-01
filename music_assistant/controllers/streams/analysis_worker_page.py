@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import socket
 from functools import partial
@@ -63,22 +64,37 @@ class AnalysisWorkerPage:
         """
         Start serving the page.
 
-        :param bind_ip: The IP address to listen on.
+        :param bind_ip: The IP address to listen on. The page never listens wider than this.
         :param port: The port to listen on.
-        :raises OSError: When the page can not listen there, as when the port is in use.
+        :raises OSError: When the page can not listen there: with EADDRINUSE for a port that
+            is in use, with EADDRNOTAVAIL for an address this machine does not have.
         """
-        await self._server.setup(
-            bind_ip,
-            port,
-            static_routes=[
-                ("GET", "/", self._handle_page),
-                ("GET", "/logo.png", partial(self._server.serve_static, MASS_LOGO)),
-                ("GET", "/resources/common.css", partial(self._server.serve_static, _STYLE_FILE)),
-                ("GET", "/status", self._handle_status),
-                ("POST", "/pair", self._handle_pair),
-                ("POST", "/cancel", self._handle_cancel),
-            ],
-        )
+        try:
+            await self._server.setup(
+                bind_ip,
+                port,
+                static_routes=[
+                    ("GET", "/", self._handle_page),
+                    ("GET", "/logo.png", partial(self._server.serve_static, MASS_LOGO)),
+                    (
+                        "GET",
+                        "/resources/common.css",
+                        partial(self._server.serve_static, _STYLE_FILE),
+                    ),
+                    ("GET", "/status", self._handle_status),
+                    ("POST", "/pair", self._handle_pair),
+                    ("POST", "/cancel", self._handle_cancel),
+                ],
+                # a page without a sign-in must not end up on a network the user did not choose
+                require_bind_ip=True,
+            )
+        except OSError as err:
+            if err.errno is not None:
+                raise
+            # asyncio gives the bind to an address this machine does not have no error number
+            raise OSError(
+                errno.EADDRNOTAVAIL, f"This machine does not have the address {bind_ip}"
+            ) from err
         LOGGER.info("The page of this analysis worker is on port %s of this machine", self.port)
 
     async def close(self) -> None:

@@ -940,16 +940,37 @@ async def test_page_listens_on_the_address_and_port_it_is_started_with(bench: _B
         await worker_page.close()
 
 
-async def test_page_does_not_start_on_a_port_that_is_in_use(bench: _Bench) -> None:
+@pytest.mark.parametrize("address", ["0.0.0.0", "127.0.0.1"], ids=["every", "a chosen one"])
+async def test_page_does_not_start_on_a_port_that_is_in_use(bench: _Bench, address: str) -> None:
     """A port that is taken fails the start with the error of the system, and leaves nothing."""
     worker_page = AnalysisWorkerPage(bench.mass, bench.worker)
     with socket.socket() as holder:
-        holder.bind(("0.0.0.0", 0))
+        holder.bind((address, 0))
         holder.listen()
         taken_port = holder.getsockname()[1]
 
         with pytest.raises(OSError, match="in use") as refused:
-            await worker_page.start("0.0.0.0", taken_port)
+            await worker_page.start(address, taken_port)
 
     assert refused.value.errno == errno.EADDRINUSE
+    await worker_page.close()
+
+
+async def test_page_does_not_start_on_an_address_this_machine_does_not_have(
+    bench: _Bench,
+) -> None:
+    """The page never listens wider than asked: an address that is not there fails the start."""
+    worker_page = AnalysisWorkerPage(bench.mass, bench.worker)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+
+    with pytest.raises(OSError, match="does not have the address") as refused:
+        await worker_page.start("192.0.2.7", free_port)
+
+    assert refused.value.errno == errno.EADDRNOTAVAIL
+    assert "192.0.2.7" in str(refused.value)
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientConnectorError):
+            await session.get(f"http://127.0.0.1:{free_port}/status")
     await worker_page.close()

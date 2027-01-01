@@ -284,19 +284,28 @@ async def _start_analysis_worker(mass: MusicAssistant, bind_ip: str, port: int) 
     :param mass: The MusicAssistant instance.
     :param bind_ip: The IP address its page listens on.
     :param port: The port of its page.
-    :raises SystemExit: When that port is in use.
+    :raises SystemExit: When that port is in use, or this machine does not have that address.
     """
     try:
         await mass.start_analysis_worker(bind_ip, port)
     except OSError as err:
-        if err.errno != errno.EADDRINUSE:
+        if err.errno == errno.EADDRINUSE:
+            LOGGER.error(
+                "Port %s is in use on this machine, so this analysis worker can not start its "
+                "page. Choose another port with --analysis-worker-port or the environment "
+                "variable MASS_ANALYSIS_WORKER_PORT.",
+                port,
+            )
+        elif err.errno == errno.EADDRNOTAVAIL:
+            LOGGER.error(
+                "This machine does not have the address %s right now, so this analysis worker "
+                "can not start its page on it. Choose another address with "
+                "--analysis-worker-bind-ip or the environment variable "
+                "MASS_ANALYSIS_WORKER_BIND_IP.",
+                bind_ip,
+            )
+        else:
             raise
-        LOGGER.error(
-            "Port %s is in use on this machine, so this analysis worker can not start its "
-            "page. Choose another port with --analysis-worker-port or the environment "
-            "variable MASS_ANALYSIS_WORKER_PORT.",
-            port,
-        )
         raise SystemExit(1) from err
 
 
