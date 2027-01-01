@@ -1790,8 +1790,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     async def _run_background_scan(self) -> None:
         """Run the scan as decode-once-fan-out streaming over candidate tracks."""
-        # the scan does not wait for a free analysis worker: a provider that does not analyse
-        # here would be offered the whole library and decline every track, so it is left out
+        # the scan does not wait for a free analysis worker: for a provider that does not analyse
+        # here it would skip every track no worker is free for at that moment, so it is left out
         providers = [
             p for p in self.providers if MediaType.TRACK in p.media_types and p.analyses_locally
         ]

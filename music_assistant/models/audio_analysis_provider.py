@@ -343,7 +343,7 @@ class AudioAnalysisProvider(Provider):
                 self._sessions[session_id] = session
                 return True
         if not self.analyses_locally:
-            # declined without a failure: a later play of the item finds a worker
+            # declined without a failure: a later play of the item is offered to a worker again
             return False
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False

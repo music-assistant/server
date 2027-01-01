@@ -145,7 +145,7 @@
       "description": "The worker no longer analyzes for this server, until you pair it again."
     },
     "analysis_on_worker_only": {
-      "label": "This server cannot analyze tracks for {0} itself. An analysis worker analyzes them for it, as they play. A track that plays while no worker is connected or free is skipped, and analyzed on a later play."
+      "label": "This server cannot analyze tracks for {0} itself. An analysis worker analyzes them for it, as they play. A track that plays while no worker can take it is skipped, and analyzed on a later play when one can."
     }
   },
   "errors": {
