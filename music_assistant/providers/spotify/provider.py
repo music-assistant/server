@@ -93,7 +93,6 @@ from .backends import (
     StreamSupersededError,
 )
 from .constants import (
-    AUDIOBOOK_RECHECK_TIMEOUT,
     BACKEND_SOLOIST,
     CACHE_KEY_LIKED_SONG_ORIGINALS,
     CONF_ACCOUNT_COUNTRY,
@@ -2321,23 +2320,9 @@ class SpotifyProvider(MusicProvider):
         """
         chapters_data = await self._get_audiobook_chapters_data(prov_audiobook_id)
         if chapters_data and not _has_playable_chapter(chapters_data):
-            # the chapters are cached and the account may have gained access since; when
-            # Spotify cannot be reached in time, the cached answer stands
-            try:
-                async with (
-                    asyncio.timeout(AUDIOBOOK_RECHECK_TIMEOUT),
-                    self.mass.cache.handle_refresh(True),
-                ):
-                    chapters_data = await self._get_audiobook_chapters_data(prov_audiobook_id)
-            except (
-                ResourceTemporarilyUnavailable,
-                RetriesExhausted,
-                aiohttp.ClientError,
-                TimeoutError,
-            ) as err:
-                self.logger.debug(
-                    "Could not check the chapters of audiobook %s again: %s", prov_audiobook_id, err
-                )
+            # the chapters are cached for long and the account may have gained access since
+            async with self.mass.cache.handle_refresh(True):
+                chapters_data = await self._get_audiobook_chapters_data(prov_audiobook_id)
         if not chapters_data:
             raise MediaNotFoundError(f"No chapters found for audiobook {prov_audiobook_id}")
         if not _has_playable_chapter(chapters_data):
