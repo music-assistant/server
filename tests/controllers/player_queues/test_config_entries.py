@@ -298,7 +298,8 @@ def test_smart_crossfade_style_is_offered_where_the_analysis_is_used(per_queue: 
         assert options == ["automatic", "radio"]
         assert style.default_value == "automatic"
     assert style.category == CATEGORY_CROSSFADE
-    assert style.requires_reload is per_queue
+    # a new style is picked up at the next track, so the music plays on
+    assert style.requires_reload is False
 
     mode = _by_key(entries)[CONF_CROSSFADE_MODE]
     for value, can_be_set in (

@@ -1087,8 +1087,9 @@ each user picks it in the client, which keeps it in that user's preferences.
 
 The on/off state of Autoplay and crossfade per queue is no config entry but a runtime command
 (`player_queues/autoplay`, `player_queues/crossfade`) saved with the queue; a queue that pinned none
-follows the global setting. A per-queue change of the crossfade mode, the smart crossfade style or
-volume normalization restarts that queue's playback; a global change applies from the next track.
+follows the global setting. A per-queue change of the crossfade mode or of volume normalization
+restarts that queue's playback; a global change, and any change of the smart crossfade style, applies
+from the next track.
 
 Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
 fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol

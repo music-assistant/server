@@ -456,7 +456,6 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
                 depends_on=CONF_CROSSFADE_MODE,
                 # a queue that follows the global mode can have a style of its own
                 depends_on_value_not=CrossfadeMode.STANDARD_CROSSFADE,
-                requires_reload=per_queue,
             )
         )
     if not per_queue:
