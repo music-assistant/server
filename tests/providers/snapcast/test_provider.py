@@ -297,4 +297,6 @@ async def test_the_shared_stream_of_a_group_is_not_the_stream_of_the_queue_it_ho
     assert queue_stream is not None
     assert shared_stream is not None
     assert shared_stream is not queue_stream
+    assert queue_stream.is_queue_stream
+    assert not shared_stream.is_queue_stream
     assert shared_stream.filter_settings_owner == "snap_b"
