@@ -352,6 +352,8 @@ async def test_daemon_argv_and_key_never_logged(
         "100",
         "--ws",
         "127.0.0.1:0",
+        "--integrator-name",
+        "music-assistant",
     ]
     assert kwargs["name"] == "soloist[Spotify Test]"
     # the daemon logs to stdout; stderr is merged in so nothing is left uncaptured

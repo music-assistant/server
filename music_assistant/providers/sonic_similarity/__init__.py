@@ -28,6 +28,7 @@ from music_assistant.providers.sonic_similarity.constants import (
 from music_assistant.providers.sonic_similarity.provider import (
     SonicSimilarityPlugin as SonicSimilarityPlugin,
 )
+from music_assistant.providers.sonic_similarity.provider import text_encoder_runs_here
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -44,6 +45,9 @@ async def setup(
     features = SUPPORTED_FEATURES.copy()
     # read the stored value directly: the config's option entries are only resolved
     # (and its values populated) once the instance exists, which is after this call
-    if bool(mass.config.get_raw_provider_config_value(config.instance_id, CONF_ENABLE_TEXT_SEARCH)):
+    text_search_enabled = bool(
+        mass.config.get_raw_provider_config_value(config.instance_id, CONF_ENABLE_TEXT_SEARCH)
+    )
+    if text_search_enabled and text_encoder_runs_here(mass):
         features.add(ProviderFeature.SEARCH)
     return SonicSimilarityPlugin(mass, manifest, config, features)

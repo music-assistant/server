@@ -13,9 +13,10 @@ from hass_client import HomeAssistantClient
 from hass_client.exceptions import BaseHassClientError
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
 from music_assistant_models.auth import AuthProviderType
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import AuthenticationFailed
 
-from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION
 from music_assistant.controllers.webserver.helpers.auth_providers import (
     get_ha_user_details,
     get_or_create_ha_user,
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
 # the id clients start a Home Assistant sign-in with
 SIGN_IN_METHOD_ID: Final = "homeassistant"
+CONF_CREATE_USERS: Final = "create_users"
 IDP_UNREACHABLE: Final = "idp_unreachable"
 # the other errors keep the generic sign-in failure the clients show for them
 SIGN_IN_FAILED: Final = "authentication_failed"
@@ -77,6 +79,12 @@ class HomeAssistantAuthProvider(AuthProvider):
         self._network_urls: dict[str, str | None] = {}
         self._network_urls_expires_at = 0.0
         self._network_urls_lock = asyncio.Lock()
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """Return the options of the Home Assistant sign-in."""
+        return (
+            ConfigEntry(key=CONF_CREATE_USERS, type=ConfigEntryType.BOOLEAN, default_value=True),
+        )
 
     @property
     def sign_in_method_id(self) -> str:
@@ -167,8 +175,8 @@ class HomeAssistantAuthProvider(AuthProvider):
             if not ha_user_id:
                 raise LoginFlowError(SIGN_IN_FAILED, "Failed to get user ID from Home Assistant")  # noqa: TRY301 - passed through below
 
-            # Get username, display name and avatar from HA provider (has admin access)
-            username, display_name, avatar_url = await get_ha_user_details(self.mass, ha_user_id)
+            # Get username, display name and picture path from HA provider (has admin access)
+            username, display_name, picture_path = await get_ha_user_details(self.mass, ha_user_id)
         except LoginFlowError:
             raise
         except Exception as err:
@@ -188,7 +196,8 @@ class HomeAssistantAuthProvider(AuthProvider):
             subject=ha_user_id,
             username=username,
             display_name=display_name,
-            avatar_url=avatar_url,
+            # a path on Home Assistant, which resolve_user turns into the picture of the user
+            avatar_url=picture_path,
         )
 
     async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
@@ -214,7 +223,6 @@ class HomeAssistantAuthProvider(AuthProvider):
                 link_user, AuthProviderType.HOME_ASSISTANT, identity.subject
             )
             return link_user
-        allow_create = bool(self.mass.webserver.config.get_value(CONF_AUTH_ALLOW_SELF_REGISTRATION))
         try:
             user = await get_or_create_ha_user(
                 self.mass,
@@ -222,7 +230,7 @@ class HomeAssistantAuthProvider(AuthProvider):
                 identity.username or identity.subject,
                 identity.display_name,
                 identity.avatar_url,
-                allow_create=allow_create,
+                allow_create=bool(self.get_config_value(CONF_CREATE_USERS)),
             )
         except AuthenticationFailed:
             raise

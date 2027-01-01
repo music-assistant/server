@@ -16,13 +16,17 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.sonic_similarity import SonicSimilarityPlugin
 from music_assistant.providers.sonic_similarity import clap_index as clap_index_module
 from music_assistant.providers.sonic_similarity import provider as provider_module
 from music_assistant.providers.sonic_similarity.constants import (
     ACTION_REBUILD_18DIM,
     ACTION_REBUILD_CLAP,
+    CONF_ENABLE_CLAP_INDEX,
+    CONF_ENABLE_TEXT_SEARCH,
     CONF_LABEL_STATUS_18DIM,
+    CONF_LABEL_STATUS_TEXT,
     REBUILD_TASK_ID,
     SUPPORTED_FEATURES,
 )
@@ -104,6 +108,110 @@ class TestCollectStatusText:
         assert ("cold" in lowered) or ("downloads on first query" in lowered)
 
 
+class TestTextSearchWhereSonicAnalysisAnalysesHere:
+    """Where Sonic Analysis analyses on this server, free-text search follows its setting."""
+
+    @pytest.fixture(autouse=True)
+    def _sonic_analysis_on_this_server(self, mock_mass: MagicMock) -> None:
+        """Let Sonic Analysis be a provider that analyses on this server."""
+        mock_mass.get_provider.return_value = MagicMock(
+            spec=AudioAnalysisProvider, analyses_locally=True
+        )
+
+    @pytest.mark.asyncio
+    async def test_status_reports_text_search_as_on(self, make_plugin: Callable[..., Any]) -> None:
+        """The status row and the status command both say free-text search is on."""
+        plugin = make_plugin(text_search_enabled=True)
+
+        _eighteen, _clap, text = plugin._collect_status_text()
+        status = await plugin._handle_status()
+
+        assert text == "Text encoder: cold (downloads on first query, ~500MB)"
+        assert status["text_search_enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_setting_and_its_status_row_are_shown(
+        self, make_plugin: Callable[..., Any]
+    ) -> None:
+        """The setting and the row that depends on it are not hidden."""
+        plugin = make_plugin(text_search_enabled=True)
+
+        entries = {entry.key: entry for entry in await plugin.get_config_entries()}
+
+        assert entries[CONF_ENABLE_TEXT_SEARCH].hidden is False
+        assert entries[CONF_LABEL_STATUS_TEXT].hidden is False
+
+    @pytest.mark.asyncio
+    async def test_load_registers_text_search_with_its_character_index(
+        self, mock_mass: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The text search command is registered, and the Character index it needs is built."""
+        monkeypatch.setattr(clap_index_module.ClapIndex, "load", AsyncMock())
+        plugin = _build_plugin_for_loaded(mock_mass, clap_enabled=False, text_search_enabled=True)
+
+        await plugin.loaded_in_mass()
+
+        commands = [call.args[0] for call in mock_mass.register_api_command.call_args_list]
+        assert "sonic_similarity/text_search" in commands
+        assert plugin._clap_index is not None
+
+
+class TestTextSearchWhereItsEncoderCanNotRun:
+    """Where a worker analyses for Sonic Analysis, a stored free-text search setting is off."""
+
+    @pytest.fixture(autouse=True)
+    def _sonic_analysis_on_a_worker(self, mock_mass: MagicMock) -> None:
+        """Let Sonic Analysis be a provider that does not analyse on this server."""
+        mock_mass.get_provider.return_value = MagicMock(
+            spec=AudioAnalysisProvider, analyses_locally=False
+        )
+
+    @pytest.mark.asyncio
+    async def test_status_reports_text_search_as_off(
+        self, mock_mass: MagicMock, make_plugin: Callable[..., Any]
+    ) -> None:
+        """The status row and the status command both say free-text search is off."""
+        plugin = make_plugin(text_search_enabled=True)
+
+        _eighteen, _clap, text = plugin._collect_status_text()
+        status = await plugin._handle_status()
+
+        assert text == "Text encoder: disabled"
+        assert status["text_search_enabled"] is False
+        assert mock_mass.get_provider.call_args.args == ("sonic_analysis",)
+
+    @pytest.mark.asyncio
+    async def test_setting_and_its_status_row_are_hidden(
+        self, make_plugin: Callable[..., Any]
+    ) -> None:
+        """The setting and the row that depends on it are hidden; the Character index is not."""
+        plugin = make_plugin(text_search_enabled=True)
+
+        entries = {entry.key: entry for entry in await plugin.get_config_entries()}
+
+        assert entries[CONF_ENABLE_TEXT_SEARCH].hidden is True
+        assert entries[CONF_LABEL_STATUS_TEXT].hidden is True
+        assert entries[CONF_ENABLE_CLAP_INDEX].hidden is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("clap_enabled", [False, True])
+    async def test_load_follows_the_character_index_setting_only(
+        self, mock_mass: MagicMock, monkeypatch: pytest.MonkeyPatch, clap_enabled: bool
+    ) -> None:
+        """No text search command; the Character index is built for its own setting only."""
+        monkeypatch.setattr(clap_index_module.ClapIndex, "load", AsyncMock())
+        plugin = _build_plugin_for_loaded(
+            mock_mass, clap_enabled=clap_enabled, text_search_enabled=True
+        )
+
+        await plugin.loaded_in_mass()
+
+        commands = [call.args[0] for call in mock_mass.register_api_command.call_args_list]
+        assert "sonic_similarity/text_search" not in commands
+        assert ("sonic_similarity/similar_clap" in commands) is clap_enabled
+        assert (plugin._clap_index is not None) is clap_enabled
+
+
 class TestGetConfigEntries:
     """get_config_entries runs on the provider load path, so it reads in-memory state only."""
 
@@ -116,6 +224,7 @@ class TestGetConfigEntries:
 
         entries = await plugin.get_config_entries()
 
+        assert not any(entry.hidden for entry in entries)
         assert mock_mass.streams.audio_analysis.mock_calls == []
         assert mock_mass.music.mock_calls == []
         status_entry = next(e for e in entries if e.key == CONF_LABEL_STATUS_18DIM)
@@ -273,7 +382,9 @@ class TestDeferredIndexRebuild:
         mock_mass.cancel_task.assert_called_once_with(REBUILD_TASK_ID)
 
 
-def _build_plugin_for_loaded(mock_mass: MagicMock, *, clap_enabled: bool) -> Any:
+def _build_plugin_for_loaded(
+    mock_mass: MagicMock, *, clap_enabled: bool, text_search_enabled: bool = False
+) -> Any:
     """Construct a plugin configured to attempt CLAP setup in loaded_in_mass."""
     manifest = MagicMock()
     manifest.instance_id = "iid"
@@ -282,7 +393,7 @@ def _build_plugin_for_loaded(mock_mass: MagicMock, *, clap_enabled: bool) -> Any
     config_values = {
         "log_level": "GLOBAL",
         "enable_clap_index": clap_enabled,
-        "enable_text_search": False,
+        "enable_text_search": text_search_enabled,
     }
     config.get_value = lambda key: config_values.get(key)
     return SonicSimilarityPlugin(mock_mass, manifest, config, SUPPORTED_FEATURES)

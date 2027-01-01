@@ -188,7 +188,7 @@ class ManagedPool:
             windows=windows,
             preceding_artists=preceding,
         )
-        if chosen and queue.smart_fades_active:
+        if chosen and queue.smart_fades_active and self.mass.streams.plans_smart_fades(queue_id):
             # Dynamic Mode already picked the refill tracks. Reorder only that
             # batch, starting from the queue tail.
             picks = {resolved.item: resolved for resolved in chosen}

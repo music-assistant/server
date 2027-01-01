@@ -211,6 +211,12 @@ provider it belongs to. A session anchor is never offered: a Sendspin virtual pl
 typed `PlayerType.PLAYER` just like a web player, so `is_remote_session_host` is what
 excludes it.
 
+A stereo pair or home theater set that the device keeps in sync itself is one speaker to a
+session: it has one Sendspin output, and one static delay moves the whole set. A
+[multi-channel player](README.md#multi-channel-players) built in Music Assistant from
+separate Sendspin speakers is not eligible: each of its speakers has an output delay of its
+own, which a session does not write.
+
 ### Bridged speakers and their carriers
 
 A bridged speaker has one Sendspin output, carried by one of its protocols at a time,

@@ -23,7 +23,11 @@ from music_assistant.constants import (
     PlaybackMethod,
 )
 from music_assistant.helpers.dsp import speaker_pick_filter
-from music_assistant.helpers.ffmpeg import FlowLayout, get_ffmpeg_layout_filter
+from music_assistant.helpers.ffmpeg import (
+    FlowLayout,
+    get_ffmpeg_layout_filter,
+    get_stereo_mix_offset,
+)
 from music_assistant.providers.sendspin.multi_channel import LAYOUT_CHANNELS, SpeakerOutput
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
@@ -55,6 +59,7 @@ from .test_multi_channel_session import (
     LEADER_ID,
     MEMBER_ID,
     _frames,
+    _front_chunk,
     _LayoutSession,
     _output_plan,
     _pcm,
@@ -446,6 +451,62 @@ async def test_the_continuous_stream_of_a_player_is_asked_in_its_layout(
     source = _frames(rig.source("flow", channels), channels)
     played = _frames(rig.sent(rig.channel_of(MEMBER_ID)), 2)
     assert len(played) == len(source)
+    np.testing.assert_allclose(played, np.repeat(source[:, 2:3], 2, axis=1), atol=1e-6)
+
+
+@pytest.mark.parametrize("source_channels", [6, 8])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        ChannelLayout.LAYOUT_3_0,
+        ChannelLayout.LAYOUT_4_0,
+        ChannelLayout.LAYOUT_5_0,
+        ChannelLayout.LAYOUT_7_1,
+    ],
+)
+async def test_a_set_plays_a_normalized_item_as_loud_as_its_stereo_mix(
+    monkeypatch: pytest.MonkeyPatch, layout: ChannelLayout, source_channels: int
+) -> None:
+    """The fold into the speakers of a set does not turn an item down once more."""
+    monkeypatch.setitem(globals(), "_source_chunk", _front_chunk)
+    rig = _FlowSession(monkeypatch, False, layout)
+    rig.items["flow"] = source_channels
+    front_left = (C.FRONT_LEFT,)
+    rig.player.provider.speaker_output.side_effect = lambda client_id: (
+        SpeakerOutput(SET_ID, front_left, False, 2, layout, None)
+        if client_id == MEMBER_ID
+        else SpeakerOutput(client_id)
+    )
+    audio = rig.player.mass.streams.audio
+    audio.get_player_output_plan.side_effect = lambda protocol_id, *_args, **_kwargs: (
+        _output_plan(speaker_pick_filter(front_left, rig.channels, 2))
+        if protocol_id == SET_ID
+        else _output_plan()
+    )
+    audio.pulled_level_offset.return_value = get_stereo_mix_offset(source_channels)
+
+    await rig.play()
+
+    assert [asked[0] for asked in rig.opened] == [source_channels]
+    stereo = _frames(rig.sent(), 2)
+    assert np.abs(stereo).max() > 0.03
+    played = _frames(rig.sent(rig.channel_of(MEMBER_ID)), 2)
+    # the offset is known to a hundredth of a dB
+    np.testing.assert_allclose(played, np.repeat(stereo[:, :1], 2, axis=1), rtol=2e-3, atol=1e-6)
+
+
+async def test_a_continuous_stream_is_played_at_the_level_it_is_pulled_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The streams controller sets the level of each item of a stream that all members share."""
+    rig = _FlowSession(monkeypatch, True, ChannelLayout.LAYOUT_3_0)
+    audio = rig.player.mass.streams.audio
+    audio.pulled_level_offset.return_value = get_stereo_mix_offset(6)
+
+    await rig.play()
+
+    source = _frames(rig.source("flow", 6), 6)
+    played = _frames(rig.sent(rig.channel_of(MEMBER_ID)), 2)
     np.testing.assert_allclose(played, np.repeat(source[:, 2:3], 2, axis=1), atol=1e-6)
 
 

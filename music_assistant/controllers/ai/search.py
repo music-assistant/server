@@ -51,7 +51,7 @@ MAX_QUERY_CHARS: Final[int] = 200
 LINK_MARK: Final[str] = "://"
 MAX_REPLY_CHARS: Final[int] = 4000
 MAX_NAME_CHARS: Final[int] = 200
-QUERY_TIMEOUT: Final[int] = 8
+QUERY_TIMEOUT: Final[int] = 30
 MAX_USER_CALLS_PER_MINUTE: Final[int] = 6
 CACHE_EXPIRATION: Final[int] = 3600
 MAX_CACHE_ENTRIES: Final[int] = 256
@@ -131,7 +131,6 @@ class AISearch:
         self._user_limits: defaultdict[str, CallLimit] = defaultdict(
             lambda: CallLimit(MAX_USER_CALLS_PER_MINUTE)
         )
-        self._waiting_users: set[str] = set()
 
     async def get_info(self) -> AISearchInfo | None:
         """Return the engine that AI search asks, None when the caller can not use AI search."""
@@ -153,8 +152,7 @@ class AISearch:
         :param media_types: The media types to suggest, None for every type AI search knows.
         :raises InsufficientPermissions: When the caller may not use AI search.
         :raises MusicAssistantError: When the text engine can not be asked or gives no answer,
-            see AIController.query_text_engine. Also when the user already waits for an answer
-            or asked too often.
+            see AIController.query_text_engine. Also when the user asked too often.
         """
         if (user := _get_allowed_user()) is None:
             raise InsufficientPermissions("AI search is only available to members")
@@ -185,17 +183,14 @@ class AISearch:
     async def _ask_engine(self, user: User, prompt: str) -> str:
         """Return the reply of the text engine, within the limits of the user."""
         limit = self._user_limits[user.user_id]
-        if user.user_id in self._waiting_users or not limit.take():
+        if not limit.take():
             raise text_engine_busy_error()
-        self._waiting_users.add(user.user_id)
         try:
             return await self._controller.query_text_engine(prompt, timeout=QUERY_TIMEOUT)
         except ResourceBusyError:
             # refused before the engine was called, so it does not count for the user
             limit.give_back()
             raise
-        finally:
-            self._waiting_users.discard(user.user_id)
 
     def _get_cached(self, key: _CacheKey) -> list[AISearchSuggestion] | None:
         """Return the kept answer to a question, None when there is none."""

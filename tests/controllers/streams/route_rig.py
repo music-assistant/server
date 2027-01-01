@@ -36,6 +36,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import CONF_BUFFER_SIZE, BufferSize
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.controllers.streams.file_stream import FileStream
@@ -137,7 +138,7 @@ def mock_protocol(**attributes: Any) -> MagicMock:
 
     :param attributes: The attributes of the protocol.
     """
-    protocol = MagicMock(**attributes)
+    protocol = MagicMock(**{"needs_short_hls_segments": False, **attributes})
     protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
     return protocol
 
@@ -596,7 +597,9 @@ class CrossfadeQueueRig:
         mass.player_queues.load_next_queue_item = AsyncMock(side_effect=self._load_next)
         mass.player_queues.prepare_next_audio_buffer.return_value = None
         mass.players.get_output_protocol.return_value = self.player
-        mass.config.get_raw_core_config_value.return_value = WINDOW
+        mass.config.get_raw_core_config_value.side_effect = lambda _domain, key, _default=None: (
+            BufferSize.BALANCED if key == CONF_BUFFER_SIZE else WINDOW
+        )
         mass.create_task.side_effect = lambda coro, **_kwargs: coro.close()
         # no track has been analysed
         mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
@@ -623,6 +626,7 @@ class CrossfadeQueueRig:
         ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
         ctrl.audio_processing = MagicMock()
+        ctrl._audio_analysis = mass.streams.audio_analysis
         ctrl.get_crossfade_mode.return_value = crossfade_mode
 
     @property
@@ -921,6 +925,7 @@ def single_item_handler_stopping_early(
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
+    controller.plans_smart_fades = MagicMock(return_value=True)
     request = MagicMock()
     request.method = "GET"
     request.match_info = {

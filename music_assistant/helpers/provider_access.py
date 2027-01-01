@@ -1,5 +1,5 @@
 """
-Helpers to derive which music sources a user may see and use.
+Helpers to derive which music sources a user may see, use and change.
 
 Ownership and sharing live on the provider instance (`ProviderConfig.access`); a user's
 set of music sources is derived from those records. The derived set is read straight from
@@ -188,6 +188,25 @@ def source_owner(mass: MusicAssistant, instance_id: str) -> str | None:
     """
     access = source_access(mass, instance_id)
     return access.owner if access else None
+
+
+def may_write_to_source(mass: MusicAssistant, instance_id: str, user: User) -> bool:
+    """
+    Return whether the given user may change what is on the given music source.
+
+    A user may change a source they own, and one without an owner that they may see. A source
+    of another user is never theirs to change, whatever it is shared as, also not for an
+    administrator.
+
+    :param mass: The MusicAssistant instance.
+    :param instance_id: The provider instance id of the music source to change.
+    :param user: The user making the change. There is none for an internal caller, which is
+        trusted to write everywhere and does not need this check.
+    """
+    if (owner := source_owner(mass, instance_id)) is not None:
+        return owner == user.user_id
+    visible = visible_music_sources(mass, user)
+    return visible is None or instance_id in visible
 
 
 def music_sources_access(mass: MusicAssistant) -> dict[str, ProviderAccess | None]:

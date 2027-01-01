@@ -10,5 +10,5 @@
   "documentation": "https://music-assistant.io/player-support/sonos/",
   "multi_instance": false,
   "builtin": false,
-  "mdns_discovery": ["_sonos._tcp.local."]
+  "mdns_discovery": ["*@*._sonos._tcp.local."]
 }

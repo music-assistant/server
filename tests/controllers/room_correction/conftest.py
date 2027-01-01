@@ -92,7 +92,7 @@ async def controller(
     monkeypatch.setattr(
         mass.players, "get_fresh_start_protocol", lambda player: player.fresh_start_protocol
     )
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock())
     monkeypatch.setattr(mass.players, "play_media", AsyncMock())
     monkeypatch.setattr(mass.players, "cmd_resume", AsyncMock())

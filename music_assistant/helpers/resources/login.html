@@ -88,6 +88,12 @@
         const deviceName = urlParams.get('device_name');
         const joinCode = urlParams.get('join');
 
+        // The PKCE challenge of a client that gets a one-time code instead of a token
+        const pkceParams = {};
+        for (const name of ['code_challenge', 'code_challenge_method']) {
+            if (urlParams.get(name)) pkceParams[name] = urlParams.get(name);
+        }
+
         // The question about the return address, only on the page when the server has to ask it
         const loginContainer = document.querySelector('.login-container');
         const consentCard = document.getElementById('consentCard');
@@ -132,13 +138,19 @@
             loadingEl.style.display = loading ? 'inline-block' : 'none';
         }
 
-        // Load OAuth providers
+        // Load the ways to sign in that continue on another page
         async function loadProviders() {
             try {
-                const response = await fetch(`${API_BASE}/auth/providers`);
-                const providers = await response.json();
+                const response = await fetch(`${API_BASE}/api`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({ message_id: 'signin_methods', command: 'auth/signin_methods' })
+                });
+                const { methods } = await response.json();
 
-                const oauthProviders = providers.filter(p => p.requires_redirect && p.provider_type !== 'builtin');
+                const oauthProviders = methods.filter(method => method.requires_redirect && method.available);
 
                 if (oauthProviders.length > 0) {
                     const container = document.getElementById('oauthProviders');
@@ -156,7 +168,7 @@
                         btn.type = 'button';
 
                         const label = document.createElement('span');
-                        label.textContent = `Sign in with ${provider.name}`;
+                        label.textContent = `Sign in with ${provider.provider_id === 'passkey' ? 'a passkey' : provider.name}`;
                         btn.appendChild(label);
                         btn.onclick = () => initiateOAuth(provider.provider_id);
 
@@ -185,7 +197,8 @@
             try {
                 const requestBody = {
                     provider_id: 'builtin',
-                    credentials: { username, password }
+                    credentials: { username, password },
+                    ...pkceParams
                 };
 
                 // Include device_name if provided via query parameter
@@ -239,6 +252,9 @@
                 // Pass return_url to authorize endpoint if present
                 if (returnUrl) {
                     authorizeUrl += `&return_url=${encodeURIComponent(returnUrl)}`;
+                }
+                for (const [name, value] of Object.entries(pkceParams)) {
+                    authorizeUrl += `&${name}=${encodeURIComponent(value)}`;
                 }
 
                 const response = await fetch(authorizeUrl);

@@ -95,7 +95,7 @@ class TidalLibraryManager:
         """Retrieve library albums."""
         async for doc in self.api.paginate_jsonapi(
             "userCollectionAlbums/me/relationships/items",
-            include=["items.artists", "items.coverArt"],
+            include=["items.artists", "items.coverArt", "items.genres"],
             replace_media="items",
         ):
             for item in doc.data_list:
@@ -124,7 +124,7 @@ class TidalLibraryManager:
         """Retrieve library tracks."""
         async for doc in self.api.paginate_jsonapi(
             "userCollectionTracks/me/relationships/items",
-            include=["items.artists", "items.albums.coverArt"],
+            include=["items.artists", "items.albums.coverArt", "items.genres"],
             replace_media="items",
         ):
             for item in doc.data_list:

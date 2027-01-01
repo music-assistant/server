@@ -450,7 +450,12 @@ class AudioDbMetadataProvider(MetadataProvider):
         return adb_tracks[0]
 
     # None here only signals a failed request (a miss still returns a body), so don't cache it
-    @use_cache(86400 * 90, persistent=True, cache_none=False)  # Cache for 90 days
+    @use_cache(
+        86400 * 90,  # Cache for 90 days
+        persistent=True,
+        allow_bypass=True,
+        cache_none=False,
+    )
     @wait_for_background_share
     async def _get_data(self, /, endpoint: str) -> dict[str, Any] | None:
         """

@@ -158,14 +158,14 @@ def _texts(mass: MusicAssistant, entry: ConfigEntry) -> tuple[str, str, dict[str
 async def test_a_stereo_player_reads_nothing_about_5_1_and_7_1(
     mass_minimal: MusicAssistant,
 ) -> None:
-    """The setting of a protocol that lists two channels only has the texts it always had."""
+    """The setting of a protocol that lists two channels only explains its own choices."""
     await mass_minimal.translations.setup(None)  # type: ignore[arg-type]
     _, entry = await _entry(mass_minimal, _formats(2))
 
     assert _texts(mass_minimal, entry) == (
         "Output channel mode",
-        "You can configure this player to play only the left or right channel, for example "
-        "to create a stereo pair with 2 players.",
+        "Which channels of the music this player plays. Left or right channel only plays one "
+        "side, mono plays both sides mixed together.",
         {
             "stereo": "Stereo (both channels)",
             "left": "Left channel only",
@@ -175,19 +175,32 @@ async def test_a_stereo_player_reads_nothing_about_5_1_and_7_1(
     )
 
 
+@pytest.mark.parametrize(
+    ("formats", "explained"),
+    [
+        (_formats(2, 6, 8), "Pick 5.1 or 7.1"),
+        # the layouts in a codec that no playback quality level picks
+        (
+            [
+                *_formats(2),
+                PlayableFormat(ContentType.EAC3, (48000,), (16,), channels=(2, 6, 8)),
+            ],
+            "Pick a surround mode",
+        ),
+    ],
+)
 async def test_a_player_that_is_offered_a_layout_reads_what_it_does(
-    mass_minimal: MusicAssistant,
+    mass_minimal: MusicAssistant, formats: list[PlayableFormat], explained: str
 ) -> None:
     """The setting with 5.1 and 7.1 in it explains them and names every choice."""
     await mass_minimal.translations.setup(None)  # type: ignore[arg-type]
     _, stereo_entry = await _entry(mass_minimal, _formats(2))
-    label, description, titles = _texts(mass_minimal, stereo_entry)
-    _, entry = await _entry(mass_minimal, _formats(2, 6, 8))
+    label, _, titles = _texts(mass_minimal, stereo_entry)
+    _, entry = await _entry(mass_minimal, formats)
 
     wide_label, wide_description, wide_titles = _texts(mass_minimal, entry)
 
     assert wide_label == label
-    assert wide_description.startswith(description)
-    assert "5.1 or 7.1" in wide_description.removeprefix(description)
+    assert explained in wide_description
     assert wide_titles == {**titles, "5.1": "5.1 surround", "7.1": "7.1 surround"}
     assert list(wide_titles) == ["stereo", "5.1", "7.1", "left", "right", "mono"]

@@ -382,7 +382,7 @@ async def test_every_part_allows_any_origin() -> None:
 
 
 async def test_every_part_names_the_item() -> None:
-    """A Bluesound player shows the title it reads from the playlist response."""
+    """The playlist, the init segment and the segments name the item they play."""
     rig = await _hls_rig()
     rig.queue_item.name = "Artist - Title"
 
@@ -652,6 +652,24 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
     assert await decode_fmp4(init + b"".join(segments)) == file[HEADER_SIZE:]
     assert hls_rig.passes == [None]
     await _release(hls_rig.ctrl)
+
+
+@pytest.mark.parametrize(("needs_short", "seconds"), [(True, 2), (False, 10)])
+async def test_a_player_that_needs_short_segments_gets_them_of_every_source(
+    needs_short: bool, seconds: int
+) -> None:
+    """A track that is read ahead goes out in short segments to a player that needs those."""
+    rig = await _hls_rig(25)
+    rig.player.needs_short_hls_segments = needs_short
+
+    playlist = await _fetch(rig.ctrl, "index.m3u8")
+    init = answered_body(await _fetch(rig.ctrl, "init.mp4"))
+    segment = answered_body(await _fetch(rig.ctrl, "1.m4s"))
+
+    assert _target_duration(playlist) == seconds
+    second = rig.pcm_format.pcm_sample_size
+    assert await decode_fmp4(init + segment) == rig.pcm[seconds * second : 2 * seconds * second]
+    await _release(rig.ctrl)
 
 
 async def test_the_first_segment_of_a_source_at_playback_pace_needs_a_few_seconds() -> None:

@@ -390,6 +390,22 @@ def sibling_instance_mappings(
     return copies
 
 
+def is_only_source(provider_instance: str, stored_mappings: Collection[ProviderMapping]) -> bool:
+    """
+    Return whether a provider instance is the only source of a library item's details.
+
+    An item linked to several accounts of one streaming service has a single source.
+
+    :param provider_instance: The instance id of the provider that reports the item.
+    :param stored_mappings: The provider mappings stored for the library item.
+    """
+    # the accounts of a streaming service share its catalog, so the same id is the same item
+    sources = {(x.provider_domain, x.item_id) for x in stored_mappings}
+    return len(sources) == 1 and any(
+        x.provider_instance == provider_instance for x in stored_mappings
+    )
+
+
 async def provider_mappings_from_urls(
     mass: MusicAssistant,
     urls: Iterable[str],

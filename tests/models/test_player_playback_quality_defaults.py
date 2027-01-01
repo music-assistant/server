@@ -78,7 +78,16 @@ DEFAULTS: list[Any] = [
     # the levels of a Bluesound player depend on its playback method, which is cached
     pytest.param(BluesoundPlayer, {"_cache": {}}, LOSSLESS, FLAC, FLAC, MP3, FLAC, id="bluesound"),
     pytest.param(BoseSoundTouchPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="bose_soundtouch"),
-    pytest.param(ChromecastPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="chromecast"),
+    pytest.param(
+        ChromecastPlayer,
+        {"cast_info": MagicMock(is_audio_group=False, manufacturer="Google Inc.")},
+        COMPRESSED,
+        MP3,
+        MP3,
+        MP3,
+        WAV,
+        id="chromecast",
+    ),
     pytest.param(DLNAPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="dlna"),
     pytest.param(FullyKioskPlayer, {}, COMPRESSED, *[ContentType.AAC] * 4, id="fully_kiosk"),
     pytest.param(
@@ -261,7 +270,7 @@ def test_a_picked_playback_quality_wins(
 def test_a_picked_flac_plays_on_bluesound_with_every_playback_method(
     method: PlaybackMethod,
 ) -> None:
-    """FLAC picked for a Bluesound player plays as HLS, with every playback method."""
+    """FLAC picked for a Bluesound player plays with every playback method."""
     protocol = _protocol(BluesoundPlayer, {"_cache": {}}, "lossless_compressed", method.value)
 
     assert protocol.output_codec_for(MediaType.TRACK) == FLAC
