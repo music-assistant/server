@@ -1772,8 +1772,6 @@ class SonicSimilarityPlugin(PluginProvider):
         Re-entrancy is guarded by self._text_encoder_lock so that two concurrent
         first-callers can't both pay the ~30s download + load cost.
         """
-        if not text_encoder_runs_here(self.mass):
-            return None
         existing = self._text_encoder
         if existing is not None:
             return existing

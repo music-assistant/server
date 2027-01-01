@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 from music_assistant_models.errors import MusicAssistantError
 
-from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.sonic_similarity.similarity import ScoredCandidate
 from tests.providers.sonic_similarity.conftest import make_track
 
@@ -218,26 +217,6 @@ class TestHandleTextSearch:
         assert result["analyzed"] is False
         assert result["reason"] == "text_encoder_unavailable"
         assert result["items"] == []
-
-    @pytest.mark.asyncio
-    async def test_text_encoder_unavailable_where_this_server_can_not_analyse(
-        self, make_plugin: Callable[..., Any], mock_mass: MagicMock
-    ) -> None:
-        """Where a worker analyses for Sonic Analysis, the text encoder is not loaded either."""
-        plugin = make_plugin(clap_enabled=True)
-        plugin._clap_index.__len__ = MagicMock(return_value=5)
-        plugin._load_text_encoder = MagicMock(return_value=_make_mock_encoder(_unit_vector(1.0)))
-        mock_mass.get_provider.return_value = MagicMock(
-            spec=AudioAnalysisProvider, analyses_locally=False
-        )
-
-        result = await plugin._handle_text_search("disco")
-
-        plugin._load_text_encoder.assert_not_called()
-        assert result["analyzed"] is False
-        assert result["reason"] == "text_encoder_unavailable"
-        assert result["items"] == []
-        assert mock_mass.get_provider.call_args.args == ("sonic_analysis",)
 
     @pytest.mark.asyncio
     async def test_happy_path_returns_ranked_items_without_resolve(
