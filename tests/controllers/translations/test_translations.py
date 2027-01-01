@@ -570,7 +570,7 @@ def test_core_owned_strings_moved_out_of_common() -> None:
     )
     # stream-server config entries moved to core.streams
     assert "core.streams.config_entries.publish_ip.label" in source
-    assert "core.streams.config_entries.background_scan_concurrency.label" in source
+    assert "core.streams.config_entries.analysis_speed.label" in source
     assert "core.streams.config_entries.volume_normalization_radio.label" in source
     # none of the relocated keys remain in common
     assert not any(key.startswith("common.background_task.") for key in source)

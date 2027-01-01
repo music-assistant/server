@@ -40,7 +40,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
-from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
+from music_assistant.controllers.player_queues.media_resolver import ArtistTracks, ResolvedItem
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from tests.common import bare_queue_controller
@@ -475,7 +475,9 @@ async def test_the_similar_artist_refill_marks_its_tracks() -> None:
         item_id="ar1", provider="test", name="Artist", provider_mappings=_mappings("ar1")
     )
     loader._autoplay.get_similar_artists = AsyncMock(return_value=[artist])
-    loader._media_resolver.get_artist_tracks = AsyncMock(return_value=[_track("X")])
+    loader._media_resolver.resolve_artist_tracks = AsyncMock(
+        return_value=ArtistTracks([_track("X")], plays_albums=False)
+    )
 
     with patch(f"{MODULE}.without_disliked_tracks", side_effect=_without_dislikes):
         await QueueLoaderMixin._fill_autoplay_music_tracks(loader, "q1")

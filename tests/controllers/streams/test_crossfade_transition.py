@@ -29,6 +29,7 @@ from tests.controllers.streams.transition_rig import (
     install_flow_item_streams,
     install_lossless_mixer,
     reported_crossfade_modes,
+    resident_buffer,
     two_track_flow_audio,
 )
 
@@ -72,6 +73,7 @@ async def test_flow_repeat_preload_preserves_progress_and_duration(
     controller._queue_data = {queue.queue_id: data}
     mass.player_queues.queue_data.return_value = data
     mass.player_queues.get.return_value = queue
+    mass.streams.start_after_fade.return_value = None
     tasks: list[asyncio.Task[None]] = []
     mass.create_task.side_effect = lambda coro, **_kwargs: tasks.append(asyncio.create_task(coro))
     controller._enqueue_next_item = MagicMock()  # type: ignore[method-assign]
@@ -593,6 +595,7 @@ async def _collecting_prefetcher(
     queue_item = SimpleNamespace(queue_item_id="item-2", streamdetails=streamdetails)
     prefetcher._queue_item_id = "item-2"
     prefetcher._streamdetails = cast("Any", streamdetails)
+    prefetcher._audio_buffer = resident_buffer()
     prefetcher._seek_position = 0
     prefetcher._stream = stream
     prefetcher._read_ahead = MagicMock()
@@ -603,6 +606,37 @@ async def _collecting_prefetcher(
         while not prefetcher._chunks:
             await asyncio.sleep(0.01)
     return prefetcher, queue_item
+
+
+@pytest.mark.usefixtures("virtual_clock")
+@pytest.mark.parametrize(
+    ("state", "handed_over"),
+    [
+        ({"has_error": True}, False),
+        ({"cancelled": True}, False),
+        # the player gets another channel count by now: the item keeps the layout it is read in
+        ({"is_valid.return_value": False}, True),
+    ],
+    ids=["failed", "cleared", "another_width"],
+)
+async def test_prefetch_is_handed_over_while_its_buffer_has_the_audio(
+    state: dict[str, Any], handed_over: bool
+) -> None:
+    """What was read ahead plays unless the audio that follows it is gone."""
+
+    async def _waiting_stream() -> AsyncGenerator[bytes]:
+        yield b"first"
+        await asyncio.Event().wait()
+
+    prefetcher, queue_item = await _collecting_prefetcher(_waiting_stream())
+    cast("MagicMock", prefetcher._audio_buffer).configure_mock(**state)
+
+    stream = await prefetcher.take(cast("Any", queue_item), 0)
+
+    assert (stream is not None) is handed_over
+    if stream is not None:
+        assert await anext(stream) == b"first"
+        await stream.aclose()
 
 
 @pytest.mark.usefixtures("virtual_clock")

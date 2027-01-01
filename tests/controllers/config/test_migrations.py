@@ -29,6 +29,7 @@ from music_assistant.constants import (
     ENCRYPT_SUFFIX,
     MIN_CROSSFADE_DURATION,
 )
+from music_assistant.controllers.config import migrations
 from music_assistant.controllers.config.migrations import (
     PROVIDER_SETUP_FLOW_DEFAULTS,
     PROVIDER_SETUP_FLOW_KEYS,
@@ -37,6 +38,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_airplay_sync_adjust_sign,
     _migrate_apple_music_sync_schedule,
     _migrate_artist_catalogue_selection,
+    _migrate_background_scan_concurrency_to_analysis_speed,
     _migrate_bluesound_http_profile,
     _migrate_cast_sendspin_static_delays,
     _migrate_crossfade_duration_minimum,
@@ -45,10 +47,10 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_fixed_content_length,
     _migrate_drop_flow_mode_sample_rate,
     _migrate_drop_http_profile,
+    _migrate_drop_provider_network_settings,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
     _migrate_drop_upnp_network_scan,
-    _migrate_drop_vban_bind_ip,
     _migrate_dsp_default_limiter,
     _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
@@ -4004,26 +4006,34 @@ def test_migrate_drop_upnp_network_scan_leaves_other_data_alone(data: dict[str, 
 
 
 @pytest.mark.parametrize("section", ["values", "setup_data"])
-async def test_migrate_drops_the_vban_bind_address(section: str) -> None:
+@pytest.mark.parametrize(
+    ("domain", "key"),
+    [("vban_receiver", "bind_ip"), ("lifx_entertainment", "broadcast_address")],
+)
+async def test_migrate_drops_the_network_setting_of_a_provider(
+    domain: str, key: str, section: str
+) -> None:
     """
-    The removed bind address is dropped from the VBAN receivers, not from another provider.
+    The removed network setting is dropped from its own provider, not from another one.
 
-    :param section: Where the receiver keeps what its setup collected.
+    :param domain: The provider that had the setting.
+    :param key: The removed setting.
+    :param section: Where the provider keeps what its setup collected.
     """
-    stored: dict[str, Any] = {"bind_ip": "192.0.2.2", "bind_port": 6981}
-    other: dict[str, Any] = {"domain": "other", section: {"bind_ip": "192.0.2.2"}}
+    stored: dict[str, Any] = {key: "192.0.2.2", "kept": 6981}
+    other: dict[str, Any] = {"domain": "other", section: {key: "192.0.2.2"}}
     data: dict[str, Any] = {
         "providers": {
-            "vban_receiver--1": {"domain": "vban_receiver", section: stored},
+            f"{domain}--1": {"domain": domain, section: stored},
             "other--1": deepcopy(other),
         }
     }
 
     assert await migrate(data) is True
 
-    assert stored == {"bind_port": 6981}
+    assert stored == {"kept": 6981}
     assert data["providers"]["other--1"] == other
-    assert _migrate_drop_vban_bind_ip(data) is False
+    assert _migrate_drop_provider_network_settings(data) is False
 
 
 @pytest.mark.parametrize(
@@ -4035,9 +4045,12 @@ async def test_migrate_drops_the_vban_bind_address(section: str) -> None:
         {"providers": {"vban_receiver--1": {"domain": "vban_receiver"}}},
         {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "setup_data": "broken"}}},
         {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "values": {"a": 1}}}},
+        {"providers": {"odd--1": {"domain": ["odd"], "values": {"bind_ip": "192.0.2.2"}}}},
     ],
 )
-def test_migrate_drop_vban_bind_ip_leaves_other_data_alone(data: dict[str, Any]) -> None:
+def test_migrate_drop_provider_network_settings_leaves_other_data_alone(
+    data: dict[str, Any],
+) -> None:
     """
     A missing or malformed provider config, or one without the setting, is left as it is.
 
@@ -4045,7 +4058,7 @@ def test_migrate_drop_vban_bind_ip_leaves_other_data_alone(data: dict[str, Any])
     """
     before = deepcopy(data)
 
-    assert _migrate_drop_vban_bind_ip(data) is False
+    assert _migrate_drop_provider_network_settings(data) is False
 
     assert data == before
 
@@ -4132,3 +4145,67 @@ def _self_registration_config(*, allowed: Any) -> dict[str, Any]:
         "domain": "webserver",
         "values": {"bind_port": 8095, "auth_allow_self_registration": allowed},
     }
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        ({"background_scan_concurrency": 3}, {"analysis_speed": "fast"}),
+        ({"background_scan_concurrency": 16}, {"analysis_speed": "fast"}),
+        ({"background_scan_concurrency": 1}, {"analysis_speed": "slow"}),
+        ({"background_scan_concurrency": 2}, {}),
+        ({"background_scan_concurrency": None}, {}),
+        ({"background_scan_concurrency": "8"}, {}),
+        ({"background_scan_concurrency": True}, {}),
+        ({"background_scan_concurrency": {"value": 8}}, {}),
+        (
+            {"background_scan_concurrency": 8, "analysis_speed": "balanced"},
+            {"analysis_speed": "balanced"},
+        ),
+        ({"background_scan_concurrency": 8, "analysis_speed": None}, {"analysis_speed": "fast"}),
+    ],
+)
+async def test_migrate_background_scan_concurrency_to_analysis_speed(
+    monkeypatch: pytest.MonkeyPatch, stored: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """
+    A stored number of tracks at once becomes a speed when it differs from the default.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param stored: The stored settings of the streams controller.
+    :param expected: Those settings after the migration.
+    """
+    monkeypatch.setattr(migrations, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", 2)
+    values: dict[str, Any] = {"bind_port": 8097, **stored}
+    data: dict[str, Any] = {"core": {"streams": {"values": values}}}
+
+    assert await migrate(data) is True
+    assert values == {"bind_port": 8097, **expected}
+
+    assert _migrate_background_scan_concurrency_to_analysis_speed(data) is False
+    assert values == {"bind_port": 8097, **expected}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"streams": "broken"}},
+        {"core": {"streams": {"values": None}}},
+        {"core": {"streams": {"values": ["background_scan_concurrency"]}}},
+        {"core": {"streams": {"values": {"bind_port": 8097}}}},
+        {"core": {"streams": {"values": {"analysis_speed": "fast"}}}},
+    ],
+)
+def test_migrate_background_scan_concurrency_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed streams config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_background_scan_concurrency_to_analysis_speed(data) is False
+
+    assert data == before

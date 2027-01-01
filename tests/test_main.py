@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import resource
 import signal
@@ -21,11 +22,22 @@ from music_assistant import __main__ as main_module
 from music_assistant.constants import MASS_LOGGER_NAME
 from music_assistant.helpers.diagnostics import sanitize_log
 
+PAGE_VARIABLES = ("MASS_ANALYSIS_WORKER_PORT", "MASS_ANALYSIS_WORKER_BIND_IP")
+
 
 def _arguments(monkeypatch: pytest.MonkeyPatch, *argv: str) -> Any:
     """Return the parsed arguments for the given command line."""
     monkeypatch.setattr(sys, "argv", ["mass", *argv])
     return main_module.get_arguments()
+
+
+def _page_arguments(monkeypatch: pytest.MonkeyPatch, *argv: str, **environment: str) -> Any:
+    """Return the parsed arguments for a command line and the variables of the worker's page."""
+    for variable in PAGE_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    for variable, value in environment.items():
+        monkeypatch.setenv(variable, value)
+    return _arguments(monkeypatch, *argv)
 
 
 def test_default_directories_follow_the_home_directory(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -41,6 +53,7 @@ def test_default_directories_follow_the_home_directory(monkeypatch: pytest.Monke
     assert args.cache_dir == "/home/jane/.musicassistant/.cache"
     assert args.log_level == "info"
     assert args.safe_mode is None
+    assert args.analysis_worker is False
     assert args.dev_providers_dir is None
 
 
@@ -246,13 +259,81 @@ class Startup:
     setup_logger: MagicMock
 
 
+def test_page_of_an_analysis_worker_is_on_the_web_port_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without an option the page of a worker listens on port 8095 of every address."""
+    args = _page_arguments(monkeypatch, MASS_ANALYSIS_WORKER_PORT="")
+
+    assert (args.analysis_worker_bind_ip, args.analysis_worker_port) == ("0.0.0.0", 8095)
+
+
+def test_page_of_an_analysis_worker_follows_its_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The options name the address and the port of the page of a worker."""
+    args = _page_arguments(
+        monkeypatch, "--analysis-worker-port", "8123", "--analysis-worker-bind-ip", "192.0.2.7"
+    )
+
+    assert (args.analysis_worker_bind_ip, args.analysis_worker_port) == ("192.0.2.7", 8123)
+
+
+def test_page_of_an_analysis_worker_follows_its_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The environment names the address and the port too, and an option wins over it."""
+    environment = {"MASS_ANALYSIS_WORKER_PORT": "8123", "MASS_ANALYSIS_WORKER_BIND_IP": "::1"}
+
+    args = _page_arguments(monkeypatch, **environment)
+    assert (args.analysis_worker_bind_ip, args.analysis_worker_port) == ("::1", 8123)
+
+    args = _page_arguments(monkeypatch, "--analysis-worker-port", "8124", **environment)
+    assert (args.analysis_worker_bind_ip, args.analysis_worker_port) == ("::1", 8124)
+
+
+@pytest.mark.parametrize("source", ["option", "variable"])
+@pytest.mark.parametrize(
+    ("option", "value", "problem"),
+    [
+        ("--analysis-worker-port", "http", "'http' is not a port (1 to 65535)"),
+        ("--analysis-worker-port", "0", "'0' is not a port (1 to 65535)"),
+        ("--analysis-worker-port", "65536", "'65536' is not a port (1 to 65535)"),
+        ("--analysis-worker-bind-ip", "localhost", "'localhost' is not an IP address"),
+        ("--analysis-worker-bind-ip", "192.0.2", "'192.0.2' is not an IP address"),
+    ],
+)
+def test_a_bad_value_for_the_page_of_an_analysis_worker_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+    option: str,
+    value: str,
+    problem: str,
+) -> None:
+    """What is no port or no IP address ends the start with the error of the command line."""
+    variable = "MASS_" + option.strip("-").replace("-", "_").upper()
+
+    argv = (option, value) if source == "option" else ()
+    environment = {} if source == "option" else {variable: value}
+
+    with pytest.raises(SystemExit) as stopped:
+        _page_arguments(monkeypatch, *argv, **environment)
+
+    assert stopped.value.code == 2
+    assert f"error: argument {option}: {problem}" in capsys.readouterr().err
+
+
 @pytest.fixture
 def startup(monkeypatch: pytest.MonkeyPatch) -> Iterator[Startup]:
     """Let ``main`` run against a stand-in server, without touching logging or process limits."""
     mass = MagicMock(start=AsyncMock(side_effect=lambda: signal.raise_signal(signal.SIGTERM)))
     mass.stop = AsyncMock()
+    mass.start_analysis_worker = AsyncMock(
+        side_effect=lambda *_: signal.raise_signal(signal.SIGTERM)
+    )
+    mass.stop_analysis_worker = AsyncMock()
     setup_logger = MagicMock()
     monkeypatch.delenv("MASS_SAFE_MODE", raising=False)
+    monkeypatch.delenv("MASS_ANALYSIS_WORKER", raising=False)
+    for variable in PAGE_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(main_module, "setup_logger", setup_logger)
     monkeypatch.setattr(main_module, "cap_native_thread_pools", MagicMock(return_value=2))
     monkeypatch.setattr(main_module, "set_model_cache_dirs", MagicMock())
@@ -292,6 +373,89 @@ def test_main_starts_the_server_and_stops_it_on_a_signal(
     startup.setup_logger.assert_called_once_with(str(data_dir), "DEBUG")
     startup.mass.start.assert_awaited_once_with()
     startup.mass.stop.assert_awaited_once_with()
+    startup.mass.start_analysis_worker.assert_not_awaited()
+    startup.mass.stop_analysis_worker.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source", ["flag", "environment"])
+def test_main_runs_as_an_analysis_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup: Startup, source: str
+) -> None:
+    """The flag or the environment starts and stops an analysis worker in place of a server."""
+    argv = ["--analysis-worker"] if source == "flag" else []
+    if source == "environment":
+        monkeypatch.setenv("MASS_ANALYSIS_WORKER", "1")
+
+    _run_main(monkeypatch, tmp_path, *argv)
+
+    startup.mass.start_analysis_worker.assert_awaited_once_with("0.0.0.0", 8095)
+    startup.mass.stop_analysis_worker.assert_awaited_once_with()
+    startup.mass.start.assert_not_awaited()
+    startup.mass.stop.assert_not_awaited()
+
+
+def test_main_starts_the_page_of_an_analysis_worker_where_it_is_told(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup: Startup
+) -> None:
+    """The address and the port of the page go from the command line to the worker."""
+    monkeypatch.setenv("MASS_ANALYSIS_WORKER_BIND_IP", "127.0.0.1")
+
+    _run_main(monkeypatch, tmp_path, "--analysis-worker", "--analysis-worker-port", "8123")
+
+    startup.mass.start_analysis_worker.assert_awaited_once_with("127.0.0.1", 8123)
+
+
+@pytest.mark.parametrize(
+    ("error", "line"),
+    [
+        (
+            errno.EADDRINUSE,
+            "Port 8123 is in use on this machine, so this analysis worker can not start its "
+            "page. Choose another port with --analysis-worker-port or the environment variable "
+            "MASS_ANALYSIS_WORKER_PORT.",
+        ),
+        (
+            errno.EADDRNOTAVAIL,
+            "This machine does not have the address 192.0.2.7 right now, so this analysis "
+            "worker can not start its page on it. Choose another address with "
+            "--analysis-worker-bind-ip or the environment variable "
+            "MASS_ANALYSIS_WORKER_BIND_IP.",
+        ),
+    ],
+    ids=["a port that is in use", "an address this machine does not have"],
+)
+def test_main_ends_with_one_line_when_the_page_of_an_analysis_worker_can_not_listen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    startup: Startup,
+    caplog: pytest.LogCaptureFixture,
+    error: int,
+    line: str,
+) -> None:
+    """A page that can not listen ends the start with what to do, and what ran is stopped."""
+    startup.mass.start_analysis_worker.side_effect = OSError(error, "what the system said")
+    where = ("--analysis-worker-bind-ip", "192.0.2.7", "--analysis-worker-port", "8123")
+
+    with pytest.raises(SystemExit) as stopped:
+        _run_main(monkeypatch, tmp_path, "--analysis-worker", *where)
+
+    assert stopped.value.code == 1
+    [problem] = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert problem.exc_info is None
+    assert problem.getMessage() == line
+    startup.mass.stop_analysis_worker.assert_awaited_once_with()
+
+
+def test_main_leaves_another_failure_of_an_analysis_worker_as_it_is(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup: Startup
+) -> None:
+    """Only a port that is in use is told in one line: any other failure keeps its error."""
+    startup.mass.start_analysis_worker.side_effect = OSError(errno.EACCES, "no permission")
+
+    with pytest.raises(PermissionError, match="no permission"):
+        _run_main(monkeypatch, tmp_path, "--analysis-worker")
+
+    startup.mass.stop_analysis_worker.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize("source", ["flag", "environment", "add-on options"])

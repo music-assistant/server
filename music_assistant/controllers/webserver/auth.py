@@ -44,6 +44,7 @@ from music_assistant_models.errors import (
 
 from music_assistant.constants import (
     DB_TABLE_BOOKMARKS,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_STATISTICS_HIDDEN_TRACKS,
@@ -2087,6 +2088,7 @@ class AuthenticationManager:
                 await self.database.delete(table, {"user_id": user_id})
             await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
             await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
+            await self.mass.music.database.delete(DB_TABLE_LISTENING_SESSIONS, {"userid": user_id})
             await self.mass.music.database.delete(DB_TABLE_BOOKMARKS, {"user_id": user_id})
             await self.mass.music.database.delete(
                 DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user_id}

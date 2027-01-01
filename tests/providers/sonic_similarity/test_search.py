@@ -10,6 +10,7 @@ import pytest
 from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import MusicAssistantError
 
+from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.sonic_similarity import SonicSimilarityPlugin, setup
 from music_assistant.providers.sonic_similarity import clap_index as clap_index_module
 from music_assistant.providers.sonic_similarity.similarity import ScoredCandidate
@@ -55,8 +56,24 @@ class TestSetupConditionalSearch:
         """CONF_ENABLE_TEXT_SEARCH=True → plugin advertises SEARCH."""
         # setup() reads the stored enable_text_search value directly from mass.config
         mock_mass.config.get_raw_provider_config_value = MagicMock(return_value=True)
+        mock_mass.get_provider.return_value = MagicMock(
+            spec=AudioAnalysisProvider, analyses_locally=True
+        )
         plugin = await setup(mock_mass, _make_manifest(), _make_config(enable_text_search=True))
         assert ProviderFeature.SEARCH in plugin.supported_features
+
+    @pytest.mark.asyncio
+    async def test_search_feature_absent_where_the_text_encoder_can_not_run(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Where a worker analyses for Sonic Analysis, a stored True does not advertise SEARCH."""
+        mock_mass.config.get_raw_provider_config_value = MagicMock(return_value=True)
+        mock_mass.get_provider.return_value = MagicMock(
+            spec=AudioAnalysisProvider, analyses_locally=False
+        )
+        plugin = await setup(mock_mass, _make_manifest(), _make_config(enable_text_search=True))
+        assert ProviderFeature.SEARCH not in plugin.supported_features
+        assert mock_mass.get_provider.call_args.args == ("sonic_analysis",)
 
     @pytest.mark.asyncio
     async def test_search_feature_absent_when_text_search_disabled(

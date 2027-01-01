@@ -311,6 +311,40 @@ def _record_write(writes: list[str], name: str) -> Any:
     return _write
 
 
+def test_load_stations_keeps_the_uploaded_picture(tmp_path: Any) -> None:
+    """A station's stored picture survives loading."""
+    image = {
+        "type": "thumb",
+        "path": "custom_images/ai_radio.station_a.abc.png",
+        "provider": "builtin",
+        "remotely_accessible": False,
+    }
+    stations_file = tmp_path / "stations.json"
+    stations_file.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "stations": [
+                    {
+                        "id": "station_a",
+                        "name": "Station A",
+                        "source_playlist_id": "playlist-1",
+                        "host_id": "rick",
+                        "image": image,
+                    }
+                ],
+            }
+        )
+    )
+    storage = DummyStorage()
+    storage._stations_file = stations_file
+    storage._hosts = {"rick": {"id": "rick", "name": "Rick"}}
+
+    asyncio.run(storage._load_stations())
+
+    assert storage._stations["station_a"]["image"] == image
+
+
 def test_load_stations_v3_skips_the_migration_and_rewrites_nothing(tmp_path: Any) -> None:
     """A file already at v3 loads as-is, inventing no hosts and rewriting no file."""
     stations_file = tmp_path / "stations.json"

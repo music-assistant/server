@@ -396,7 +396,9 @@ player after a restart of Home Assistant: the queue then counts on from the posi
 the player is not paused.
 
 Outside flow mode the player reports the time of its play of the current item, which is added to
-the position that play started at (`current_play_start`). A track that repeats itself shares its
+the position that play started at (`current_play_start`). A next item that its player already
+fetched, with the fade out of the item before it, starts where that fade left it, also when the
+queue loads it again (`StreamsController.start_after_fade`). A track that repeats itself shares its
 stream details between its plays, and the next play loads (or a fade into it starts) while the
 play before it runs on: the queue keeps the start of that play (`running_play`) until the player
 counts back from its last seconds, or reports a time past the end of the track. After a seek
@@ -704,7 +706,8 @@ Two refill paths share the same "running low" trigger:
   (genre-biased, least-played), a chosen playlist, similar artists, or an automatic mode that tries
   similar first and falls back to the library mix. The similar artists mode plays an artist similar
   to the last track's artist that has no track in the queue yet, the same way as playing that
-  artist. The mode is set per queue or follows the global one, and the playlist comes from the
+  artist, with its tracks mixed unless it plays its albums. The mode is set per queue or follows
+  the global one, and the playlist comes from the
   same level as the mode. `autoplay.py` resolves the mode and fetches the library, playlist and
   similar-artist candidates; `queue_loader.py` dispatches on it and fetches the similar tracks. A
   batch of the similar, library, playlist or automatic mode is recency-gated like the pool; the
@@ -769,9 +772,10 @@ the next episode/book → appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
 
-When Smart crossfade is active, Smart Shuffle uses the analysis Smart Fades already has to improve
-the order of upcoming tracks. There is no separate setting for it. Recency stays in charge and no
-new tracks are selected.
+When Smart crossfade is active and plans its transitions from the analysis of the tracks
+(`StreamsController.plans_smart_fades()`), Smart Shuffle uses the analysis Smart Fades already has
+to improve the order of upcoming tracks. There is no separate setting for it. Recency stays in
+charge and no new tracks are selected.
 
 On a queue without dynamic sources, MA leaves the current/buffered part of the queue alone and
 reorders only the future part it already considers safe to move, one batch of
@@ -935,10 +939,25 @@ track is not double-counted on the end-of-queue idle transition.
 A play counts for the user of its queue item: the user whose request put it there, or the user a
 refill ran as. Every progress report goes to the music provider that streamed the item (never to
 another account of the same service). A report that counts as a play, while the item plays and
-once it ended, also goes to every scrobbler plugin and out as a `MEDIA_ITEM_PLAYED` event; a
-report after a stream error, of an item under 5 seconds that did not play to its end, or on
-resuming from idle or a pause does not. The controller also computes and applies resume positions
-for audiobooks and podcast episodes; a finished one starts over from the beginning.
+once it ended, also goes out as a `MEDIA_ITEM_PLAYED` event; a report after a stream error, of an
+item under 5 seconds that did not play to its end, or on resuming from idle or a pause does not.
+The scrobbler plugins also receive the reports that do not count as a play, so a track is
+announced as now playing on its start rather than at the completion threshold, and its playback
+ending is reported before that threshold. A track whose stream failed is never announced as
+playing, but the end of its playback is still reported: a display already showing it is told it
+stopped rather than left on the failed track until something else plays. While an item is hidden
+(`set_shown_as`), the scrobbler plugins hear of it only once it no longer plays and counts as fully
+played. The controller also computes and applies resume positions for audiobooks and podcast
+episodes; a finished one starts over from the beginning.
+
+Listening time is wall-clock time, kept only for audiobooks, podcasts and radio
+(`listening_session`). A session runs while the queue plays one book, one station, or episodes of
+one podcast, for one user, and counts only items whose audio reached the player. A session
+ends at every full UTC hour, so the statistics count its time in the hour it played in. It is
+written to `listening_sessions` every report interval and when it ends, once it holds a second of
+playing. A gap between two player updates counts for at most the report interval plus 5 seconds,
+so an offline player or a clock set back adds no time. The session moves with the queue to another
+player.
 
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.
@@ -1040,7 +1059,8 @@ the global value.
 | `autoplay_mode` | global and per queue | `auto` | `autoplay.py` |
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
-| `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
+| `crossfade_mode` | global and per queue | smart crossfade where it uses the analysis of the tracks, else standard | the Streams Controller |
+| `smart_crossfade_style` | global and per queue, only where smart crossfade uses the analysis of the tracks | `automatic` | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
@@ -1050,12 +1070,14 @@ its library tracks with the top tracks as fallback (`prefer_library`), or the tr
 albums; an album plays all of its tracks or only its library tracks. Like the artist setting,
 the album setting applies only to an album the user added to the library: any other album, such as
 one stored when it was opened from an artist's discography, plays all of its tracks. An album in
-the library none of whose tracks are in it fails with its own message. An artist plays its tracks
-shuffled, or its library albums in random or release order. An album played on its own goes
+the library none of whose tracks are in it fails with its own message. An artist plays its tracks,
+or its library albums in random or release order. Top tracks are queued in the order the music
+service ranks them, and only the queue's shuffle mixes them, as for a playlist. Tracks from the
+library have no rank, so they are queued in random order. An album played on its own goes
 through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
 Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing
 (`albums.tracks`, following the album selection), and each plays the best copy of that track.
-The album orders leave out singles. They fall back to shuffled tracks for the top tracks selection
+The album orders leave out singles. They fall back to playing tracks for the top tracks selection
 or an artist without library albums. An artist that is not in the library plays its top tracks.
 Playing an artist never lists or expands the albums a provider has of it, as that costs a request
 per release.
@@ -1069,7 +1091,8 @@ each user picks it in the client, which keeps it in that user's preferences.
 The on/off state of Autoplay and crossfade per queue is no config entry but a runtime command
 (`player_queues/autoplay`, `player_queues/crossfade`) saved with the queue; a queue that pinned none
 follows the global setting. A per-queue change of the crossfade mode or of volume normalization
-restarts that queue's playback; a global change applies from the next track.
+restarts that queue's playback; a global change, and any change of the smart crossfade style, applies
+from the next track.
 
 Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
 fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol

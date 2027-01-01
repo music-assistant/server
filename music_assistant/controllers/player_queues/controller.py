@@ -446,9 +446,7 @@ class PlayerQueuesController(
         Return the per-queue config entries.
 
         The autoplay_mode select disables the 'similar' option when no provider can supply
-        similar tracks. The crossfade_mode select's options and default depend on whether smart
-        fades are available: the smart option is disabled (shown but not selectable) and the
-        default falls back to standard crossfade when smart fades can't be used on this server.
+        similar tracks.
 
         :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
             Only populated when serving the entries to the UI; the parse path can omit it.
@@ -2187,6 +2185,15 @@ class PlayerQueuesController(
             self.update_items(queue_id, self._queue_data[queue_id].items)
         if next_item is None:
             raise QueueEmpty("No more (playable) tracks left in the queue.")
+
+        if (
+            next_item.streamdetails is not None
+            and (protocol := self.get_playback_protocol(queue_id)) is not None
+            and (start := self.mass.streams.start_after_fade(protocol, next_item)) is not None
+        ):
+            # a player that fetches ahead has the item already, with a part of it in the end of
+            # the item before
+            next_item.streamdetails.seek_position = start
 
         # carry playback_speed forward across consecutive audiobook/podcast items
         current_item = self.get_item(queue_id, current_item_id)
@@ -3984,6 +3991,8 @@ class PlayerQueuesController(
         attempts = 0
         refilled = False
         loaded_item: QueueItem | None = None
+        last_err: MediaNotFoundError | AudioError | None = None
+        msg = "No playable item found to start playback"
         while attempts < _MAX_LOAD_ATTEMPTS:
             queue_item = self.get_item(queue_id, index)
             if not queue_item:
@@ -4030,7 +4039,7 @@ class PlayerQueuesController(
                         self.logger.error("%s", load_err)
                         await self._end_failed_start(queue_data)
                         raise
-                    err = load_err
+                    err = last_err = load_err
                     attempts += 1
                     # Only MediaNotFoundError (item unreachable) is persistent;
                     # keep AudioError items available so a retry can resurface
@@ -4045,15 +4054,9 @@ class PlayerQueuesController(
                 # the refilled items get their own budget
                 attempts = 0
             if next_index is None:
-                # Surface an AudioError's own (actionable) message;
-                # MediaNotFoundError gets the generic wording.
-                if isinstance(err, AudioError) and str(err):
-                    msg = str(err)
-                else:
-                    msg = f"Playback failed for {queue_item.name} - no more tracks available"
-                self.logger.error(msg)
-                await self._end_failed_start(queue_data)
-                raise MediaNotFoundError(msg) from err
+                msg = f"Playback failed for {queue_item.name} - no more tracks available"
+                self.logger.error("%s", last_err if isinstance(last_err, AudioError) else msg)
+                break
             self.logger.warning(
                 "Skipping unplayable item %s: %s",
                 queue_item.name,
@@ -4064,7 +4067,11 @@ class PlayerQueuesController(
             queue.index_in_buffer = index
         if loaded_item is None:
             await self._end_failed_start(queue_data)
-            raise MediaNotFoundError("No playable item found to start playback")
+            # Surface an AudioError itself, with its own (actionable) message;
+            # MediaNotFoundError gets the generic wording.
+            if isinstance(last_err, AudioError):
+                raise last_err
+            raise MediaNotFoundError(msg) from last_err
         return index, loaded_item
 
     def _make_start_item_current(

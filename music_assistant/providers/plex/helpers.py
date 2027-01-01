@@ -9,6 +9,7 @@ import logging
 import platform
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,10 +26,16 @@ from plexapi.server import PlexServer
 
 from music_assistant.constants import APPLICATION_NAME
 from music_assistant.helpers.rating import stars_from_scale
-from music_assistant.providers.plex.constants import AUTH_TOKEN_UNAUTH
+from music_assistant.providers.plex.constants import (
+    AUTH_TOKEN_UNAUTH,
+    ERR_SERVER_UNREACHABLE,
+    SERVER_CONNECT_TIMEOUT,
+    SERVER_PREFERRED_CONNECTION_GRACE,
+)
 
 if TYPE_CHECKING:
     from plexapi.base import PlexObject
+    from plexapi.myplex import MyPlexResource
 
     from music_assistant.mass import MusicAssistant
 
@@ -95,6 +102,15 @@ class PlexSectionInfo:
     server_name: str
     section_type: str
     is_tracking_progress: bool
+
+
+@dataclass(frozen=True)
+class PlexAccountServer:
+    """A Plex server the signed-in account can reach, as plex.tv lists it."""
+
+    server_id: str
+    name: str
+    owned: bool
 
 
 def _library_tracks_progress(section: PlexLibrarySection) -> bool:
@@ -251,42 +267,107 @@ def resolve_server_auth_token(
     :raises PlexServerAccessError: No verified token for this server exists for the account.
     :raises requests.RequestException: The server could not be reached.
     """
-    # /identity is served without authentication
-    response = session.get(
-        f"{plex_url}/identity", headers={"Accept": "application/json"}, timeout=10
+    machine_id = _get_machine_id(plex_url, session)
+    resource, server_token = _find_account_server(auth_token, machine_id, myplex_account)
+    if not resource.owned:
+        LOGGER.debug(
+            "Plex server %s is shared with this account (not owned) - "
+            "using its own access token instead of the account token",
+            plex_url,
+        )
+    return server_token
+
+
+def list_account_servers(
+    auth_token: str, myplex_account: MyPlexAccount | None = None
+) -> list[PlexAccountServer]:
+    """
+    Return the Plex servers plex.tv lists for the account, owned ones first.
+
+    Blocking IO: run in an executor thread.
+
+    :param auth_token: The account-level MyPlex token.
+    :param myplex_account: An already-authenticated MyPlexAccount to reuse, if available.
+    :raises PlexServerAccessError: plex.tv did not list the account's servers.
+    """
+    servers = [
+        PlexAccountServer(
+            server_id=str(resource.clientIdentifier),
+            name=str(resource.name),
+            owned=bool(resource.owned),
+        )
+        for resource in _account_server_resources(auth_token, myplex_account)
+    ]
+    return sorted(servers, key=lambda server: (not server.owned, server.name.casefold()))
+
+
+def connect_account_server(
+    auth_token: str,
+    server_id: str,
+    myplex_account: MyPlexAccount | None = None,
+    logger: logging.Logger = LOGGER,
+) -> PlexServer:
+    """
+    Connect to a server of the account through the connections plex.tv lists for it.
+
+    A local connection is preferred over a remote one, and that one over Plex Relay. A server
+    shared with the account is never reached locally, and a remote or relay connection is only
+    used over HTTPS.
+
+    Blocking IO: run in an executor thread.
+
+    :param auth_token: The account-level MyPlex token.
+    :param server_id: The server's machine identifier.
+    :param myplex_account: An already-authenticated MyPlexAccount to reuse, if available.
+    :param logger: The logger for which connection answered, e.g. the provider's.
+    :raises PlexServerAccessError: The account has no access to this server.
+    :raises requests.ConnectionError: None of the server's connections answered.
+    """
+    resource, server_token = _find_account_server(auth_token, server_id, myplex_account)
+    urls = _connection_urls(resource)
+    session = requests.Session()
+    # plexapi's own resource.connect() waits for every address to answer or time out, and
+    # does not check which server answered
+    executor = ThreadPoolExecutor(max_workers=max(1, len(urls)), thread_name_prefix="plex_connect")
+    attempts = [
+        executor.submit(_connect_verified, url, server_id, server_token, session) for url in urls
+    ]
+    # attempts that are still running at the end stop on their own timeout
+    executor.shutdown(wait=False)
+    for attempt in as_completed(attempts):
+        if (err := attempt.exception()) is None:
+            # addresses preferred over the first one that answered get a little longer
+            wait(attempts[: attempts.index(attempt)], timeout=SERVER_PREFERRED_CONNECTION_GRACE)
+            break
+        logger.debug("Cannot use Plex connection %s: %s", urls[attempts.index(attempt)], err)
+    else:
+        raise requests.exceptions.ConnectionError(ERR_SERVER_UNREACHABLE)
+    plex_server = next(a.result() for a in attempts if a.done() and a.exception() is None)
+    is_relay = any(
+        c.relay and plex_server._baseurl in (c.uri, c.httpuri) for c in resource.connections
     )
-    response.raise_for_status()
-    try:
-        machine_id = response.json()["MediaContainer"]["machineIdentifier"]
-    except (ValueError, LookupError, TypeError) as err:
-        raise PlexServerAccessError("The Plex server did not report its identity") from err
-    try:
-        account = myplex_account or MyPlexAccount(token=auth_token)
-        resources = account.resources()
-    except PlexApiException as err:
-        raise PlexServerAccessError("plex.tv did not list the servers of this account") from err
-    # another app using the server's own token can make plex.tv list it as provides="sync"
-    resource = next(
-        (
-            r
-            for r in resources
-            if r.clientIdentifier == machine_id
-            and ("server" in (r.provides or "") or (r.owned and r.product == "Plex Media Server"))
-        ),
-        None,
+    logger.debug(
+        "Connected to Plex server %s through %s",
+        resource.name,
+        "Plex Relay" if is_relay else "a direct connection",
     )
-    if resource is None:
-        raise PlexServerAccessError("This Plex account has no access to this Plex server")
-    if resource.owned:
-        return auth_token
-    if not resource.accessToken:
-        raise PlexServerAccessError("plex.tv returned no access token for this Plex server")
-    LOGGER.debug(
-        "Plex server %s is shared with this account (not owned) - "
-        "using its own access token instead of the account token",
-        plex_url,
-    )
-    return str(resource.accessToken)
+    return plex_server
+
+
+async def get_account_server_section_info(auth_token: str, server_id: str) -> list[PlexSectionInfo]:
+    """
+    Get metadata for all music library sections on a server of the Plex account.
+
+    :param auth_token: The account-level MyPlex token.
+    :param server_id: The server's machine identifier.
+    :raises PlexServerAccessError: The account has no access to this server.
+    :raises requests.ConnectionError: None of the server's connections answered.
+    """
+
+    def _get_section_info() -> list[PlexSectionInfo]:
+        return _music_sections(connect_account_server(auth_token, server_id))
+
+    return await asyncio.to_thread(_get_section_info)
 
 
 async def get_section_info(
@@ -352,20 +433,7 @@ async def get_section_info(
                 err,
             )
             raise
-        results: list[PlexSectionInfo] = []
-        for media_section in cast("list[PlexLibrarySection]", plex_server.library.sections()):
-            if media_section.type != PlexMusicSection.TYPE:
-                continue
-            results.append(
-                PlexSectionInfo(
-                    display_name=f"{plex_server.friendlyName} / {media_section.title}",
-                    section_title=media_section.title,
-                    server_name=plex_server.friendlyName,
-                    section_type=media_section.type,
-                    is_tracking_progress=_library_tracks_progress(media_section),
-                )
-            )
-        return results
+        return _music_sections(plex_server)
 
     if cache := await mass.cache.get(cache_key, checksum=server_token, provider=cache_provider):
         if isinstance(cache, list) and cache and all(isinstance(item, dict) for item in cache):
@@ -525,6 +593,128 @@ def is_library_scan_finished(notification: dict[str, Any]) -> bool:
         and entry.get("Activity", {}).get("type") == "library.update.section"
         for entry in container.get("ActivityNotification", [])
     )
+
+
+def _get_machine_id(plex_url: str, session: requests.Session) -> str:
+    """
+    Return the machine identifier of the Plex server that answers at this address.
+
+    :param plex_url: Base URL of the Plex server, e.g. http://192.168.1.77:32400.
+    :param session: The requests session used to reach the server.
+    :raises PlexServerAccessError: The answer holds no machine identifier.
+    :raises requests.RequestException: The server could not be reached.
+    """
+    # /identity is served without authentication
+    response = session.get(
+        f"{plex_url}/identity",
+        headers={"Accept": "application/json"},
+        timeout=SERVER_CONNECT_TIMEOUT,
+    )
+    response.raise_for_status()
+    try:
+        return str(response.json()["MediaContainer"]["machineIdentifier"])
+    except (ValueError, LookupError, TypeError) as err:
+        raise PlexServerAccessError("The Plex server did not report its identity") from err
+
+
+def _account_server_resources(
+    auth_token: str, myplex_account: MyPlexAccount | None
+) -> list[MyPlexResource]:
+    """
+    Return the account's plex.tv resources that are Plex servers.
+
+    :param auth_token: The account-level MyPlex token.
+    :param myplex_account: An already-authenticated MyPlexAccount to reuse, if available.
+    :raises PlexServerAccessError: plex.tv did not list the account's servers.
+    """
+    try:
+        account = myplex_account or MyPlexAccount(token=auth_token)
+        resources = account.resources()
+    except PlexApiException as err:
+        raise PlexServerAccessError("plex.tv did not list the servers of this account") from err
+    # another app using the server's own token can make plex.tv list it as provides="sync"
+    return [
+        r
+        for r in resources
+        if "server" in (r.provides or "") or (r.owned and r.product == "Plex Media Server")
+    ]
+
+
+def _find_account_server(
+    auth_token: str, server_id: str, myplex_account: MyPlexAccount | None
+) -> tuple[MyPlexResource, str]:
+    """
+    Return the account's plex.tv resource of a server and the token to connect to it with.
+
+    :param auth_token: The account-level MyPlex token.
+    :param server_id: The server's machine identifier.
+    :param myplex_account: An already-authenticated MyPlexAccount to reuse, if available.
+    :raises PlexServerAccessError: The account has no verified token for this server.
+    """
+    resources = _account_server_resources(auth_token, myplex_account)
+    resource = next((r for r in resources if r.clientIdentifier == server_id), None)
+    if resource is None:
+        raise PlexServerAccessError("This Plex account has no access to this Plex server")
+    if resource.owned:
+        return resource, auth_token
+    if not resource.accessToken:
+        raise PlexServerAccessError("plex.tv returned no access token for this Plex server")
+    return resource, str(resource.accessToken)
+
+
+def _connection_urls(resource: MyPlexResource) -> list[str]:
+    """
+    Return the addresses to try for a server, most preferred first.
+
+    :param resource: The plex.tv resource of the server.
+    """
+    # plain http would send the token unencrypted, which is only acceptable on the local
+    # network: tried at once, a remote address answering over http could get it even where
+    # https works
+    local_urls: list[str] = resource.preferred_connections(locations=["local"])
+    # ssl=True leaves in an address that plex.tv itself lists as http
+    remote_urls = [
+        url
+        for url in resource.preferred_connections(ssl=True, locations=["remote", "relay"])
+        if url.startswith("https://")
+    ]
+    return local_urls + remote_urls
+
+
+def _connect_verified(
+    plex_url: str, server_id: str, server_token: str, session: requests.Session
+) -> PlexServer:
+    """
+    Connect to the Plex server at this address, if it is the given server.
+
+    :param plex_url: Base URL of the Plex server.
+    :param server_id: The machine identifier the server must have.
+    :param server_token: The token to authenticate against the server with.
+    :param session: The requests session used to reach the server.
+    :raises PlexServerAccessError: Another server answers at this address.
+    """
+    # a LAN or Docker address can belong to another server here, which must not get the token
+    if _get_machine_id(plex_url, session) != server_id:
+        raise PlexServerAccessError("Another Plex server answers at this address")
+    return PlexServer(plex_url, server_token, session=session)
+
+
+def _music_sections(plex_server: PlexServer) -> list[PlexSectionInfo]:
+    """Return the music sections of a connected Plex server."""
+    results: list[PlexSectionInfo] = []
+    for media_section in cast("list[PlexLibrarySection]", plex_server.library.sections()):
+        if media_section.type != PlexMusicSection.TYPE:
+            continue
+        results.append(
+            PlexSectionInfo(
+                display_name=f"{plex_server.friendlyName} / {media_section.title}",
+                section_title=media_section.title,
+                server_name=plex_server.friendlyName,
+                section_type=media_section.type,
+                is_tracking_progress=_library_tracks_progress(media_section),
+            )
+        )
+    return results
 
 
 def _is_plex_lyrics_json(content: str) -> bool:

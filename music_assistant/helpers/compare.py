@@ -61,6 +61,7 @@ _IGNORE_VERSION_PATTERNS = tuple(
 # so they must never be treated as an ambiguous/mergeable edition difference
 _RECORDING_CONFLICT_VERSION_TOKENS = {
     "acoustic",
+    "atmos",
     "cover",
     "demo",
     "instrumental",

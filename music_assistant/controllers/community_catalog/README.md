@@ -1,6 +1,6 @@
 # Community Catalog Controller
 
-Installs and loads providers that community members build and maintain in their own repositories. The Music Assistant project curates a registry that publishes an index per channel (`nightly`, `beta`, `<major>.<minor>`). A server installs only what the index of its own channel offers, and stops loading whatever the index blocks. The community catalog is off until an admin switches it on; nothing of it runs in safe mode.
+Installs and loads providers that community members build and maintain in their own repositories. The Music Assistant project curates a registry that publishes an index per channel (`nightly`, `beta`, `<major>.<minor>`). A server installs only what the index of its own channel offers, and stops loading whatever the index blocks. The community catalog is off until an admin switches it on, or until the server installs a provider that moved to it (see Moved Providers); nothing of it runs in safe mode.
 
 ## Package Layout
 
@@ -67,7 +67,7 @@ The switch cannot go off while a provider the admin installed is still installed
 
 An update and a switch to the latest version follow one path. The new version is staged, and its requirements are resolved together with those of every loaded community provider; a clash discards the staged version and refuses the change, naming what it clashes with. When the result would replace or remove an installed package that is already imported, the staged version is kept as the pending version and the next start makes it live; the running version keeps running and the list says a restart is needed. Staging another version replaces the pending one; when that fails, no version is pending. Otherwise the change happens live: the requirements are synced, the provider and every loaded community provider that declares `depends_on` it are stopped, the new version is made live (the old one moves to `.previous`), and they are registered and loaded again. Other providers keep running. Every step before the new version is made live leaves the installed version as it was.
 
-The admin can update one provider or all at once, whatever is playing. Updating all leaves out a provider that would go back to an older version. The list names the version an update installs, also for a provider that does not run. It also links the release page of the version on offer, taken from the tag the index lists for it, and carries the release notes of that version while an update to it is on offer. Switches happen by themselves; updates do so only when the admin turns on automatic updates (the hidden `auto_update` setting, which only applies while the catalog is switched on). Such changes happen at start before anything loads, and after every check of the index or when automatic updates are turned on or the choice for pre-releases changes only while no player is playing; otherwise they are tried again every hour until done.
+The admin can update one provider or all at once, whatever is playing. Updating all leaves out a provider that would go back to an older version. The list names the version an update installs, also for a provider that does not run. It also links the release page of the version on offer, taken from the tag the index lists for it, and carries the release notes of that version while an update to it is on offer. Switches happen by themselves; updates do so too, unless the admin turns off automatic updates (the hidden `auto_update` setting, which only applies while the catalog is switched on). Such changes happen at start before anything loads, and after every check of the index or when automatic updates are turned on or the choice for pre-releases changes only while no player is playing; otherwise they are tried again every hour until done.
 
 ## Pre-releases
 
@@ -86,6 +86,8 @@ At a start where the requirements could not be installed, a version that fails m
 ## Moved Providers
 
 A provider that moves from the server to the community catalog is listed in `MOVED_PROVIDER_DOMAINS`. It waits while it has a settings entry, is not installed, the server has no provider of its own by that name and the server did not install it by itself before. While one waits the index is needed, also with the switch off, and its settings entries carry a reason of their own. At start, before the installed providers are gated, and at every check of the index (the daily check or a refresh), the server installs it the way an admin's install does, without the switch. When the catalog does not offer it or the install fails, a warning is logged, its settings entries say why, and it keeps waiting.
+
+A server that runs such a provider also gets the community catalog switched on, so the provider gets its updates like anything else from it. This happens only while the admin never saved the switch: a server where it was switched off stays that way.
 
 The state records the move, so a provider the admin removes afterwards is never installed by itself again. The installed provider carries the notice `moved` in the list until the admin dismisses it; otherwise it is an ordinary installed community provider.
 

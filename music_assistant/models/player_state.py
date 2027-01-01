@@ -420,6 +420,7 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
         group_members=UniqueList(_group_members(inputs, synced_to)),
         static_group_members=UniqueList(_static_group_members(inputs)),
         can_group_with=_can_group_with(inputs, synced_to, active_source, protocol_can_group_with),
+        grouping_locked=inputs.grouping_locked,
         synced_to=synced_to,
         active_source=active_source,
         active_source_audio=_active_source_audio(inputs, synced_to, active_group),

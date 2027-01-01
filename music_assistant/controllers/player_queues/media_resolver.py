@@ -166,7 +166,7 @@ class MediaResolver:
 
     async def get_artist_tracks(self, artist: Artist) -> list[Track]:
         """
-        Return the tracks to play for the given artist.
+        Return the tracks to play for the given artist, in the order to play them.
 
         :param artist: The artist to play.
         """
@@ -180,7 +180,8 @@ class MediaResolver:
         tracks. With an album order, these are the tracks of the artist's library albums, one
         album after the other, each track played from its best copy rather than from the one
         source an album played on its own picks. An artist without library albums gets the
-        selected tracks shuffled.
+        selected tracks: top tracks in the order they are ranked, tracks from the library
+        shuffled.
 
         :param artist: The artist to play.
         """
@@ -212,7 +213,7 @@ class MediaResolver:
                     plays_albums=True,
                 )
         return ArtistTracks(
-            await self._shuffled_artist_tracks(artist, artist_items_conf), plays_albums=False
+            await self._selected_artist_tracks(artist, artist_items_conf), plays_albums=False
         )
 
     def get_artist_order(self) -> ArtistOrder:
@@ -841,14 +842,17 @@ class MediaResolver:
             mapping.in_library for mapping in library_album.provider_mappings
         )
 
-    async def _shuffled_artist_tracks(self, artist: Artist, artist_items_conf: str) -> list[Track]:
+    async def _selected_artist_tracks(self, artist: Artist, artist_items_conf: str) -> list[Track]:
         """
-        Return the artist's selected tracks shuffled, each song once.
+        Return the artist's selected tracks, each song once.
+
+        Top tracks come in the order they are ranked, tracks from the library shuffled.
 
         :param artist: The artist to play.
         :param artist_items_conf: The artist selection setting.
         """
-        if artist_items_conf == "top_tracks":
+        ranked = artist_items_conf == "top_tracks"
+        if ranked:
             tracks = await self.mass.music.artists.top_tracks(
                 artist.item_id, artist.provider, limit=None
             )
@@ -863,6 +867,7 @@ class MediaResolver:
             if not tracks:
                 tracks = await self._library_artist_tracks(artist)
             if not tracks:
+                ranked = True
                 tracks = await self.mass.music.artists.top_tracks(
                     artist.item_id, artist.provider, limit=None
                 )
@@ -871,7 +876,9 @@ class MediaResolver:
         for track in tracks:
             unique_tracks.setdefault(f"{track.name}.{track.version}", track)
         result = list(unique_tracks.values())
-        random.shuffle(result)
+        # tracks from the library have no rank to play them in
+        if not ranked:
+            random.shuffle(result)
         return result
 
     async def _album_tracks_in_turn(self, albums: list[Album]) -> list[Track]:
