@@ -238,8 +238,8 @@ class Tap:
         """
         self.player_id = player_id
         self.subscribers: list[Subscriber] = []
-        # The beats of the rest of the track, so subscribers that join mid-track
-        # still receive the ones ahead.
+        # All beats of the track. A subscriber that joins mid-track gets the ones that
+        # are still ahead, and so does everyone when the timeline moves.
         self.beats: list[VisualizerFrame] = []
         # Audio read ahead with its chunk number, held as mono 16 bit PCM until
         # within LEAD_SECONDS of audible.
@@ -291,12 +291,15 @@ class Tap:
         :param frames: The frames, in the order they are heard.
         """
         self.ring.extend(frames)
-        oldest_us = server_now_us() - int(RING_PAST_SECONDS * 1_000_000)
+        now_us = server_now_us()
+        kept_from_us = now_us - int(RING_PAST_SECONDS * 1_000_000)
         # keep the ring to what an attaching viewer can use
-        while self.ring and self.ring[0].timestamp_us < oldest_us:
+        while self.ring and self.ring[0].timestamp_us < kept_from_us:
             self.ring.popleft()
+        usable_from_us = now_us - int(BACKLOG_PAST_SECONDS * 1_000_000)
         for frame in frames:
-            self.fan_out(frame)
+            if frame.timestamp_us >= usable_from_us:
+                self.fan_out(frame)
 
     def move(self, offset_us: int) -> None:
         """
@@ -346,7 +349,7 @@ class VisualizerSource:
         """
         Watch what a player plays, until the returned function is called.
 
-        The callback runs on the event loop. It gets the frames of the given types at most
+        The callback runs on the event loop. It gets the frames of the given types about
         LEAD_SECONDS before their audio is heard (beats: all that the track still has), and a
         VisualizerReset when those it got no longer apply. When something plays already, it gets
         what is still ahead before this returns. A callback that raises gets nothing more.
@@ -518,13 +521,16 @@ class VisualizerSource:
             and cursor.live_start == live_start
             and cursor.sample_rate == sample_rate
             and cursor.speed == speed
-            and abs(cursor.playhead() - counted_from - position) <= jump
+            and abs(cursor.playhead() - playhead) <= jump
         ):
             # eviction may have overtaken us; same timeline, so just catch up
             cursor.next_chunk = max(cursor.next_chunk, oldest)
             self._keep_in_step(tap, cursor, playhead, reported)
             return cursor
-        start_chunk = max(int(max(0.0, playhead)), oldest)
+        # what the queue puts in the past can still be to come: it counts from the moment
+        # the player was asked to play
+        reach = jump if reported is None else 0.0
+        start_chunk = max(int(max(0.0, playhead - reach)), oldest)
         cursor = TrackCursor(
             item_id=item.queue_item_id,
             anchor_us=server_now_us() - int(playhead / speed * 1_000_000),
@@ -688,7 +694,7 @@ class VisualizerSource:
 
     def _fan_out_beats(self, tap: Tap, analysis: AudioAnalysisData, cursor: TrackCursor) -> None:
         """
-        Schedule the analysis beats that are still ahead and fan them out.
+        Schedule the analysis beats and fan out those that are still ahead.
 
         :param tap: The tap to fan the beats out to.
         :param analysis: The beat analysis of the item now playing.
@@ -700,13 +706,12 @@ class VisualizerSource:
         scheduled = 0
         for beat in beats:
             timestamp_us = cursor.media_to_clock_us(float(beat))
-            if timestamp_us <= now_us:
-                continue
             flags = b"\x01" if float(beat) in downbeats else b"\x00"
             frame = VisualizerFrame(VisualizerType.BEAT, timestamp_us, flags)
             tap.beats.append(frame)
-            tap.fan_out(frame)
-            scheduled += 1
+            if timestamp_us > now_us:
+                tap.fan_out(frame)
+                scheduled += 1
         self.logger.debug("Scheduled %s of %s beat(s)", scheduled, len(beats))
 
 

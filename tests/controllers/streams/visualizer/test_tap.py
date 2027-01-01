@@ -365,7 +365,7 @@ def test_align_re_anchors_on_a_seek() -> None:
     cursor = source._align(tap, None, item, 5.0, buffer)
     new_cursor = source._align(tap, cursor, item, 120.0, buffer)
     assert new_cursor is not cursor
-    assert new_cursor.next_chunk == 120
+    assert new_cursor.playhead() == pytest.approx(120.0, abs=0.1)
 
 
 def test_align_tells_the_sample_rate_the_waveform_has() -> None:
@@ -455,6 +455,8 @@ def test_align_scales_the_resync_threshold_by_speed() -> None:
     item = Mock(queue_item_id="item-1")
     buffer = _buffer()
     cursor = source._align(tap, None, item, 20.0, buffer, 2.0)
+    # as far back as the player can turn out to be
+    assert cursor.next_chunk == 14
     # a 5s media-time gap is within the scaled 6s threshold, not a seek
     assert source._align(tap, cursor, item, 15.0, buffer, 2.0) is cursor
     # beyond the scaled threshold it is a seek and re-anchors
@@ -583,7 +585,7 @@ def test_a_report_from_before_a_seek_does_not_count() -> None:
     before = ReportedPosition(5.0, 0)
     cursor = source._align(tap, None, item, 5.0, buffer, reported=before)
     after_seek = source._align(tap, cursor, item, 100.0, buffer, reported=before)
-    assert after_seek.next_chunk == 100
+    assert after_seek is not cursor
     source._align(tap, after_seek, item, 100.0, buffer, reported=before)
     assert after_seek.playhead() == pytest.approx(100.0)
     source._align(tap, after_seek, item, 100.0, buffer, reported=ReportedPosition(99.3, 0))
@@ -607,18 +609,18 @@ def test_a_reported_position_in_a_station_counts_from_where_its_reader_joined(cl
 
 
 def test_a_timeline_moves_on_the_clock_at_any_speed(clock: Mock) -> None:
-    """At 2x, a player that is a media second behind is heard half a second later."""
+    """At 2x, a player that is four media seconds behind is heard two seconds later."""
     source = _source()
     tap = Tap("player-1")
     item = Mock(queue_item_id="item-1")
     cursor = source._align(tap, None, item, 20.0, _buffer(), 2.0)
     wave = _wave(clock.return_value)
     tap.release([wave])
-    source._align(tap, cursor, item, 20.0, _buffer(), 2.0, ReportedPosition(19.0, 0))
-    assert [frame.timestamp_us for frame in tap.ring] == [wave.timestamp_us + 500_000]
+    source._align(tap, cursor, item, 20.0, _buffer(), 2.0, ReportedPosition(16.0, 0))
+    assert [frame.timestamp_us for frame in tap.ring] == [wave.timestamp_us + 2_000_000]
     # of the two seconds it then seems behind, one can be the margin of its report
-    source._align(tap, cursor, item, 20.0, _buffer(), 2.0, ReportedPosition(17.0, 1))
-    assert [frame.timestamp_us for frame in tap.ring] == [wave.timestamp_us + 1_000_000]
+    source._align(tap, cursor, item, 20.0, _buffer(), 2.0, ReportedPosition(14.0, 1))
+    assert [frame.timestamp_us for frame in tap.ring] == [wave.timestamp_us + 2_500_000]
 
 
 async def test_the_source_asks_the_player_where_it_is(clock: Mock) -> None:
@@ -635,7 +637,38 @@ async def test_the_source_asks_the_player_where_it_is(clock: Mock) -> None:
     cursor = await source._read_once(tap, None)
     assert cursor is not None
     assert cursor.anchor_us == clock.return_value - 4_000_000
+    assert [chunk for chunk, _ in tap.held] == [4]
     source.mass.player_queues.reported_position.assert_called_once_with("queue-1")
+
+
+@pytest.mark.usefixtures("without_features")
+async def test_the_start_of_a_track_is_seen_when_its_player_starts_late(clock: Mock) -> None:
+    """What the queue has in the past already is still to come until the player plays it."""
+    source = _source()
+    tap = Tap("player-1")
+    messages = _watch(tap, VisualizerType.WAVEFORM)
+    queue = Mock(queue_id="queue-1", corrected_elapsed_time=2.5, playback_speed=1.0)
+    source._playing_source = Mock(  # type: ignore[method-assign]
+        return_value=(queue, Mock(queue_item_id="item-1"), _buffer())
+    )
+    now_us = clock.return_value
+    cursor: TrackCursor | None = None
+    for _ in range(6):
+        cursor = await source._read_once(tap, cursor)
+    # nobody has any use for what was heard more than a second ago
+    assert min(frame.timestamp_us for frame in _frames(messages, VisualizerType.WAVEFORM)) >= (
+        now_us - int(BACKLOG_PAST_SECONDS * 1_000_000)
+    )
+    messages.clear()
+    source.mass.player_queues.reported_position = Mock(  # type: ignore[method-assign]
+        return_value=ReportedPosition(0.0, 0)
+    )
+    await source._read_once(tap, cursor)
+    heard_at = [frame.timestamp_us for frame in _frames(messages, VisualizerType.WAVEFORM)]
+    window_us = WAVE_SAMPLES / 44100 * 1_000_000
+    assert heard_at[0] == pytest.approx(now_us + window_us, abs=2)
+    assert np.diff(heard_at) == pytest.approx(window_us, abs=2)
+    assert len(heard_at) >= 4 * FRAMES_PER_SECOND
 
 
 def test_schedule_beats_rebuilds_from_cached_analysis() -> None:
@@ -661,6 +694,22 @@ def test_fan_out_beats_scales_media_time_by_speed() -> None:
     cursor = _cursor(anchor_us=anchor_us, speed=2.0)
     source._fan_out_beats(tap, AudioAnalysisData(beats=[2.0]), cursor)
     assert [beat.timestamp_us for beat in tap.beats] == [anchor_us + 1_000_000]
+
+
+@pytest.mark.usefixtures("clock")
+def test_a_beat_that_seemed_past_is_due_again_when_the_timeline_moves_later() -> None:
+    """Only the beats ahead go out, and when the player turns out to be behind those are more."""
+    source = _source()
+    tap = Tap("player-1")
+    messages = _watch(tap, VisualizerType.BEAT)
+    item = Mock(queue_item_id="item-1")
+    cursor = source._align(tap, None, item, 2.0, _buffer())
+    source._fan_out_beats(tap, AudioAnalysisData(beats=[0.5, 1.5, 2.5]), cursor)
+    assert len(_frames(messages, VisualizerType.BEAT)) == 1
+    messages.clear()
+    source._align(tap, cursor, item, 2.0, _buffer(), reported=ReportedPosition(1.0, 0))
+    expected = [cursor.media_to_clock_us(beat) for beat in (1.5, 2.5)]
+    assert [f.timestamp_us for f in _frames(messages, VisualizerType.BEAT)] == expected
 
 
 def test_reset_cancels_an_in_flight_beat_hydration() -> None:
@@ -747,12 +796,13 @@ def test_release_keeps_what_a_subscriber_that_joins_can_still_use(clock: Mock) -
     frames = [_wave(now_us + ms * 1000) for ms in range(-6000, 4000, 5)]
     messages = _watch(tap)
     tap.release(frames)
-    assert messages == frames
     assert tap.ring[0].timestamp_us == now_us - int(RING_PAST_SECONDS * 1_000_000)
     assert tap.ring[-1] == frames[-1]
     backlog = _frames(tap.backlog(), VisualizerType.WAVEFORM)
     assert backlog[0].timestamp_us == now_us - int(BACKLOG_PAST_SECONDS * 1_000_000)
     assert backlog[-1] == frames[-1]
+    # one that was there already gets the same
+    assert messages == backlog
 
 
 async def test_read_once_reads_whatever_is_buffered() -> None:
@@ -913,9 +963,9 @@ async def test_radio_is_seen_at_the_right_moment_when_its_player_asks_again() ->
     # the player is one second into what it got
     _play(source, station, 1.0)
     now_us = server_now_us()
-    cursor = await source._read_once(tap, None)
-    cursor = await source._read_once(tap, cursor)
-    await source._read_once(tap, cursor)
+    cursor = None
+    for _ in range(4):
+        cursor = await source._read_once(tap, cursor)
     await second_request.aclose()
     waves = _frames(messages, VisualizerType.WAVEFORM)
     assert len(waves) == FRAMES_PER_SECOND

@@ -4,7 +4,7 @@ The one source of visualizer data in Music Assistant: what a player plays, as th
 
 It reads the decoded audio that the streams controller buffers for playback (see [AudioBuffer](../README.md#audiobuffer)). So any player can be watched, whatever protocol it plays over, and watching never changes what it plays. A live source (Spotify Connect, AirPlay Receiver, line-in) and Dolby Atmos passthrough have no such buffer, so there is nothing to draw for those.
 
-What goes out is made for drawing, not for listening: 8 bit mono, never more than 5 seconds before the player plays it.
+What goes out is made for drawing, not for listening: 8 bit mono, about 5 seconds before the player plays it.
 
 ## Parts
 
@@ -41,7 +41,7 @@ The position comes from two places. The queue has one right away, but it counts 
 - The first report of a player counts in full.
 - A later one moves the timeline only as far as it proves it wrong. A player that counts in whole seconds can be anywhere in the one it reports. And a report that was on its way for a while makes a player look late, so the first quarter of a second of that is ignored.
 
-A timeline that moves keeps its frames: they go out again with their new moments, after a `stream/clear`.
+A timeline that moves keeps its frames: they go out again with their new moments, after a `stream/clear`. It can move up to 3 seconds later. Its frames are that much further ahead then, and what seemed to be heard already is still to come. That is why a tap keeps the last seconds it made, and why it starts reading 3 seconds before the position of the queue when the player did not report one yet.
 
 Another track, a seek of more than 3 seconds, a resume, another speed or a player that joins a station again starts a new timeline: every frame of the one before is dropped, here and by the viewers.
 
