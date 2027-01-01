@@ -907,18 +907,17 @@ def test_room_noise_in_the_bass_is_not_a_changed_speaker(schedule: Schedule) -> 
 
 def test_analysis_peak_memory_stays_a_few_times_the_recording(schedule: Schedule) -> None:
     """An analysis takes no more memory at its peak than a few times its recording."""
+    if tracemalloc.is_tracing():
+        pytest.skip("tracemalloc is in use by another measurement")
     rec = _record(schedule).astype(np.float32)
     # held for as long as the process lives, so no part of what one analysis takes
     _fdw_kernels(FS)
-    was_tracing = tracemalloc.is_tracing()
     tracemalloc.start()
     try:
-        before, _ = tracemalloc.get_traced_memory()
-        tracemalloc.reset_peak()
-        analyze_spot(rec, FS, schedule)
-        peak = tracemalloc.get_traced_memory()[1] - before
+        result = analyze_spot(rec, FS, schedule)
+        peak = tracemalloc.get_traced_memory()[1]
     finally:
-        if not was_tracing:
-            tracemalloc.stop()
+        tracemalloc.stop()
 
+    assert not result.issues
     assert peak < PEAK_MEMORY_RECORDINGS * rec.size * np.dtype(np.float64).itemsize
