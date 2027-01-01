@@ -4581,6 +4581,24 @@ class StreamsAudio:
             track, allowed, preferred
         )
 
+    async def get_source_loudness(self, streamdetails: StreamDetails) -> float | None:
+        """
+        Return how loud the audio of an item is before any gain, in LUFS.
+
+        While the item has no loudness of its own, that is the estimate it plays on. For audio
+        of more than two channels it is the loudness of the stereo mix.
+
+        :param streamdetails: The stream details of the item.
+        :return: None when that is not known, as for a source that sets the level itself.
+        """
+        if self.mass.streams.source_normalizes_audio(streamdetails):
+            # a measurement can be from before the source did that
+            return None
+        loudness, _ = await self._get_stereo_mix_loudness(streamdetails)
+        if loudness is None and (item_gain := self.item_gains.get(streamdetails)) is not None:
+            return item_gain.loudness
+        return loudness
+
     def volume_normalization_applies(self, streamdetails: StreamDetails) -> bool:
         """
         Return whether volume normalization applies to a stream once its loudness is known.

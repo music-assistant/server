@@ -613,7 +613,7 @@ class VisualizerSource:
         if cursor.media_to_clock_us(chunk + 1) > server_now_us() + int(LEAD_SECONDS * 1_000_000):
             return False
         tap.held.popleft()
-        cursor.gain = self._drawing_gain(item, cursor.gain)
+        cursor.gain = await self._drawing_gain(item, cursor.gain)
         with_features = any(subscriber.types & FEATURE_TYPES for subscriber in tap.subscribers)
         # in a thread: on a slow machine this takes long enough to be heard in playback
         frames = await asyncio.to_thread(
@@ -622,7 +622,7 @@ class VisualizerSource:
         tap.release(frames)
         return True
 
-    def _drawing_gain(self, item: QueueItem, last_gain: float | None) -> float:
+    async def _drawing_gain(self, item: QueueItem, last_gain: float | None) -> float:
         """
         Return the gain in dB that brings the next second of an item to the level it is drawn at.
 
@@ -631,11 +631,7 @@ class VisualizerSource:
         """
         streamdetails = item.streamdetails
         assert streamdetails is not None  # for type checking
-        loudness = streamdetails.loudness
-        item_gain = self.mass.streams.audio.item_gains.get(streamdetails)
-        if loudness is None and item_gain is not None:
-            # not measured yet, so it plays on an estimate
-            loudness = item_gain.loudness
+        loudness = await self.mass.streams.audio.get_source_loudness(streamdetails)
         gain = 0.0 if loudness is None else DRAWING_LOUDNESS - loudness
         if last_gain is None:
             return gain

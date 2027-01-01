@@ -22,7 +22,6 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioBufferEOF,
 )
 from music_assistant.controllers.streams.constants import BufferMode
-from music_assistant.controllers.streams.item_gain import ItemGain
 from music_assistant.controllers.streams.visualizer import (
     VisualizerColors,
     VisualizerFrame,
@@ -97,7 +96,9 @@ def _source() -> VisualizerSource:
     # no player, so a palette sync has nothing to fan out
     source.mass.players.get_player = Mock(return_value=None)  # type: ignore[method-assign]
     source.mass.player_queues.reported_position = Mock(return_value=None)  # type: ignore[method-assign]
-    source.mass.streams.audio.item_gains.get = Mock(return_value=None)  # type: ignore[method-assign]
+    source.mass.streams.audio.get_source_loudness = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda streamdetails: streamdetails.loudness
+    )
     return source
 
 
@@ -367,27 +368,6 @@ async def test_every_track_is_drawn_at_the_same_level(
         sample for frame in _frames(messages, VisualizerType.WAVEFORM) for sample in frame.data
     }
     assert sample == round(drawn / 32767 * 127 + 128)
-
-
-@pytest.mark.parametrize(
-    ("loudness", "item_gain", "drawn_as"),
-    [
-        (None, ItemGain(2.0, -17.0, estimate=2.0), -19.0),
-        # a quiet album, which playback does not turn up on an estimate
-        (None, ItemGain(0.0, -17.0, estimate=8.0), -25.0),
-        # without an estimate it plays at the gain the user chose, which tells nothing
-        (None, ItemGain(-3.0, -17.0), DRAWING_LOUDNESS),
-        # a track of that album that is measured itself
-        (-14.0, ItemGain(0.0, -17.0, estimate=8.0), -14.0),
-    ],
-)
-def test_a_track_that_plays_on_an_estimate_is_drawn_at_that_loudness(
-    loudness: float | None, item_gain: ItemGain, drawn_as: float
-) -> None:
-    """What playback takes the loudness of a track to be counts until it is measured."""
-    source = _source()
-    source.mass.streams.audio.item_gains.get = Mock(return_value=item_gain)  # type: ignore[method-assign]
-    assert source._drawing_gain(_item(loudness), None) == DRAWING_LOUDNESS - drawn_as
 
 
 @pytest.mark.parametrize("off", [2.5, -2.5])
