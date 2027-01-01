@@ -4,7 +4,7 @@ The one source of visualizer data in Music Assistant: what a player plays, as th
 
 It reads the decoded audio that the streams controller buffers for playback (see [AudioBuffer](../README.md#audiobuffer)). So any player can be watched, whatever protocol it plays over, and watching never changes what it plays. A live source (Spotify Connect, AirPlay Receiver, line-in) and Dolby Atmos passthrough have no such buffer, so there is nothing to draw for those.
 
-What goes out is made for drawing, not for listening: 8 bit mono, never more than 5 seconds before the player plays it.
+What goes out is made for drawing, not for listening: 8 bit mono, about 5 seconds before the player plays it.
 
 ## Parts
 
@@ -32,11 +32,20 @@ The numbers and values of the types are those of the visualizer role of Sendspin
 
 A frame carries the moment its audio is heard, on the server's clock (`time.monotonic()`), so a viewer draws it at that moment whatever the network did.
 
-A tap reads in media time: chunk N of the buffer is second N of a track. The position the queue reports tells at which moment second zero was heard, or would have been, and from that anchor every moment in the track follows, at the speed it is played.
+A tap reads in media time: chunk N of the buffer is second N of a track. The position in the track tells at which moment second zero was heard, or would have been, and from that anchor every moment in the track follows, at the speed it is played.
 
 A radio station has no second zero. A player that asks for a station joins its buffer where it is, and counts its position from there. So for a live stream the position counts from the chunk the last playback reader started at (`AudioBuffer.reader_start`).
 
-The anchor stays as it is while the position is within 3 seconds of it, as players report their position with a jitter of up to a second or more. Another track, a seek, a resume, another speed or a player that joins a station again starts a new timeline: every frame of the one before is dropped, here and by the viewers. How well a frame matches the sound depends on how precisely the player reports its position.
+The position comes from two places. The queue has one right away, but it counts from the moment the player was asked to play, and a player can take seconds before it sounds. The player itself knows better (`reported_position()` of the queue controller), but only tells after a while, and some never do. So a timeline starts from the position of the queue, and moves along when the player turns out to be elsewhere:
+
+- The first report of a player counts in full.
+- A later one moves the timeline only as far as it proves it wrong. A player that counts in whole seconds can be anywhere in the one it reports. And a report that was on its way for a while makes a player look late, so the first quarter of a second of that is ignored.
+
+A timeline that moves keeps its frames: they go out again with their new moments, after a `stream/clear`. It can move up to 3 seconds later. Its frames are that much further ahead then, and what seemed to be heard already is still to come. That is why a tap keeps the last seconds it made, and why it starts reading 3 seconds before the position of the queue when the player did not report one yet.
+
+Another track, a seek of more than 3 seconds, a resume, another speed or a player that joins a station again starts a new timeline: every frame of the one before is dropped, here and by the viewers.
+
+How well a frame matches the sound depends on how precisely the player reports its position. For one that counts in whole seconds it can be off by half a second.
 
 ## Why Frames Are Made Late
 
@@ -73,7 +82,7 @@ From the server:
 | Message | Meaning |
 |---|---|
 | `{"type": "stream/start", "payload": {"visualizer": {"types": [...], "rate_max": 30, "spectrum": {"n_disp_bins": 64, "scale": "mel", "f_min": 40, "f_max": 16000}}}}` | Once, after the sign-in. `types` is what this viewer gets: what it asked for, without what this server can not make. `rate_max` is there with spectrum or loudness, `spectrum` with spectrum. |
-| `{"type": "stream/clear", "payload": {"sample_rate": 44100}}` | A new timeline. Drop every frame received before it. `sample_rate` is that of the waveform from here on. Also sent to a viewer that joins while something plays, before its first frames. |
+| `{"type": "stream/clear", "payload": {"sample_rate": 44100}}` | A new timeline. Drop every frame received before it. `sample_rate` is that of the waveform from here on. Also sent to a viewer that joins while something plays, before its first frames, and when the sound turns out to come earlier or later than the frames said. Those that still count then come again, with their new moments. |
 | `{"type": "stream/end"}` | Nothing plays any more. Drop every frame received before it. |
 | `{"type": "color", "payload": {"primary": [r, g, b], "accent": null, ...}}` | The palette of the artwork, on every change. A field without a color is `null`. The fields: `background_dark`, `background_light`, `primary`, `accent`, `on_dark`, `on_light`. |
 | `{"type": "server/time", "payload": {"client_transmitted": ..., "server_received": ..., "server_transmitted": ...}}` | The answer to `client/time`, with the server's clock in microseconds. |

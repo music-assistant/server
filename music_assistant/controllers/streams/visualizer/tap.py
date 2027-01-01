@@ -8,8 +8,8 @@ nothing about grouping or output protocol - so watching a visualizer never
 interrupts what is playing.
 
 Frames carry a play-at timestamp on the server's clock. The tap anchors the
-track's media timeline to that clock from the queue's reported position, so a
-viewer draws each frame around the time it is audible. How closely that matches
+track's media timeline to that clock from the position the player reports, so a
+viewer draws each frame at the time it is audible. How closely that matches
 depends on how precisely the player reports its position.
 """
 
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
+    from music_assistant.controllers.player_queues.state import ReportedPosition
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.audio_analysis import AudioAnalysisData
@@ -63,13 +64,17 @@ SAMPLE_BYTES = 2
 COLOR_FIELDS = tuple(field.name for field in dataclasses.fields(MediaItemPalette))
 # How far ahead of audible a frame is released; viewers schedule by timestamp.
 LEAD_SECONDS = 5.0
-# Gap between where the anchor says the playhead is and where the queue reports
-# it that means the audio moved (a seek) rather than the player simply reporting
-# its position coarsely. Well above the ~1s quantization of the coarsest
-# reporters (DLNA), whose jitter would otherwise restart the frame flow.
-# Scaled by playback speed where compared: report jitter lives in wall-clock
-# time and inflates by the speed factor on its way into media time.
+# Gap between where the anchor says the playhead is and where the queue says it
+# is that means the audio moved (a seek), which starts a new timeline. Up to this
+# gap it is the time a player took to start, and the timeline moves along with it.
+# Scaled by playback speed where compared: that time lives on the wall clock and
+# inflates by the speed factor on its way into media time.
 RESYNC_THRESHOLD_SECONDS = 3.0
+# How far a timeline can be off before it moves. Nobody sees less than this.
+IN_STEP_SECONDS = 0.1
+# How long a position can take to get to us. A player that seems this far behind
+# the timeline can be right on it.
+REPORT_DELAY_SECONDS = 0.25
 # How long a tap waits for more audio, or for a player to play, before it looks
 # again at what plays and at the frames that are due.
 IDLE_POLL_SECONDS = 0.5
@@ -78,9 +83,12 @@ IDLE_POLL_SECONDS = 0.5
 # have them stops asking.
 BEAT_RETRY_SECONDS = 3.0
 BEAT_RETRY_ATTEMPTS = 30
-# How far behind now the ring keeps released frames. An attaching viewer draws
-# the newest past frame at once, and the rest of the ring is the lead ahead.
-RING_PAST_SECONDS = 1.0
+# How far behind now a viewer still gets frames. It draws the newest past frame at
+# once, and the rest is the lead ahead.
+BACKLOG_PAST_SECONDS = 1.0
+# How far behind now the ring keeps released frames: as far as a timeline can move
+# later, which makes them due again.
+RING_PAST_SECONDS = BACKLOG_PAST_SECONDS + RESYNC_THRESHOLD_SECONDS
 # Memory ceiling on the audio read ahead (~11MB per tap), far beyond any fetch
 # burst; past it the tap stops reading and accepts a hole.
 HELD_SECONDS = 120
@@ -189,6 +197,8 @@ class TrackCursor:
     speed: float = 1.0
     # Of a live stream: its buffer, and the chunk the position of its player counts from.
     live_start: tuple[AudioBuffer, int] | None = None
+    # Whether the anchor is from a position of the player itself, not only of its queue.
+    confirmed: bool = False
     # Made once someone asks for what it computes.
     features: FeatureExtractor | None = None
 
@@ -228,14 +238,14 @@ class Tap:
         """
         self.player_id = player_id
         self.subscribers: list[Subscriber] = []
-        # The beats of the rest of the track, so subscribers that join mid-track
-        # still receive the ones ahead.
+        # All beats of the track. A subscriber that joins mid-track gets the ones that
+        # are still ahead, and so does everyone when the timeline moves.
         self.beats: list[VisualizerFrame] = []
         # Audio read ahead with its chunk number, held as mono 16 bit PCM until
         # within LEAD_SECONDS of audible.
         self.held: deque[tuple[int, bytes]] = deque()
         # Released frames from RING_PAST_SECONDS ago through the release lead,
-        # replayed to a subscriber that joins mid-track.
+        # replayed to a subscriber that joins mid-track and when the timeline moves.
         self.ring: deque[VisualizerFrame] = deque()
         # What started the current timeline, None while nothing plays.
         self.timeline: VisualizerReset | None = None
@@ -250,12 +260,18 @@ class Tap:
 
     def backlog(self) -> list[VisualizerMessage]:
         """Return what a subscriber that joins now has missed and still needs."""
-        now_us = server_now_us()
-        messages: list[VisualizerMessage] = [self.timeline] if self.timeline else []
-        messages += self.ring
-        messages += [beat for beat in self.beats if beat.timestamp_us > now_us]
+        messages = self.scheduled()
         if self.colors is not None:
             messages.append(self.colors)
+        return messages
+
+    def scheduled(self) -> list[VisualizerMessage]:
+        """Return the current timeline with the frames on it that a subscriber can still use."""
+        now_us = server_now_us()
+        oldest_us = now_us - int(BACKLOG_PAST_SECONDS * 1_000_000)
+        messages: list[VisualizerMessage] = [self.timeline] if self.timeline else []
+        messages += [frame for frame in self.ring if frame.timestamp_us >= oldest_us]
+        messages += [beat for beat in self.beats if beat.timestamp_us > now_us]
         return messages
 
     def deliver(self, subscriber: Subscriber, message: VisualizerMessage) -> None:
@@ -275,12 +291,26 @@ class Tap:
         :param frames: The frames, in the order they are heard.
         """
         self.ring.extend(frames)
-        oldest_us = server_now_us() - int(RING_PAST_SECONDS * 1_000_000)
+        now_us = server_now_us()
+        kept_from_us = now_us - int(RING_PAST_SECONDS * 1_000_000)
         # keep the ring to what an attaching viewer can use
-        while self.ring and self.ring[0].timestamp_us < oldest_us:
+        while self.ring and self.ring[0].timestamp_us < kept_from_us:
             self.ring.popleft()
+        usable_from_us = now_us - int(BACKLOG_PAST_SECONDS * 1_000_000)
         for frame in frames:
-            self.fan_out(frame)
+            if frame.timestamp_us >= usable_from_us:
+                self.fan_out(frame)
+
+    def move(self, offset_us: int) -> None:
+        """
+        Hand out again what is scheduled, for a timeline that moved on the clock.
+
+        :param offset_us: How much later everything is heard than it was scheduled for.
+        """
+        self.ring = deque(_moved(frame, offset_us) for frame in self.ring)
+        self.beats = [_moved(beat, offset_us) for beat in self.beats]
+        for message in self.scheduled():
+            self.fan_out(message)
 
     def reset(self, message: VisualizerReset) -> None:
         """Drop everything scheduled from a timeline that no longer applies."""
@@ -319,7 +349,7 @@ class VisualizerSource:
         """
         Watch what a player plays, until the returned function is called.
 
-        The callback runs on the event loop. It gets the frames of the given types at most
+        The callback runs on the event loop. It gets the frames of the given types about
         LEAD_SECONDS before their audio is heard (beats: all that the track still has), and a
         VisualizerReset when those it got no longer apply. When something plays already, it gets
         what is still ahead before this returns. A callback that raises gets nothing more.
@@ -397,7 +427,13 @@ class VisualizerSource:
         queue, item, buffer = source
         self._sync_color(tap)
         cursor = self._align(
-            tap, cursor, item, queue.corrected_elapsed_time, buffer, queue.playback_speed
+            tap,
+            cursor,
+            item,
+            queue.corrected_elapsed_time,
+            buffer,
+            queue.playback_speed,
+            self.mass.player_queues.reported_position(queue.queue_id),
         )
         # the next held second can be due already
         wait = 0 if await self._render_due(tap, cursor) else IDLE_POLL_SECONDS
@@ -450,39 +486,51 @@ class VisualizerSource:
         position: float,
         buffer: AudioBuffer,
         speed: float = 1.0,
+        reported: ReportedPosition | None = None,
     ) -> TrackCursor:
         """
         Return a cursor whose timeline still matches what the player is playing.
 
         A new track, a seek, a resume or a speed change re-anchors the media
         timeline to the server's clock. Falling behind the buffer's retained
-        window does not: the cursor catches up on the same timeline.
+        window does not: the cursor catches up on the same timeline. A player that
+        is a bit off it moves the timeline, with all that is scheduled on it.
 
         :param tap: The tap being fed.
         :param cursor: The cursor in use, if the tap already has one.
         :param item: The queue item now playing.
-        :param position: Position the queue reports for it, in seconds.
+        :param position: Position the queue has for it, in seconds.
         :param buffer: The item's PCM buffer.
         :param speed: Playback speed the queue plays the item at.
+        :param reported: Position the player itself reports for it, if it does.
         """
         oldest = buffer.first_readable_chunk
         sample_rate = visualizer_sample_rate(buffer.pcm_format.sample_rate)
         # Chunk N is second N of an item, except of a live stream. That has no start, so the
         # position of its player counts from where its reader joined the buffer.
         live_start = (buffer, buffer.reader_start) if buffer.is_live_stream else None
-        playhead = position + live_start[1] if live_start else position
+        counted_from = live_start[1] if live_start else 0
+        jump = RESYNC_THRESHOLD_SECONDS * speed
+        if reported is not None and abs(reported.position - position) > jump:
+            # the player still reports from before a seek or a skip
+            reported = None
+        playhead = (position if reported is None else reported.position) + counted_from
         if (
             cursor is not None
             and cursor.item_id == item.queue_item_id
             and cursor.live_start == live_start
             and cursor.sample_rate == sample_rate
             and cursor.speed == speed
-            and abs(cursor.playhead() - playhead) <= RESYNC_THRESHOLD_SECONDS * speed
+            and abs(cursor.playhead() - playhead) <= jump
         ):
             # eviction may have overtaken us; same timeline, so just catch up
             cursor.next_chunk = max(cursor.next_chunk, oldest)
+            self._keep_in_step(tap, cursor, playhead, reported)
             return cursor
-        start_chunk = max(int(max(0.0, playhead)), oldest)
+        # what the queue puts in the past can still be to come: it counts from the moment
+        # the player was asked to play
+        reach = jump if reported is None else 0.0
+        start_chunk = max(int(max(0.0, playhead - reach)), oldest)
         cursor = TrackCursor(
             item_id=item.queue_item_id,
             anchor_us=server_now_us() - int(playhead / speed * 1_000_000),
@@ -490,10 +538,41 @@ class VisualizerSource:
             sample_rate=sample_rate,
             speed=speed,
             live_start=live_start,
+            confirmed=reported is not None,
         )
         tap.reset(VisualizerReset(playing=True, sample_rate=sample_rate))
-        self._schedule_beats(tap, item, cursor.anchor_us, speed)
+        self._schedule_beats(tap, item, cursor)
         return cursor
+
+    def _keep_in_step(
+        self, tap: Tap, cursor: TrackCursor, playhead: float, reported: ReportedPosition | None
+    ) -> None:
+        """
+        Move the timeline of a cursor when the player turns out to be elsewhere on it.
+
+        :param tap: The tap being fed.
+        :param cursor: The cursor in use.
+        :param playhead: Where the player is, in media seconds.
+        :param reported: The position of the player itself that the playhead is from, None when
+            it is only from its queue.
+        """
+        if reported is None and cursor.confirmed:
+            # the queue counts from the moment the player was asked to play, so it knows less
+            return
+        ahead = (cursor.playhead() - playhead) / cursor.speed
+        tolerance = IN_STEP_SECONDS
+        if reported is not None and cursor.confirmed:
+            # from the second report on, only as far as it proves the timeline wrong
+            margin = reported.margin / cursor.speed
+            ahead -= max(-margin, min(margin, ahead))
+            tolerance = REPORT_DELAY_SECONDS
+        cursor.confirmed = reported is not None
+        if -IN_STEP_SECONDS <= ahead <= tolerance:
+            return
+        self.logger.debug("Moving the timeline of %s by %.2f seconds", tap.player_id, ahead)
+        offset_us = round(ahead * 1_000_000)
+        cursor.anchor_us += offset_us
+        tap.move(offset_us)
 
     async def _render_due(self, tap: Tap, cursor: TrackCursor) -> bool:
         """
@@ -568,9 +647,7 @@ class VisualizerSource:
             tap.colors = colors
             tap.fan_out(colors)
 
-    def _schedule_beats(
-        self, tap: Tap, item: QueueItem, anchor_us: int, speed: float = 1.0
-    ) -> None:
+    def _schedule_beats(self, tap: Tap, item: QueueItem, cursor: TrackCursor) -> None:
         """
         (Re)build a tap's beat schedule for a track.
 
@@ -579,21 +656,18 @@ class VisualizerSource:
 
         :param tap: The tap to fan the beats out to.
         :param item: The queue item now playing.
-        :param anchor_us: Clock time of that item's media time zero.
-        :param speed: Playback speed the queue plays the item at.
+        :param cursor: The cursor on the timeline of that item.
         """
         if tap.beats_analysis is not None and tap.beats_analysis[0] == item.queue_item_id:
-            self._fan_out_beats(tap, tap.beats_analysis[1], anchor_us, speed)
+            self._fan_out_beats(tap, tap.beats_analysis[1], cursor)
             return
         tap.beats_task = self.mass.create_task(
-            self._hydrate_beats(tap, item, anchor_us, speed),
+            self._hydrate_beats(tap, item, cursor),
             task_id=f"visualizer_beats_{tap.player_id}",
             abort_existing=True,
         )
 
-    async def _hydrate_beats(
-        self, tap: Tap, item: QueueItem, anchor_us: int, speed: float = 1.0
-    ) -> None:
+    async def _hydrate_beats(self, tap: Tap, item: QueueItem, cursor: TrackCursor) -> None:
         """Wait for a track's beat analysis and schedule the beats that are still ahead."""
         streamdetails = item.streamdetails
         if streamdetails is None:
@@ -616,33 +690,34 @@ class VisualizerSource:
             self.logger.debug("No beat analysis for %s", streamdetails.uri)
             return
         tap.beats_analysis = (item.queue_item_id, analysis)
-        self._fan_out_beats(tap, analysis, anchor_us, speed)
+        self._fan_out_beats(tap, analysis, cursor)
 
-    def _fan_out_beats(
-        self, tap: Tap, analysis: AudioAnalysisData, anchor_us: int, speed: float = 1.0
-    ) -> None:
+    def _fan_out_beats(self, tap: Tap, analysis: AudioAnalysisData, cursor: TrackCursor) -> None:
         """
-        Schedule the analysis beats that are still ahead and fan them out.
+        Schedule the analysis beats and fan out those that are still ahead.
 
         :param tap: The tap to fan the beats out to.
         :param analysis: The beat analysis of the item now playing.
-        :param anchor_us: Clock time of that item's media time zero.
-        :param speed: Playback speed the queue plays the item at.
+        :param cursor: The cursor on the timeline of that item.
         """
         beats = analysis.beats or ()
         downbeats = {float(value) for value in analysis.downbeats or ()}
         now_us = server_now_us()
         scheduled = 0
         for beat in beats:
-            timestamp_us = anchor_us + int(float(beat) / speed * 1_000_000)
-            if timestamp_us <= now_us:
-                continue
+            timestamp_us = cursor.media_to_clock_us(float(beat))
             flags = b"\x01" if float(beat) in downbeats else b"\x00"
             frame = VisualizerFrame(VisualizerType.BEAT, timestamp_us, flags)
             tap.beats.append(frame)
-            tap.fan_out(frame)
-            scheduled += 1
+            if timestamp_us > now_us:
+                tap.fan_out(frame)
+                scheduled += 1
         self.logger.debug("Scheduled %s of %s beat(s)", scheduled, len(beats))
+
+
+def _moved(frame: VisualizerFrame, offset_us: int) -> VisualizerFrame:
+    """Return a frame that is heard a number of microseconds later."""
+    return dataclasses.replace(frame, timestamp_us=frame.timestamp_us + offset_us)
 
 
 def _rate_divider(sample_rate: int) -> int:
