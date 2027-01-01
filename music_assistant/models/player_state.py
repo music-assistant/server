@@ -29,9 +29,11 @@ from music_assistant.constants import (
     ACTIVE_PROTOCOL_FEATURES,
     EXTERNAL_SOURCES,
     FOREIGN_PROTOCOL_FEATURES,
+    MASS_LOGO_ONLINE,
     OUTPUT_PROTOCOL_NATIVE,
     PROTOCOL_FEATURES,
 )
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.util import html_to_markdown
 
 if TYPE_CHECKING:
@@ -352,6 +354,8 @@ class StateEffects:
         which is where its transport commands have to go.
     :param clear_active_output: The active output is no longer the playback path: the
         device follows a native group leader now.
+    :param protocol_can_group_with: Ids of the players the audio protocols can group with,
+        also while an external source plays, which keeps them out of the state.
     """
 
     position_jumped: bool
@@ -362,6 +366,7 @@ class StateEffects:
     fake_pause_ended: bool
     foreign_protocol_id: str | None
     clear_active_output: bool
+    protocol_can_group_with: set[str]
 
 
 def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]:
@@ -393,6 +398,7 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
         playback_state = PlaybackState.PAUSED
     active_source = _active_source(inputs, synced_to, active_group, foreign_app)
     source_list = _source_list(inputs, foreign_app)
+    protocol_can_group_with = _protocol_can_group_with(inputs, synced_to)
     state = PlayerState(
         player_id=inputs.player_id,
         provider=inputs.provider,
@@ -413,7 +419,8 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
         volume_muted=inputs.volume_muted,
         group_members=UniqueList(_group_members(inputs, synced_to)),
         static_group_members=UniqueList(_static_group_members(inputs)),
-        can_group_with=_can_group_with(inputs, synced_to, active_source),
+        can_group_with=_can_group_with(inputs, synced_to, active_source, protocol_can_group_with),
+        grouping_locked=inputs.grouping_locked,
         synced_to=synced_to,
         active_source=active_source,
         active_source_audio=_active_source_audio(inputs, synced_to, active_group),
@@ -501,6 +508,7 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
         fake_pause_ended=inputs.fake_pause_ending and output_state == PlaybackState.PLAYING,
         foreign_protocol_id=foreign_app.protocol_id if foreign_app else None,
         clear_active_output=follows_native_leader,
+        protocol_can_group_with=protocol_can_group_with,
     )
 
 
@@ -614,6 +622,19 @@ def queue_item_media(
     :param item_image_url: Url of the image of the queue item.
     :param media_item_image_url: Url of the image of the media item it holds.
     """
+    media_item = queue_item.media_item
+    if shown_as := get_shown_as(queue_item):
+        return PlayerMedia(
+            uri=queue_item.uri,
+            media_type=queue_item.media_type,
+            title=shown_as,
+            image_url=MASS_LOGO_ONLINE,
+            duration=media_item.duration if media_item else queue_item.duration,
+            source_id=queue.queue_id,
+            queue_item_id=queue_item.queue_item_id,
+            elapsed_time=queue.elapsed_time,
+            elapsed_time_last_updated=queue.elapsed_time_last_updated,
+        )
     if stream_metadata:
         # handle stream metadata (e.g. for radio stream)
         image_url = stream_metadata.image_url or item_image_url
@@ -640,7 +661,7 @@ def queue_item_media(
             elapsed_time=elapsed_time,
             elapsed_time_last_updated=elapsed_time_last_updated,
         )
-    if media_item := queue_item.media_item:
+    if media_item:
         # normal media item
         # we use getattr here to avoid issues with different media item types
         version = getattr(media_item, "version", None)
@@ -1142,7 +1163,10 @@ def _player_ids(inputs: StateInputs, ids: Iterable[str]) -> list[str]:
 
 
 def _can_group_with(
-    inputs: StateInputs, synced_to: str | None, active_source: str | None
+    inputs: StateInputs,
+    synced_to: str | None,
+    active_source: str | None,
+    protocol_can_group_with: set[str],
 ) -> set[str]:
     """
     Return the ids of the players the player can group with.
@@ -1153,28 +1177,6 @@ def _can_group_with(
 
     All protocol IDs are translated to the IDs of the players they are attached to.
     """
-
-    def _should_include_player(player: PeerSnapshot) -> bool:
-        """Check if a player should be included in the can-group-with set."""
-        if not player.available:
-            return False
-        if player.player_id == inputs.player_id:
-            return False  # Don't include self
-        if player.grouping_locked:
-            # The candidate keeps its own group read-only (e.g. an externally-created
-            # mixed group); never offer it as a target, including via an audio protocol
-            # that would otherwise reintroduce it.
-            return False
-        # Don't include (playing) players that have group members (they are group leaders)
-        # Use the normalized members: a solo player that reports itself as its only
-        # member (e.g. a detached Sendspin client) is not a group leader.
-        if (  # noqa: SIM103
-            player.state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-            and player.state.group_members
-        ):
-            return False
-        return True
-
     if synced_to:
         # player is already synced/grouped, cannot group with others
         return set()
@@ -1190,7 +1192,7 @@ def _can_group_with(
         candidate.player_id
         for candidate in _players(inputs, inputs.can_group_with)
         if candidate.type not in (PlayerType.UNKNOWN, PlayerType.SOURCE)
-        and _should_include_player(candidate)
+        and _is_grouping_target(inputs, candidate)
     }
 
     # External source is active - don't include protocol-based grouping
@@ -1201,10 +1203,40 @@ def _can_group_with(
         return result
 
     # Add the options of the audio protocol(s)
-    for candidate in _players(inputs, inputs.protocol_can_group_with):
-        if _should_include_player(candidate):
-            result.add(candidate.player_id)
-    return result
+    return result | protocol_can_group_with
+
+
+def _protocol_can_group_with(inputs: StateInputs, synced_to: str | None) -> set[str]:
+    """Return the ids of players its audio protocols can group with, also on an external source."""
+    if synced_to or inputs.grouping_locked:
+        return set()
+    return {
+        candidate.player_id
+        for candidate in _players(inputs, inputs.protocol_can_group_with)
+        if _is_grouping_target(inputs, candidate)
+    }
+
+
+def _is_grouping_target(inputs: StateInputs, player: PeerSnapshot) -> bool:
+    """Return whether a player can be offered to group with."""
+    if not player.available:
+        return False
+    if player.player_id == inputs.player_id:
+        return False  # Don't include self
+    if player.grouping_locked:
+        # The candidate keeps its own group read-only (e.g. an externally-created
+        # mixed group); never offer it as a target, including via an audio protocol
+        # that would otherwise reintroduce it.
+        return False
+    # Don't include (playing) players that have group members (they are group leaders)
+    # Use the normalized members: a solo player that reports itself as its only
+    # member (e.g. a detached Sendspin client) is not a group leader.
+    if (  # noqa: SIM103
+        player.state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+        and player.state.group_members
+    ):
+        return False
+    return True
 
 
 def _plays_external_source(inputs: StateInputs, active_source: str | None) -> bool:

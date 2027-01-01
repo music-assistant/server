@@ -12,6 +12,7 @@ from pathlib import Path
 from signal import SIGKILL
 from unittest.mock import AsyncMock, MagicMock
 
+import psutil
 import pytest
 
 from music_assistant.helpers import process as process_module
@@ -20,9 +21,11 @@ from music_assistant.helpers.process import (
     check_output,
     collect_child_process_counts,
     get_subprocess_env,
+    lowered_process_priority,
     open_in_thread,
     parse_child_process_name,
 )
+from tests.common import hold_loop_clock
 
 # Comfortably beyond the OS pipe capacity plus asyncio's default high-water mark,
 # so the bytes are guaranteed to still be queued in our own write buffer.
@@ -41,12 +44,11 @@ _NOISY_CHILD = (
     "import sys, time; sys.stdout.write('x' * 300000); sys.stdout.flush(); time.sleep(30)"
 )
 
-# Exits on SIGINT, but only after a pause, so a reader is still blocked on stdout
-# once close() stops waiting for it (the tests shorten that wait to well below the
-# pause), and then writes more than a pipe holds: unless something keeps reading,
-# it blocks on the full pipe instead of exiting. The handler only flags the signal:
-# SIGINT can land while "ready" is still being flushed, and a write from the handler
-# would then fail as reentrant.
+# Exits on SIGINT, but only after a pause, so it is still running when close() starts
+# to wait for its exit, and then writes more than a pipe holds: unless something keeps
+# reading, it blocks on the full pipe instead of exiting. The handler only flags the
+# signal: SIGINT can land while "ready" is still being flushed, and a write from the
+# handler would then fail as reentrant.
 _SLOW_EXIT_LINE = "bye" * 21
 _SLOW_EXIT_LINES = 5000
 _SLOW_EXIT_CHILD = f"""
@@ -624,7 +626,8 @@ async def test_close_leaves_a_live_reader_in_charge_of_stdout(
     SIGINT by itself is then reaped as such rather than SIGKILLed, and the
     reader sees everything it wrote on the way out.
     """
-    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0.2)
+    # close() leaves the pipe to the reader at once
+    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0)
     proc = AsyncProcess(
         [sys.executable, "-c", _SLOW_EXIT_CHILD], stdout=True, stderr=asyncio.subprocess.STDOUT
     )
@@ -632,6 +635,9 @@ async def test_close_leaves_a_live_reader_in_charge_of_stdout(
     lines: list[str] = []
     ready = asyncio.Event()
     reader = asyncio.create_task(_collect_lines(proc.iter_stdout(), lines, ready))
+    # the loop's clock stands still until the reader has read the child out, so close()
+    # never gets to its SIGKILL of a child that is exiting, however slow the machine is
+    hold_loop_clock(monkeypatch, until=reader.done)
     await asyncio.wait_for(ready.wait(), 5)
 
     async with asyncio.timeout(5):
@@ -883,3 +889,44 @@ async def test_open_in_thread_closes_a_descriptor_opened_after_cancellation(
             except OSError:
                 break
             await asyncio.sleep(0.01)
+
+
+_PRINT_NICE = [sys.executable, "-c", "import os; print(os.nice(0))"]
+
+
+async def _nice_of_new_process() -> int:
+    """Return the OS nice value an AsyncProcess started here runs at."""
+    async with AsyncProcess(_PRINT_NICE, stdout=True) as process:
+        return int(await process.read(100))
+
+
+async def test_lowered_process_priority_reaches_only_the_processes_of_the_block() -> None:
+    """A process started in the block runs at a lower priority, one started elsewhere does not."""
+    server_nice = psutil.Process().nice()
+    lowered = asyncio.Event()
+
+    async def _elsewhere() -> int:
+        await lowered.wait()
+        return await _nice_of_new_process()
+
+    elsewhere = asyncio.create_task(_elsewhere())
+    with lowered_process_priority(5):
+        lowered.set()
+        assert await _nice_of_new_process() == server_nice + 5
+        assert await elsewhere == server_nice
+
+    assert await _nice_of_new_process() == server_nice
+
+
+async def test_lowered_process_priority_without_a_nice_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Where the OS has no command to lower a priority, the process starts all the same.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    monkeypatch.setattr(process_module, "_get_nice_path", lambda: None)
+
+    with lowered_process_priority(5):
+        assert await _nice_of_new_process() == psutil.Process().nice()

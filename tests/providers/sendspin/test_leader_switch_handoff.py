@@ -57,6 +57,7 @@ async def test_leader_hands_session_to_first_player_after_a_visualizer(
     players = {"living": leader, "hue": MagicMock(spec=SendspinVisualizerPlayer)}
     players["badkamer"] = badkamer
     leader.provider.get_protocol.side_effect = lambda player_id, *_a, **_kw: players[player_id]
+    leader.provider.layout_owner.side_effect = leader.provider.get_protocol.side_effect
     leader.provider.multi_channel_player_of.return_value = None
 
     await SendspinPlayer.set_members(leader, player_ids_to_remove=["living"])
@@ -122,6 +123,18 @@ async def test_the_new_owner_reports_the_position_in_the_second_item_of_the_sess
     assert member_reports == owner_reported
 
 
+async def test_the_leader_that_hands_its_session_over_shows_none_of_its_items() -> None:
+    """The old leader shows no item of the session, which a queue would take as playing."""
+    leader = _player_reporting_its_position("living")
+    leader._attr_current_media = _media("item-1")
+    member = _player_reporting_its_position("badkamer")
+
+    await SendspinPlaybackSession(leader).transfer_to(member)
+
+    assert member.current_media == _media("item-1")
+    assert leader.current_media is None
+
+
 def _player_reporting_its_position(protocol_id: str) -> MagicMock:
     """Build a player that reports the elapsed time its session writes."""
     player = _player()
@@ -177,6 +190,7 @@ async def _leave_the_group_while_playing(
     leader.api.group.clients = _clients("living", "badkamer")
     players = {"living": leader, "badkamer": member}
     leader.provider.get_protocol.side_effect = lambda player_id, *_a, **_kw: players[player_id]
+    leader.provider.layout_owner.side_effect = leader.provider.get_protocol.side_effect
     leader.provider.multi_channel_player_of.return_value = None
     leader.provider.get_client_session_format = AsyncMock(return_value=None)
     session, push_stream = _session(monkeypatch, leader)

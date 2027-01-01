@@ -24,6 +24,10 @@ CONF_MULTI_BOOK_FOLDER_REPARSE_DONE = "multi_book_folder_reparse_done"
 # the names of their files?
 CONF_FILE_NAME_ORDER_REPARSE_DONE = "file_name_order_reparse_done"
 
+# Hidden conf: Do we still need to read the books again whose library item is also stored for one
+# of their chapter files?
+CONF_MIXED_AUDIOBOOK_REPARSE_DONE = "mixed_audiobook_reparse_done"
+
 # Hidden conf: Do we still need to prune dead mappings/ images of albums and artists?
 CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
 
@@ -120,6 +124,35 @@ CONF_ENTRY_PROPAGATE_GENRES = ConfigEntry(
     category="sync_options",
     depends_on=CONF_CONTENT_TYPE,
     depends_on_value="music",
+)
+
+CONF_ENTRY_RATINGS_AS_LIKES = ConfigEntry(
+    key="ratings_as_likes",
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    required=False,
+    category="sync_options",
+    depends_on=CONF_CONTENT_TYPE,
+    depends_on_value="music",
+)
+# the choices of the two do not overlap, so a rating is never both a like and a dislike
+CONF_ENTRY_LIKE_FROM_RATING = ConfigEntry(
+    key="like_from_rating",
+    type=ConfigEntryType.FLOAT,
+    default_value=4.0,
+    required=False,
+    options=[ConfigValueOption(stars) for stars in (3.0, 3.5, 4.0, 4.5, 5.0)],
+    category="sync_options",
+    depends_on=CONF_ENTRY_RATINGS_AS_LIKES.key,
+)
+CONF_ENTRY_DISLIKE_UP_TO_RATING = ConfigEntry(
+    key="dislike_up_to_rating",
+    type=ConfigEntryType.FLOAT,
+    default_value=1.0,
+    required=False,
+    options=[ConfigValueOption(stars) for stars in (0.5, 1.0, 1.5, 2.0, 2.5)],
+    category="sync_options",
+    depends_on=CONF_ENTRY_RATINGS_AS_LIKES.key,
 )
 
 CONF_ENTRY_REREAD_ALL_FILES = ConfigEntry(
@@ -237,6 +270,8 @@ CACHE_CATEGORY_LYRICS_FILES: Final[int] = 14
 CACHE_CATEGORY_TRACK_IDENTIFICATIONS: Final[int] = 15
 # the identified files without artist the next sync reads again, in one entry
 CACHE_CATEGORY_FILES_TO_NAME: Final[int] = 16
+# the chapter files of an audiobook folder that belong to no book, per folder and signature
+CACHE_CATEGORY_LOOSE_CHAPTERS: Final[int] = 17
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO

@@ -85,7 +85,7 @@ from music_assistant.models.music_provider import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Collection, Iterable, Sequence
 
     from music_assistant_models.media_items import ProviderMapping
 
@@ -1284,8 +1284,9 @@ class MediaResolver:
         Choose the one source an album plays from, with the copy it serves of each track.
 
         Only the sources the playback user may play from count, each with the copies of the
-        listed tracks it can serve. An account of a streaming service also serves the listings
-        of that service's accounts the user may not play from. No source is chosen when
+        listed tracks it can serve; of several copies of a track that is the one that ranks best
+        for the queue. An account of a streaming service also serves the listings of that
+        service's accounts the user may not play from. No source is chosen when
         the source selection settings pick the best copy for every track on its own; a track
         that is not in the library then plays the entry whose copy ranks best among the
         sources.
@@ -1300,6 +1301,7 @@ class MediaResolver:
         # not the queue's user: the queue takes on the playback user once the play is resolved
         user = await self.mass.webserver.auth.get_user(userid) if userid else None
         allowed, preferred, _ = playback_sources_for(self.mass, user)
+        policy = read_stream_source_policy(self.mass, queue_id)
         providers: dict[str, MusicProvider] = {}
         served_by: dict[str, dict[str, tuple[Track, ProviderMapping]]] = {}
         # an account's own listing counts first, then the listings it plays in place of
@@ -1319,6 +1321,7 @@ class MediaResolver:
                 continue
             providers[serving_id] = provider
             own_entries = listing.own_entries.get(instance_id, {})
+            copy_ids = listing.copy_ids.get(instance_id, {})
             served = served_by.setdefault(serving_id, {})
             for track in tracks:
                 uri = cast("str", track.uri)
@@ -1328,7 +1331,12 @@ class MediaResolver:
                 for item in (track, own_entries.get(uri)):
                     if (
                         item is not None
-                        and (copy := self._served_copy(item, provider, item_id)) is not None
+                        and (
+                            copy := self._best_served_copy(
+                                item, provider, copy_ids.get(uri, {item_id}), policy
+                            )
+                        )
+                        is not None
                     ):
                         served[uri] = (item, copy)
                         break
@@ -1343,7 +1351,6 @@ class MediaResolver:
             )
             for instance_id, served in served_by.items()
         ]
-        policy = read_stream_source_policy(self.mass, queue_id)
         source = select_container_source(listed, preferred, policy)
         if source is None:
             return None, self._best_entries(tracks, served_by, providers, preferred, policy)
@@ -1555,6 +1562,34 @@ class MediaResolver:
             if start_item in (track.item_id, track.uri):
                 return tracks[idx:] + (tracks[:idx] if keep_preceding_items else [])
         return []
+
+    @classmethod
+    def _best_served_copy(
+        cls,
+        track: Track,
+        provider: MusicProvider,
+        item_ids: Collection[str],
+        policy: StreamSourcePolicy,
+    ) -> ProviderMapping | None:
+        """
+        Return the mapping that ranks best among the copies a provider instance lists of a track.
+
+        :param track: The track to play.
+        :param provider: The instance to play it from.
+        :param item_ids: The item ids the instance lists the track under.
+        :param policy: The source selection settings to rank under.
+        """
+        ranked = rank_stream_sources(
+            [
+                SourceCandidate(
+                    mapping=copy, provider=provider, is_streaming=provider.is_streaming_provider
+                )
+                for item_id in item_ids
+                if (copy := cls._served_copy(track, provider, item_id)) is not None
+            ],
+            policy=policy,
+        )
+        return ranked[0].mapping if ranked else None
 
     @staticmethod
     def _served_copy(track: Track, provider: MusicProvider, item_id: str) -> ProviderMapping | None:

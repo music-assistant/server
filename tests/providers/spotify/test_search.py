@@ -243,7 +243,7 @@ async def test_search_playlists_keep_throttled_global_pages_past_the_deadline(
 
     async def side_effect(_endpoint: str, **kwargs: Any) -> dict[str, Any]:
         if (result := _respond_global_pages(10, **kwargs)) is None:
-            # the global session serves one request per 2 seconds
+            # the global session holds this page back on its rate limit
             await asyncio.sleep(2)
             return {"playlists": {"items": []}}
         return result

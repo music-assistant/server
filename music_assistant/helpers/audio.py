@@ -9,7 +9,7 @@ import struct
 import urllib.parse
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
 from contextlib import aclosing, suppress
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import (
     ContentType,
@@ -29,10 +29,19 @@ from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
 )
 
-from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
+from .ffmpeg import (
+    DEFAULT_MP3_BIT_RATE,
+    DOLBY_DIGITAL_CODECS,
+    get_ffmpeg_stream,
+    get_fold_scale,
+)
 from .process import communicate
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import numpy as np
+    import numpy.typing as npt
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
@@ -66,6 +75,13 @@ _PCM_SAMPLE_TYPES: Final[dict[ContentType, str]] = {
     ContentType.PCM_S16LE: "<i2",
     ContentType.PCM_S32LE: "<i4",
     ContentType.PCM_F32LE: "<f4",
+}
+# the PCM encodings whose samples can be read, with the value of full scale
+PCM_FULL_SCALE: Final[dict[ContentType, int]] = {
+    ContentType.PCM_S16LE: 1 << 15,
+    ContentType.PCM_S24LE: 1 << 23,
+    ContentType.PCM_S32LE: 1 << 31,
+    ContentType.PCM_F32LE: 1,
 }
 # KSDATAFORMAT_SUBTYPE_PCM
 _WAVE_SUBTYPE_PCM: Final[bytes] = bytes.fromhex("0100000000001000800000aa00389b71")
@@ -260,7 +276,9 @@ def wave_header_size(audio_format: AudioFormat) -> int:
     return WAVE_HEADER_SIZE
 
 
-def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
+def create_streaming_wave_header(
+    audio_format: AudioFormat, data_size: int | None = None, *, zero_wav_data_size: bool = False
+) -> bytes:
     """
     Generate the wave header of a stream.
 
@@ -269,6 +287,7 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
 
     :param audio_format: The PCM format the audio behind the header is in.
     :param data_size: Size of that audio in bytes, or None when it is not known up front.
+    :param zero_wav_data_size: Declare an unknown data size as zero instead of 0xFFFFFFFF.
     """
     channels = audio_format.channels
     sample_rate = audio_format.sample_rate
@@ -276,9 +295,11 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
     header_size = wave_header_size(audio_format)
-    # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
-    # length fields don't cut the stream off.
+    # Default both sizes to 0xFFFFFFFF for streams of unknown length.
+    # Some players require a zero data size to avoid stopping at 2 GiB.
     riff_size = data_chunk_size = 0xFFFFFFFF
+    if data_size is None and zero_wav_data_size:
+        data_chunk_size = 0
     if data_size is not None:
         # a size these fields can not hold leaves them as they are
         riff_size = min(header_size - 8 + data_size, riff_size)
@@ -335,30 +356,17 @@ def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
     content_type = pcm_format.content_type
     if channels not in MULTI_CHANNEL_LAYOUTS:
         raise ValueError(f"No stereo mix for {channels} channels")
-    if content_type == ContentType.PCM_S24LE:
-        packed = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3)
-        # the top byte carries the sign
-        samples = (
-            packed[:, 0].astype(np.int32)
-            | (packed[:, 1].astype(np.int32) << 8)
-            | (packed[:, 2].astype(np.int8).astype(np.int32) << 16)
-        )
-    elif content_type in _PCM_SAMPLE_TYPES:
-        samples = np.frombuffer(pcm, dtype=_PCM_SAMPLE_TYPES[content_type])
-    else:
-        raise ValueError(f"No stereo mix for {content_type.value} audio")
-    frames = samples.reshape(-1, channels).astype(np.float64)
+    frames = _read_pcm_samples(pcm, content_type).reshape(-1, channels).astype(np.float64)
     # both layouts start with FL FR FC LFE, followed by the left and right of the back pair
     # and, in 7.1, of the side pair. The front channel plays at unity, the centre, back and
     # side at -3 dB and the LFE not at all, scaled as a whole so that it never clips
     # (rematrix_maxval=1, see _get_channel_conform_filter)
     minus_3db = 0.5**0.5
-    scale = 1 / (1 + minus_3db * (channels - 2) / 2)
     centre = frames[:, 2]
     mix = np.empty((len(frames), 2))
     mix[:, 0] = frames[:, 0] + minus_3db * (centre + frames[:, 4::2].sum(axis=1))
     mix[:, 1] = frames[:, 1] + minus_3db * (centre + frames[:, 5::2].sum(axis=1))
-    mix *= scale
+    mix *= get_fold_scale(channels, 2)
     if content_type == ContentType.PCM_F32LE:
         return mix.astype("<f4").tobytes()
     mixed = np.rint(mix).astype(np.int32)
@@ -370,6 +378,20 @@ def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
     packed[:, 1] = (flat >> 8) & 0xFF
     packed[:, 2] = (flat >> 16) & 0xFF
     return packed.tobytes()
+
+
+def pcm_to_float(pcm: bytes, content_type: ContentType) -> npt.NDArray[np.float32]:
+    """
+    Return the samples of PCM audio as a writable f32le array, with full scale at 1.
+
+    :param pcm: Interleaved PCM in whole samples.
+    :param content_type: Encoding of that audio, one of PCM_FULL_SCALE.
+    :raises ValueError: For audio in another encoding.
+    """
+    samples: npt.NDArray[np.float32] = _read_pcm_samples(pcm, content_type).astype("<f4")
+    if (full_scale := PCM_FULL_SCALE[content_type]) != 1:
+        samples /= full_scale
+    return samples
 
 
 def parse_extinf_metadata(extinf_line: str) -> dict[str, str]:
@@ -530,6 +552,7 @@ async def audio_source_silence_keepalive(
     pcm_format: AudioFormat,
     silence_chunk_ms: int = 100,
     idle_threshold_s: float = 0.3,
+    on_silence: Callable[[int, int], None] | None = None,
 ) -> AsyncGenerator[bytes]:
     """
     Wrap a live AudioSource PCM stream and emit silence during idle gaps.
@@ -552,6 +575,8 @@ async def audio_source_silence_keepalive(
     :param idle_threshold_s: Seconds without input before silence is inserted.
         The default rides out short event loop stalls without injecting
         silence into a live source.
+    :param on_silence: Called before each silence chunk is emitted, with the number of
+        frames of the inner stream relayed so far and the number of silent frames.
     """
     frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
     bytes_per_second = (
@@ -573,6 +598,10 @@ async def audio_source_silence_keepalive(
     chunk_s = silence_bytes / bytes_per_second
     loop = asyncio.get_running_loop()
     producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
+    relayed_bytes = 0
+    if on_silence is not None:
+        # a provider's bookkeeping must not end the stream for every player
+        on_silence = _log_errors_once(on_silence, "Error handling inserted silence")
     try:
         last_audio = loop.time()
         silence_sent_s = 0.0
@@ -590,6 +619,8 @@ async def audio_source_silence_keepalive(
                 except TimeoutError:
                     # after a loop stall the producer may have queued audio during the timeout
                     if queue.empty():
+                        if on_silence is not None:
+                            on_silence(relayed_bytes // frame_size, silence_bytes // frame_size)
                         yield silence_chunk
                         silence_sent_s += chunk_s
                     continue
@@ -599,6 +630,7 @@ async def audio_source_silence_keepalive(
                 break
             if isinstance(item, Exception):
                 raise item
+            relayed_bytes += len(item)
             yield item
     finally:
         producer_task.cancel()
@@ -764,6 +796,8 @@ def calculate_content_length(
         return int(pcm_size * 0.747)
     if fmt.content_type == ContentType.MP3:
         return int(((DEFAULT_MP3_BIT_RATE * 1000) / 8) * seconds)
+    if dolby_digital := DOLBY_DIGITAL_CODECS.get(fmt.content_type):
+        return int(((dolby_digital.bit_rate * 1000) / 8) * seconds)
     if fmt.content_type == ContentType.OGG:
         return int((320000 / 8) * seconds)
     if fmt.content_type in (ContentType.AAC, ContentType.M4A):
@@ -1127,6 +1161,30 @@ async def _relay_to_queue(
         await queue.put(None)
 
 
+def _read_pcm_samples(pcm: bytes, content_type: ContentType) -> npt.NDArray[Any]:
+    """
+    Return the samples of PCM audio, in the value range of its encoding.
+
+    :param pcm: PCM in whole samples.
+    :param content_type: Encoding of that audio, one of PCM_FULL_SCALE.
+    :raises ValueError: For audio in another encoding.
+    """
+    # numpy is imported here to keep it off the server startup path
+    import numpy as np  # noqa: PLC0415
+
+    if content_type == ContentType.PCM_S24LE:
+        packed = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3)
+        # the top byte carries the sign
+        return (
+            packed[:, 0].astype(np.int32)
+            | (packed[:, 1].astype(np.int32) << 8)
+            | (packed[:, 2].astype(np.int8).astype(np.int32) << 16)
+        )
+    if content_type in _PCM_SAMPLE_TYPES:
+        return np.frombuffer(pcm, dtype=_PCM_SAMPLE_TYPES[content_type])
+    raise ValueError(f"No PCM samples in {content_type.value} audio")
+
+
 async def _whole_pcm_frames(
     chunks: AsyncIterator[bytes], pcm_format: AudioFormat
 ) -> AsyncGenerator[bytes]:
@@ -1157,3 +1215,21 @@ def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
         return float(match.group(1))
     except ValueError:
         return None
+
+
+def _log_errors_once(
+    callback: Callable[[int, int], None], message: str
+) -> Callable[[int, int], None]:
+    """Wrap a callback that runs repeatedly so its errors are logged once, not raised."""
+    failed = False
+
+    def _call(*args: int) -> None:
+        nonlocal failed
+        try:
+            callback(*args)
+        except Exception:
+            if not failed:
+                LOGGER.warning(message, exc_info=True)
+            failed = True
+
+    return _call

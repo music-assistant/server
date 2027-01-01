@@ -12,6 +12,10 @@ from music_assistant_models.errors import ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import MediaItemImage, MediaItemMetadata, UniqueList
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.provider_proxy import (
+    ProxyUnavailableError,
+    wait_for_background_share,
+)
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.throttle_retry import Throttler
 from music_assistant.models.metadata_provider import MetadataProvider
@@ -171,6 +175,7 @@ class FanartTvMetadataProvider(MetadataProvider):
 
     # None here only signals a failed request, so don't cache it
     @use_cache(86400 * 60, cache_none=False)  # Cache for 60 days
+    @wait_for_background_share
     async def _get_data(self, /, endpoint: str, **kwargs: str) -> dict[str, Any] | None:
         """
         Get data from the fanart.tv API.
@@ -189,35 +194,60 @@ class FanartTvMetadataProvider(MetadataProvider):
         }
         if client_key := self.config.get_value(CONF_CLIENT_KEY):
             headers["client-key"] = str(client_key)
+        if self.mass.provider_proxy.active:
+            try:
+                # a lookup the proxy answers does not wait for the throttler; with these
+                # middlewares it never goes to fanart.tv directly
+                async with self.mass.http_session.get(
+                    url,
+                    params=kwargs,
+                    headers=headers,
+                    middlewares=self.mass.provider_proxy.proxy_only_middlewares,
+                ) as response:
+                    return await self._read_data(endpoint, response)
+            except ProxyUnavailableError:
+                # no answer from the proxy now: the request takes its turn like any other
+                pass
         async with (
             self.throttler,
             self.mass.http_session.get(url, params=kwargs, headers=headers) as response,
         ):
-            # an id fanart.tv does not know is answered with an empty object or a 404
-            if response.status == 404:
-                return {}
-            # any other status is no answer about the artwork, so it is retried later
-            if response.status != 200:
-                raise ResourceTemporarilyUnavailable(
-                    f"fanart.tv request failed with status {response.status}"
-                )
-            try:
-                result = await response.json()
-            except (
-                aiohttp.client_exceptions.ContentTypeError,
-                JSONDecodeError,
-            ):
-                self.logger.error("Failed to retrieve %s", endpoint)
-                text_result = await response.text()
-                self.logger.debug(text_result)
-                return None
-            except (
-                aiohttp.client_exceptions.ClientConnectorError,
-                aiohttp.client_exceptions.ServerDisconnectedError,
-            ):
-                self.logger.warning("Failed to retrieve %s", endpoint)
-                return None
-            if "error" in result and "limit" in result["error"]:
-                self.logger.warning(result["error"])
-                raise ResourceTemporarilyUnavailable(result["error"])
-            return cast("dict[str, Any]", result)
+            return await self._read_data(endpoint, response)
+
+    async def _read_data(
+        self, endpoint: str, response: aiohttp.ClientResponse
+    ) -> dict[str, Any] | None:
+        """
+        Read the answer of fanart.tv, as _get_data returns it.
+
+        :param endpoint: API endpoint path of the request.
+        :param response: The answer of fanart.tv.
+        """
+        # an id fanart.tv does not know is answered with an empty object or a 404
+        if response.status == 404:
+            return {}
+        # any other status is no answer about the artwork, so it is retried later
+        if response.status != 200:
+            raise ResourceTemporarilyUnavailable(
+                f"fanart.tv request failed with status {response.status}"
+            )
+        try:
+            result = await response.json()
+        except (
+            aiohttp.client_exceptions.ContentTypeError,
+            JSONDecodeError,
+        ):
+            self.logger.error("Failed to retrieve %s", endpoint)
+            text_result = await response.text()
+            self.logger.debug(text_result)
+            return None
+        except (
+            aiohttp.client_exceptions.ClientConnectorError,
+            aiohttp.client_exceptions.ServerDisconnectedError,
+        ):
+            self.logger.warning("Failed to retrieve %s", endpoint)
+            return None
+        if "error" in result and "limit" in result["error"]:
+            self.logger.warning(result["error"])
+            raise ResourceTemporarilyUnavailable(result["error"])
+        return cast("dict[str, Any]", result)

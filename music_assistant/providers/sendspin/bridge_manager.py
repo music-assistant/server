@@ -10,7 +10,8 @@ player of that protocol.
 A player has one Sendspin output, whichever of its protocols can be bridged. One of
 them carries it: the one with the best bridge priority that holds it (see select_carrier). The
 stored output names its carrier, and a bridge only exists for the carrier, while that
-protocol is attached to its player and the user wants the Sendspin output.
+protocol is attached to its player and the user wants the Sendspin output. A player whose
+device is a Sendspin client itself plays through that client and gets no bridge.
 
 SendspinBridgeManagerBase reconciles that in one place. Providers subclass it and
 only supply policy (does this protocol qualify for a bridge?) and a bridge factory;
@@ -41,6 +42,7 @@ from music_assistant.constants import (
 )
 
 from .constants import (
+    BRIDGE_PREFIX,
     CONF_SENDSPIN_BRIDGE_STATIC_DELAYS,
     CONF_SENDSPIN_CAST_OPT_IN,
     CONF_SENDSPIN_STATIC_DELAY,
@@ -280,7 +282,8 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
 
     Owns the desired-state reconciliation: a bridge exists if and only if its protocol
     carries the Sendspin output of its player and the lifecycle allows it (bridged
-    protocol attached, the Sendspin output wanted, Sendspin provider available).
+    protocol attached, the Sendspin output wanted, no Sendspin client of the device itself
+    on the player, Sendspin provider available).
     Subclasses provide the policy and the bridge factory. Every id is the id of the
     provider's own protocol that is bridged.
     """
@@ -706,6 +709,8 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
         if protocol.player is None:
             # a bridge belongs to the player of the protocol it rides on
             return False
+        if _has_own_sendspin_client(self.mass, protocol.player):
+            return False
         if client_id := self._client_ids.get(protocol.protocol_id):
             carrier_id = self.mass.config.get_protocol_value(client_id, CONF_UNDERLYING_PLAYER_ID)
             if isinstance(carrier_id, str) and carrier_id != protocol.protocol_id:
@@ -825,6 +830,36 @@ def _is_bridge_output(record: Any) -> bool:
         and isinstance(values, dict)
         and isinstance(values.get(CONF_UNDERLYING_PLAYER_ID), str)
     )
+
+
+def _has_own_sendspin_client(mass: MusicAssistant, player: Player) -> bool:
+    """
+    Return whether a player has a Sendspin client that is no bridge: its device is one itself.
+
+    That client is attached to the player, or away while the user has it switched on.
+
+    :param mass: The Music Assistant instance.
+    :param player: The player.
+    """
+    for protocol_id in mass.config.get_protocol_ids_of_player(player.player_id):
+        # a client under the id of a bridge is one the bridge may still claim, such as a Cast
+        # receiver app that connected before it
+        if protocol_id.startswith(BRIDGE_PREFIX):
+            continue
+        record = mass.config.get_protocol_record(protocol_id)
+        if (
+            not isinstance(record, dict)
+            or str(record.get("provider") or "").split("--", maxsplit=1)[0] != "sendspin"
+            or _is_bridge_output(record)
+            or not mass.config.is_protocol_switched_on(protocol_id)
+        ):
+            continue
+        client = mass.players.get_protocol(protocol_id)
+        if client is not None and client.session_only:
+            # connected as a player of its own for now, it is no output of this player
+            continue
+        return True
+    return False
 
 
 def _get_managed_protocols(

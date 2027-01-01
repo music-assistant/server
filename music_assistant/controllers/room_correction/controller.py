@@ -12,7 +12,7 @@ import shutil
 import zipfile
 from collections import defaultdict
 from contextlib import aclosing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     from mashumaro import DataClassDictMixin
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
+    from music_assistant_models.event import MassEvent
 
     from music_assistant.mass import MusicAssistant
 
@@ -219,6 +220,7 @@ class RoomCorrectionController(CoreController):
             self.mass.streams.register_dynamic_route(
                 f"{SIGNAL_ROUTE_PREFIX}/*", self._serve_signal, "*"
             ),
+            self.mass.subscribe(self._on_player_config_updated, EventType.PLAYER_CONFIG_UPDATED),
         ]
 
     async def close(self) -> None:
@@ -311,6 +313,8 @@ class RoomCorrectionController(CoreController):
             or self._owner_id(player_id) != player_id
         ):
             raise api_error(ActionUnavailable, ErrorCode.GROUPED_PLAYER)
+        if (reason := self.unavailable_reason(player_id)) is not None:
+            raise api_error(ActionUnavailable, reason)
         _validate_volume(volume)
         volume = QUIET_START_VOLUME if volume is None else min(volume, TEST_VOLUME_CAP)
         async with self._session_locks[player_id]:
@@ -363,6 +367,8 @@ class RoomCorrectionController(CoreController):
         player_id = profile.player_id
         if self.mass.players.get_player(player_id) is None:
             raise PlayerUnavailableError(f"Player {player_id} is not available")
+        if (reason := self.unavailable_reason(player_id)) is not None:
+            raise api_error(ActionUnavailable, reason)
         room_path = Path(self.profiles.room_path(profile_id))
         room = await asyncio.to_thread(_read_stored, StoredRoom, room_path, self.logger)
         if (
@@ -832,7 +838,7 @@ class RoomCorrectionController(CoreController):
     def get_room_correction(self, player_id: str) -> RoomCorrectionSetting:
         """Return whether a player's room correction plays and the profile it plays."""
         self._check_player_access(player_id)
-        return self._setting(self._owner_id(player_id))
+        return self._reported_setting(self._owner_id(player_id))
 
     @api_command("room_correction/set", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def set_room_correction(
@@ -863,6 +869,23 @@ class RoomCorrectionController(CoreController):
         :param session: The session.
         """
         return self._may_use_player(user, session.player_id)
+
+    def unavailable_reason(self, player_id: str) -> ErrorCode | None:
+        """
+        Return why room correction cannot play on a player as it is set up now, None when it can.
+
+        That is `multi_channel_output` while its own stream plays music in 5.1 or 7.1, whoever
+        it plays with.
+
+        :param player_id: The player.
+        """
+        if (player := self.mass.players.get_player(player_id)) is None:
+            return None
+        protocol = self.mass.players.get_fresh_start_protocol(player)
+        # a stream of more than two channels plays without room correction
+        if protocol is not None and protocol.layout_channel_count() is not None:
+            return ErrorCode.MULTI_CHANNEL_OUTPUT
+        return None
 
     def selected_profile(self, player_id: str) -> StoredProfile | None:
         """Return the profile chosen for the room correction of a player, also while it is off."""
@@ -1296,11 +1319,22 @@ class RoomCorrectionController(CoreController):
         self.mass.config.set(
             self._setting_key(player_id), {"enabled": enabled, "profile_id": profile_id}
         )
-        setting = self._setting(player_id)
+        setting = self._reported_setting(player_id)
         self.mass.signal_event(
             EventType.ROOM_CORRECTION_SETTING_UPDATED, object_id=player_id, data=setting
         )
         return setting
+
+    def _on_player_config_updated(self, event: MassEvent) -> None:
+        """Send the setting of a player whose config was saved, as its output may have changed."""
+        if event.object_id is None:
+            return
+        owner_id = self._owner_id(event.object_id)
+        self.mass.signal_event(
+            EventType.ROOM_CORRECTION_SETTING_UPDATED,
+            object_id=owner_id,
+            data=self._reported_setting(owner_id),
+        )
 
     def _setting(self, owner_id: str) -> RoomCorrectionSetting:
         """Return the stored setting of a player, off when its profile is not stored."""
@@ -1310,6 +1344,12 @@ class RoomCorrectionController(CoreController):
             return RoomCorrectionSetting(player_id=owner_id)
         return RoomCorrectionSetting(
             player_id=owner_id, enabled=stored.get("enabled") is True, profile_id=profile_id
+        )
+
+    def _reported_setting(self, owner_id: str) -> RoomCorrectionSetting:
+        """Return the setting of a player as the clients get it, with why it cannot play."""
+        return replace(
+            self._setting(owner_id), unavailable_reason=self.unavailable_reason(owner_id)
         )
 
     def _get_profile(self, profile_id: str) -> StoredProfile:

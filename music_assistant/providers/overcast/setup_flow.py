@@ -82,6 +82,7 @@ async def run_setup(session: SetupSession) -> None:
                         ConfigValueOption(value=METHOD_QR),
                         ConfigValueOption(value=METHOD_PASSWORD),
                     ],
+                    expanded_options=True,
                 ),
             ],
             step_id="user",

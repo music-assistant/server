@@ -1,6 +1,6 @@
 # Community Catalog Controller
 
-Installs and loads providers that community members build and maintain in their own repositories. The Music Assistant project curates a registry that publishes an index per channel (`nightly`, `beta`, `<major>.<minor>`). A server installs only what the index of its own channel offers, and stops loading whatever the index blocks. The community catalog is off until an admin switches it on; nothing of it runs in safe mode.
+Installs and loads providers that community members build and maintain in their own repositories. The Music Assistant project curates a registry that publishes an index per channel (`nightly`, `beta`, `<major>.<minor>`). A server installs only what the index of its own channel offers, and stops loading whatever the index blocks. The community catalog is off until an admin switches it on, or until the server installs a provider that moved to it (see Moved Providers); nothing of it runs in safe mode.
 
 ## Package Layout
 
@@ -24,8 +24,9 @@ Installs and loads providers that community members build and maintain in their 
   .staging/<domain>/          a download being checked, or the version that becomes live at the next start
   index.json                  kept copy of the last valid index
   state.json                  the ETag and, per domain, the installed version, repository, commit and content hash,
-                              whether that version loaded once, the previous, pending and failed version and a
-                              notice; and the moved providers the server installed by itself
+                              whether that version loaded once, the previous, pending and failed version, a
+                              notice, whether it gets pre-releases and the pre-release that failed; and the
+                              moved providers the server installed by itself
 <cache>/community_deps/       the requirements of all community providers, and requirements.lock
 ```
 
@@ -48,6 +49,8 @@ At start (a background task after the server's own providers, never in safe mode
 7. The requirements of everything that may load, together with those of the providers of the development folder, are resolved in one pass and synced. A provider whose requirements clash is left out and the rest is resolved again.
 8. Each remaining provider is registered and its enabled settings entries load; a version that never loaded here before is judged (see Going Back).
 
+The latest version below is the version on offer to the installed provider: the pre-release while it gets those (see Pre-releases), else the latest version of the index.
+
 `evaluate()` decides in this order: without any kept copy nothing loads; a blocked provider or blocked version does not load, and a blocked version switches to the latest version when the provider is listed and the latest version is not one this server went back from; with only a copy of another channel, a provider loads when its folder is unchanged; a provider that is no longer listed does not load; an installed version that is not listed for this channel, or listed with other content, switches to the latest version when the provider is listed and the latest version is not one this server went back from, and does not load otherwise; a changed folder is installed again; everything else loads, including a withdrawn provider, with an update on offer when the provider is listed and its latest version is another one that this server did not go back from.
 
 After a fetch that changed the index (the daily check or a refresh), `evaluate()` runs again with the folder hashes taken at start. A loaded provider that may no longer load is stopped: its manifest unregistered, its instances unloaded and its modules forgotten. Stopping never touches a provider of the server itself that has the same domain. Its files, state and settings entries stay. A provider that did not load stays so until the next start or until its switch is done. A running version that is no longer listed keeps running until it is switched; it is stopped only when there is nothing to switch to. After every check of the index, changed or not, the switches, and with automatic updates on the updates on offer, are carried out as below, so one that failed before is tried again. A refresh that cannot fetch the index raises after that; the daily check and the start go on with the kept copy and only log it.
@@ -64,17 +67,27 @@ The switch cannot go off while a provider the admin installed is still installed
 
 An update and a switch to the latest version follow one path. The new version is staged, and its requirements are resolved together with those of every loaded community provider; a clash discards the staged version and refuses the change, naming what it clashes with. When the result would replace or remove an installed package that is already imported, the staged version is kept as the pending version and the next start makes it live; the running version keeps running and the list says a restart is needed. Staging another version replaces the pending one; when that fails, no version is pending. Otherwise the change happens live: the requirements are synced, the provider and every loaded community provider that declares `depends_on` it are stopped, the new version is made live (the old one moves to `.previous`), and they are registered and loaded again. Other providers keep running. Every step before the new version is made live leaves the installed version as it was.
 
-The admin can update one provider or all at once, whatever is playing. The list names the version an update installs, also for a provider that does not run. It also links the release page of the latest version, taken from the tag the index lists for it, and carries the release notes of that version while an update to it is on offer. Switches happen by themselves; updates do so only when the admin turns on automatic updates (the hidden `auto_update` setting, which only applies while the catalog is switched on). Such changes happen at start before anything loads, and after every check of the index or when automatic updates are turned on only while no player is playing; otherwise they are tried again every hour until done.
+The admin can update one provider or all at once, whatever is playing. Updating all leaves out a provider that would go back to an older version. The list names the version an update installs, also for a provider that does not run. It also links the release page of the version on offer, taken from the tag the index lists for it, and carries the release notes of that version while an update to it is on offer. Switches happen by themselves; updates do so too, unless the admin turns off automatic updates (the hidden `auto_update` setting, which only applies while the catalog is switched on). Such changes happen at start before anything loads, and after every check of the index or when automatic updates are turned on or the choice for pre-releases changes only while no player is playing; otherwise they are tried again every hour until done.
+
+## Pre-releases
+
+The index can name a pre-release of a provider next to its latest version. The registry reads and checks it like any version, and names one only while it is newer than the latest version. Everything else the index says about a provider, and what an install takes, is of the latest version.
+
+The admin chooses per installed provider whether it gets pre-releases, off by default. The version on offer is then the first of the pre-release and the latest version that is listed, not blocked and not one the server went back from; without pre-releases it is only the latest version. That version is updated to as described above, whichever of the two it is. A pre-release that failed is recorded apart from a latest version that failed, so when both did, neither is tried again by itself. When a newer pre-release fails on a server that runs a pre-release, the latest version is an older one: it is not on offer then, and the running pre-release stays. The list always names the pre-release the catalog has, so the app can offer the choice.
+
+Switched off while a pre-release is installed, the latest version is on offer, a step back the admin takes by updating that provider and automatic updates take by themselves. The pre-release keeps loading while the index lists it. Switched off or on, a pending version that is then not on offer is dropped, so a restart does not install one that is no longer wanted. Removing the provider forgets the choice.
 
 ## Going Back
 
 A version that has not loaded on this server before is judged after it loads, also at start. It is verified as soon as one of its enabled settings entries loads, or, without any enabled entry, when its module imports. When the load fails with an error that is not a `MusicAssistantError` (a bug, rather than a handled condition such as a failed login or an unreachable service; an unexpected error without a message counts as a bug too), or the module does not import, the server goes back: it stops the provider and its dependents, puts the previous version back, records the failed version, syncs the requirements of the previous version and loads it when `evaluate()` lets it. When those requirements would change an imported package, the provider stays stopped until a restart finishes going back. A first install has nothing to go back to; its settings entry shows the load error as for any provider. A handled error never goes back.
 
-At a start where the requirements could not be installed, a version that fails may only miss them: the server goes back, but does not record the version as failed, so it is offered again. A recorded failed version is not switched to, offered or updated to automatically, and the list shows it. The admin can still install it by updating that one provider; making it live drops the record, which is set again when it fails again.
+At a start where the requirements could not be installed, a version that fails may only miss them: the server goes back, but does not record the version as failed, so it is offered again. A recorded failed version is not switched to, offered or updated to automatically, and the list shows it. The admin can still install it by updating that one provider while no other version is on offer; making it live drops the record, which is set again when it fails again.
 
 ## Moved Providers
 
 A provider that moves from the server to the community catalog is listed in `MOVED_PROVIDER_DOMAINS`. It waits while it has a settings entry, is not installed, the server has no provider of its own by that name and the server did not install it by itself before. While one waits the index is needed, also with the switch off, and its settings entries carry a reason of their own. At start, before the installed providers are gated, and at every check of the index (the daily check or a refresh), the server installs it the way an admin's install does, without the switch. When the catalog does not offer it or the install fails, a warning is logged, its settings entries say why, and it keeps waiting.
+
+A server that runs such a provider also gets the community catalog switched on, so the provider gets its updates like anything else from it. This happens only while the admin never saved the switch: a server where it was switched off stays that way.
 
 The state records the move, so a provider the admin removes afterwards is never installed by itself again. The installed provider carries the notice `moved` in the list until the admin dismisses it; otherwise it is an ordinary installed community provider.
 

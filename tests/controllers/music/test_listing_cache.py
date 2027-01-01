@@ -12,6 +12,7 @@ from music_assistant_models.enums import ListingType, MediaType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import (
+    Album,
     ItemMapping,
     Playlist,
     PodcastEpisode,
@@ -22,7 +23,10 @@ from music_assistant_models.media_items import (
 from music_assistant.controllers.music.listing_cache import (
     Listing,
     cached_listing,
+    extend_listing,
+    invalidate_all_listings,
     invalidate_listings,
+    kept_listing,
 )
 from music_assistant.mass import MusicAssistant
 
@@ -297,6 +301,68 @@ async def test_an_assembly_overtaken_by_an_invalidation_is_not_kept(mass: MusicA
     assert [track.item_id for track in await in_flight] == ["before"]
     await _album_tracks(mass, uri, assemble)
     assert assemble.await_count == 2
+
+
+async def test_all_listings_are_dropped_whatever_their_container(mass: MusicAssistant) -> None:
+    """The listings of every source go, like the versions of an album of another provider."""
+    assemble = AsyncMock(return_value=Listing([create_album("tidal_1", "edition")]))
+    listings = [
+        (ListingType.ARTIST_ALBUMS, create_uri(MediaType.ARTIST, "tidal_1", "listed")),
+        (ListingType.ARTIST_ALBUMS, create_uri(MediaType.ARTIST, "library", "9001")),
+        (ListingType.VERSIONS, create_uri(MediaType.ALBUM, "qobuz_1", "listed")),
+    ]
+    for listing, uri in listings:
+        await cached_listing(mass, listing, uri, assemble, item_type=Album)
+        assert await kept_listing(mass, listing, uri, item_type=Album) is not None
+
+    await invalidate_all_listings(mass)
+
+    kept = [
+        (listing, uri)
+        for listing, uri in listings
+        if await kept_listing(mass, listing, uri, item_type=Album) is not None
+    ]
+    assert kept == []
+
+
+@pytest.mark.parametrize("provider", ["tidal_1", "library", "qobuz_1"])
+async def test_an_assembly_overtaken_by_the_drop_of_all_listings_is_not_kept(
+    mass: MusicAssistant, provider: str
+) -> None:
+    """The versions found while all listings are dropped are served but not kept."""
+    uri = create_uri(MediaType.ALBUM, provider, "9002")
+
+    async def _assemble() -> Listing[Album]:
+        await invalidate_all_listings(mass)
+        return Listing([create_album("tidal_1", "before")])
+
+    versions = await cached_listing(mass, ListingType.VERSIONS, uri, _assemble, item_type=Album)
+
+    assert [album.item_id for album in versions] == ["before"]
+    assert await kept_listing(mass, ListingType.VERSIONS, uri, item_type=Album) is None
+
+
+@pytest.mark.parametrize("provider", ["tidal_1", "library", "qobuz_1"])
+async def test_an_extension_overtaken_by_the_drop_of_all_listings_is_not_kept(
+    mass: MusicAssistant, provider: str
+) -> None:
+    """A next page fetched while all listings are dropped is served but not kept."""
+    uri = create_uri(MediaType.ARTIST, provider, "9003")
+    first_page = Listing([create_album("tidal_1", "first")], next_page="2")
+    await cached_listing(
+        mass, ListingType.ARTIST_ALBUMS, uri, AsyncMock(return_value=first_page), item_type=Album
+    )
+
+    async def _fetch_next(_next_page: str) -> Listing[Album]:
+        await invalidate_all_listings(mass)
+        return Listing([create_album("tidal_1", "second")])
+
+    extended = await extend_listing(
+        mass, ListingType.ARTIST_ALBUMS, uri, _fetch_next, item_type=Album, loaded=1
+    )
+
+    assert [album.item_id for album in extended or ()] == ["first", "second"]
+    assert await kept_listing(mass, ListingType.ARTIST_ALBUMS, uri, item_type=Album) is None
 
 
 async def test_an_invalidation_during_the_write_wins(mass: MusicAssistant) -> None:

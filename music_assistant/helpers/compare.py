@@ -61,6 +61,7 @@ _IGNORE_VERSION_PATTERNS = tuple(
 # so they must never be treated as an ambiguous/mergeable edition difference
 _RECORDING_CONFLICT_VERSION_TOKENS = {
     "acoustic",
+    "atmos",
     "cover",
     "demo",
     "instrumental",
@@ -1187,6 +1188,17 @@ def compare_explicit(base: MediaItemMetadata, compare: MediaItemMetadata) -> boo
         # only strict compare them if both have the info set
         return base.explicit == compare.explicit
     return None
+
+
+def is_explicit_album(album: Album, tracks: Iterable[Track] = ()) -> bool:
+    """
+    Return whether an album is known to be explicit, by its own flag or by one of its tracks.
+
+    :param album: The album.
+    :param tracks: The tracks of the album, as far as they are at hand.
+    """
+    # not every music service flags the album itself, so its flag alone never rules it out
+    return bool(album.metadata.explicit) or any(track.metadata.explicit for track in tracks)
 
 
 @lru_cache(maxsize=1024)

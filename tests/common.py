@@ -34,6 +34,7 @@ from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
+from music_assistant.controllers.ai import AIController
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
@@ -412,6 +413,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players._players = {}
     players._protocols = {}
     players._legacy_ids = {}
+    players._playback_quirks_overrides = {}
     for lookup in (
         "get_player",
         "resolve_player_id",
@@ -425,6 +427,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "get_audio_source_shown_owner",
         "get_audio_source_name",
         "may_use_audio_source",
+        "get_playback_quirks_override",
     ):
         setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
     players.audio_sources.get = MagicMock(return_value=None)
@@ -678,6 +681,21 @@ def hold_loop_clock(monkeypatch: pytest.MonkeyPatch, until: Callable[[], bool]) 
         return held_at if held_for is None else real_time() - held_for
 
     monkeypatch.setattr(loop, "time", _time)
+
+
+def use_ai_controller(mass: Any) -> AIController:
+    """
+    Give a mocked server a real AI controller, so text engine calls reach the engine of the test.
+
+    :param mass: The mocked server.
+    """
+    # the controller reads its log level from the config when it is created
+    config = MagicMock()
+    config.get_raw_core_config_value.return_value = "GLOBAL"
+    controller = AIController(MagicMock(config=config))
+    controller.mass = mass
+    mass.ai = controller
+    return controller
 
 
 @contextlib.contextmanager

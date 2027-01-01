@@ -96,6 +96,7 @@ async def run_setup(session: SetupSession) -> None:
                             ConfigValueOption(value=AUTH_METHOD_API_KEY),
                             ConfigValueOption(value=AUTH_METHOD_PASSWORD),
                         ],
+                        expanded_options=True,
                     )
                 ],
                 step_id="auth_method",

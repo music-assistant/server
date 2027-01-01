@@ -153,8 +153,14 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
             filter_params: list[str] | None = None,
             exact_seek: bool = False,
             gain_stage: object = None,
+            channel_conform: bool = True,
+            lead_in: object = None,
+            start_on_lead_in: bool = True,
+            filter_gain: float = 0.0,
+            playing: object = None,
         ) -> AsyncGenerator[bytes]:
-            del output_format, seek_position_ms, exact_seek, gain_stage
+            del output_format, seek_position_ms, exact_seek, gain_stage, channel_conform
+            del lead_in, start_on_lead_in, filter_gain, playing
             test_harness.filter_params = filter_params or []
             empty: tuple[bytes, ...] = ()
             for chunk in empty:

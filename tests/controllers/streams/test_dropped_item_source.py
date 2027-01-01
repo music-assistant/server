@@ -113,7 +113,7 @@ class _Harness:
 
         player = MagicMock()
         player.stop_called = False
-        player.requires_content_length = False
+        player.playback_quirks = set()
 
         self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
         self.ctrl.logger = Mock()

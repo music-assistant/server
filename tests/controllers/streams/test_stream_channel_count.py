@@ -21,7 +21,7 @@ from music_assistant_models.enums import (
     StreamType,
     VolumeNormalizationMode,
 )
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, UniqueList
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
@@ -33,8 +33,10 @@ from music_assistant.constants import (
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.passthrough import PassthroughFiles
+from music_assistant.controllers.streams.stream_sources import read_stream_source_policy
 from music_assistant.helpers.audio import two_channel_output_mode
-from music_assistant.models.player_protocol import PlayableFormat
+from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 from tests.controllers.streams.route_rig import real_streams_controller
 from tests.controllers.streams.test_audio_buffer import (
@@ -113,6 +115,7 @@ class _Rig:
             )
         self.audio: Any = object.__new__(StreamsAudio)
         self.audio.mass = self.mass
+        self.audio.passthrough_files = PassthroughFiles(self.audio)
         self.mass.streams = real_streams_controller(self.mass, self.audio, {})
         self._providers: dict[str, MockProvider] = {}
 
@@ -126,6 +129,7 @@ class _Rig:
         player: Player | None = None,
         role: ProtocolRole = ProtocolRole.NATIVE,
         player_type: PlayerType = PlayerType.PLAYER,
+        protocol_class: type[_Protocol] = _Protocol,
     ) -> _Protocol:
         """
         Attach a protocol that plays the given formats.
@@ -137,6 +141,7 @@ class _Rig:
         :param player: The player to attach it to, a new one by default.
         :param role: The role it attaches in.
         :param player_type: The type of player it reports.
+        :param protocol_class: The class of the protocol.
         """
         provider = self._providers.setdefault(domain, MockProvider(domain, domain, self.mass))
         _, protocol = attach_mock(
@@ -145,9 +150,9 @@ class _Rig:
             role=role,
             player=player,
             player_type=player_type,
-            protocol_class=_Protocol,
+            protocol_class=protocol_class,
         )
-        assert isinstance(protocol, _Protocol)
+        assert isinstance(protocol, protocol_class)
         protocol.formats = formats
         protocol._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
         if output_channels is not None:
@@ -216,14 +221,52 @@ def test_the_stream_follows_the_setting_and_the_formats_of_its_codec(
     assert rig.audio.stream_channel_count(player, codec) == expected
 
 
-def test_a_protocol_that_syncs_players_gets_stereo(rig: _Rig) -> None:
-    """A protocol that syncs other players itself plays stereo, alone as well."""
-    player = rig.protocol("player", WIDE, "5.1")
-    assert rig.audio.stream_channel_count(player, ContentType.FLAC) == 6
+@pytest.mark.parametrize(
+    ("output_channels", "formats", "expected"),
+    [
+        ("5.1", WIDE, 6),
+        ("7.1", WIDE, 8),
+        ("stereo", WIDE, None),
+        # music goes out in WAV by default, which lists no 5.1 here
+        (
+            "5.1",
+            [
+                PlayableFormat(ContentType.FLAC, RATES, (16, 24), channels=(2, 6, 8)),
+                PlayableFormat(ContentType.WAV, RATES, (16, 24)),
+            ],
+            None,
+        ),
+        ("5.1", STEREO, None),
+    ],
+)
+def test_a_protocol_plays_music_in_the_layout_of_its_setting_whoever_it_plays_with(
+    rig: _Rig, output_channels: str, formats: list[PlayableFormat], expected: int | None
+) -> None:
+    """A protocol's layout follows its setting and the codec music goes out in, not its members."""
+    protocol = rig.protocol("player", formats, output_channels)
+    assert protocol.player is not None
+    protocol.player._state = replace(
+        protocol.player._state, group_members=UniqueList(["player", "member"])
+    )
 
-    player.supported_features.add(PlayerFeature.SET_MEMBERS)
+    assert protocol.layout_channel_count() == expected
 
-    assert rig.audio.stream_channel_count(player, ContentType.FLAC) == 2
+
+def test_a_protocol_that_can_sync_players_gets_stereo_only_while_it_leads(rig: _Rig) -> None:
+    """A protocol that syncs other players itself plays 5.1 alone, and stereo with members."""
+    protocol = rig.protocol("player", WIDE, "5.1")
+    protocol.supported_features.add(PlayerFeature.SET_MEMBERS)
+    assert protocol.player is not None
+    assert rig.audio.stream_channel_count(protocol, ContentType.FLAC) == 6
+
+    alone = protocol.player._state
+    protocol.player._state = replace(alone, group_members=UniqueList(["player", "member"]))
+
+    assert rig.audio.stream_channel_count(protocol, ContentType.FLAC) == 2
+
+    protocol.player._state = alone
+
+    assert rig.audio.stream_channel_count(protocol, ContentType.FLAC) == 6
 
 
 def test_a_group_gets_stereo(rig: _Rig) -> None:
@@ -388,6 +431,93 @@ def test_an_item_of_a_queue_without_a_player_plays_in_stereo(rig: _Rig) -> None:
     item.queue_id = "mq_unknown"
 
     assert rig.audio.queue_item_channel_count(item) == 2
+
+
+# -- the most channels a track can play in, without a queue item --
+
+# music in stereo, 5.1 in Dolby Digital Plus only, handed over as HLS
+SOUNDBAR = [
+    *STEREO,
+    PlayableFormat(ContentType.EAC3, (48000,), (16,), (Delivery.HLS,), channels=(2, 6)),
+]
+# the same, with no way to hand over an item in that codec with its length
+SOUNDBAR_STREAM_ONLY = [
+    *STEREO,
+    PlayableFormat(ContentType.EAC3, (48000,), (16,), (Delivery.STREAM,), channels=(2, 6)),
+]
+
+
+@pytest.mark.parametrize(
+    ("formats", "output_channels", "method", "expected"),
+    [
+        (WIDE, "5.1", PlaybackMethod.TRACK_BY_TRACK, 6),
+        (WIDE, "7.1", PlaybackMethod.CONTINUOUS, 8),
+        (WIDE, "stereo", PlaybackMethod.TRACK_BY_TRACK, 2),
+        (STEREO, "5.1", PlaybackMethod.TRACK_BY_TRACK, 2),
+        (SOUNDBAR, "5.1", PlaybackMethod.TRACK_BY_TRACK, 6),
+        (SOUNDBAR, "stereo", PlaybackMethod.TRACK_BY_TRACK, 2),
+        (SOUNDBAR, "5.1", PlaybackMethod.CONTINUOUS, 2),
+        (SOUNDBAR_STREAM_ONLY, "5.1", PlaybackMethod.TRACK_BY_TRACK, 2),
+    ],
+    ids=[
+        "5.1",
+        "7.1 in one stream",
+        "set to stereo",
+        "no format with the layout",
+        "5.1 in another codec",
+        "5.1 in another codec, set to stereo",
+        "5.1 in another codec, which one stream for the queue never takes",
+        "5.1 in another codec that only goes out as a stream",
+    ],
+)
+def test_the_sources_of_a_queue_are_ranked_for_what_its_player_plays(
+    rig: _Rig,
+    formats: list[PlayableFormat],
+    output_channels: str,
+    method: PlaybackMethod,
+    expected: int,
+) -> None:
+    """A queue ranks for surround when a track can play on its player in more than two channels."""
+    player = rig.protocol("player", formats, output_channels)
+    player.method = method
+
+    _assert_queue_plays(rig, _queue_id(rig, player), expected)
+
+
+@pytest.mark.parametrize("formats", [WIDE, SOUNDBAR], ids=["wide", "soundbar"])
+def test_the_sources_of_a_queue_are_ranked_for_stereo_on_a_group(
+    rig: _Rig, formats: list[PlayableFormat]
+) -> None:
+    """A group player, and a player that leads others, rank for the stereo stream they get."""
+    group = rig.protocol("group", formats, "5.1", player_type=PlayerType.GROUP)
+    leader = rig.protocol("leader", formats, "5.1", domain="other")
+    assert leader.player is not None
+    _assert_queue_plays(rig, _queue_id(rig, leader), 6)
+
+    leader.player._state = replace(
+        leader.player._state, group_members=UniqueList(["leader", "member"])
+    )
+
+    _assert_queue_plays(rig, _queue_id(rig, leader), 2)
+    _assert_queue_plays(rig, _queue_id(rig, group), 2)
+
+
+def test_the_sources_of_a_queue_without_a_player_are_ranked_for_stereo(rig: _Rig) -> None:
+    """A queue whose player is gone ranks for stereo."""
+    _assert_queue_plays(rig, "mq_unknown", 2)
+
+
+def _queue_id(rig: _Rig, protocol: MockProtocol) -> str:
+    """Return the id of the queue of a protocol's player."""
+    assert protocol.player is not None
+    return str(rig.mass.player_queues.queue_id_for(protocol.player.player_id))
+
+
+def _assert_queue_plays(rig: _Rig, queue_id: str, channels: int) -> None:
+    """Assert the most channels a queue plays a track in, and the ranking that follows."""
+    rig.mass.streams.get_config_value = MagicMock(return_value="")
+    assert rig.audio.queue_channel_count(queue_id) == channels
+    assert read_stream_source_policy(rig.mass, queue_id).surround is (channels > 2)
 
 
 # -- the formats that follow --

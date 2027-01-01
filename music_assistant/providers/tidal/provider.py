@@ -25,6 +25,8 @@ from music_assistant_models.media_items import (
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import forget_cached, use_cache
+from music_assistant.controllers.music.constants import CACHE_CATEGORY_SEARCH_RESULTS
+from music_assistant.controllers.music.listing_cache import invalidate_all_listings
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
@@ -34,6 +36,8 @@ from .constants import (
     CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
     CACHE_CATEGORY_ISRC_MAP,
     CONF_AUTH_TOKEN,
+    CONF_DOLBY_ATMOS,
+    CONF_DOLBY_ATMOS_APPLIED,
     CONF_EXPIRY_TIME,
     CONF_QUALITY,
     CONF_REFRESH_TOKEN,
@@ -88,6 +92,9 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
 
     # Tidal playlists reject adding a track that is already in the playlist
     playlist_duplicates_supported = False
+    # whether the Dolby Atmos editions are listed and played as such; fixed for as long as the
+    # provider runs, so all it stores is made with the same setting
+    dolby_atmos_enabled: bool = False
 
     def __init__(self, mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig):
         """Initialize Tidal provider."""
@@ -111,6 +118,11 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         return True
 
     @property
+    def library_tracks_are_likes(self) -> bool:
+        """Return True: the library tracks of a Tidal account are its favorite tracks."""
+        return True
+
+    @property
     def account_id(self) -> str | None:
         """Return the Tidal user id of the logged-in account."""
         return str(self.auth.user_id) if self.auth.user_id else None
@@ -124,8 +136,8 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         """
         Return the configuration (options) entries for the Tidal provider.
 
-        Authentication runs in the interactive setup flow (see ``setup_flow.py``); the only
-        genuine option configured here is the preferred streaming quality.
+        Authentication runs in the interactive setup flow (see ``setup_flow.py``); the
+        options configured here are the preferred streaming quality and Dolby Atmos.
         """
         return (
             CONF_ENTRY_UNOFFICIAL_PROVIDER,
@@ -138,6 +150,11 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
                     ConfigValueOption("HI_RES_LOSSLESS"),
                 ],
                 default_value="HI_RES_LOSSLESS",
+            ),
+            ConfigEntry(
+                key=CONF_DOLBY_ATMOS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
             ),
         )
 
@@ -172,6 +189,7 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         user_info = await self.api.get("sessions")
         logged_in_user = await self.get_user(str(user_info.get("userId")))
         await self.auth.update_user_info(logged_in_user, str(user_info.get("sessionId")))
+        await self._apply_dolby_atmos_setting()
 
     async def get_user(self, prov_user_id: str) -> dict[str, Any]:
         """Get user information."""
@@ -240,7 +258,7 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
-        """Get a list of all tracks for the given artist."""
+        """Get a list of tracks for the given artist."""
         return await self.media.get_artist_tracks(prov_artist_id)
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
@@ -314,6 +332,17 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         """Retrieve all library playlists from the provider."""
         async for item in self.library.get_playlists():
             yield item
+
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the library artists, albums or tracks change.
+
+        :param media_type: The media type of the library listing.
+        """
+        if media_type == MediaType.PLAYLIST:
+            # the tracks of a playlist change while the listing stays the same
+            return None
+        return await self.library.get_sync_marker(media_type)
 
     async def library_add(self, item: MediaItemType) -> bool:
         """Add item to library."""
@@ -472,6 +501,16 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
             persistent=True,
             expiration=TRACK_REDIRECT_EXPIRATION,
         )
+        if self._stale_mapping_in_library(lib_track, item_id):
+            # the user collection keeps storing the track under the stale id
+            await self.mass.cache.set(
+                key=live_id,
+                data=item_id,
+                provider=self.instance_id,
+                category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+                persistent=True,
+                expiration=TRACK_REDIRECT_EXPIRATION,
+            )
 
         self.mass.create_task(
             self._heal_track_mapping(lib_track.item_id, item_id, live_id),
@@ -513,6 +552,32 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         """Fetch and parse the full recommendations payload (folders WITH items)."""
         return await self.recommendations_manager.get_recommendations()
 
+    async def _apply_dolby_atmos_setting(self) -> None:
+        """Take over the Dolby Atmos setting, dropping what was cached or supplied with another."""
+        self.dolby_atmos_enabled = bool(self.config.get_value(CONF_DOLBY_ATMOS))
+        if self.get_setup_value(CONF_DOLBY_ATMOS_APPLIED, False) == self.dolby_atmos_enabled:
+            return
+        applied: bool | None = self.dolby_atmos_enabled
+        try:
+            await self.mass.cache.delete(None, category=0, provider=self.instance_id)
+            for provider in (self.instance_id, self.mass.music.domain):
+                await self.mass.cache.delete(
+                    None, category=CACHE_CATEGORY_SEARCH_RESULTS, provider=provider
+                )
+            await invalidate_all_listings(self.mass)
+            # the gain supplied under an Atmos edition's id can be that of its stereo version
+            await self.mass.streams.audio_analysis.delete_supplied_loudness(self.domain)
+        except Exception as err:  # noqa: BLE001 - a failed clean-up does not stop the start
+            self.logger.warning(
+                "Could not drop the cached items and supplied loudness of the previous "
+                "Dolby Atmos setting, trying again at the next start: %s",
+                err,
+            )
+            # what is stored now can be made with either setting, so the next start cleans up
+            # whatever the setting is by then
+            applied = None
+        self._update_setup_data(CONF_DOLBY_ATMOS_APPLIED, applied)
+
     def _update_auth_config(self, auth_info: dict[str, Any]) -> None:
         """Update the persisted auth setup data with new (rotated) auth info."""
         self._update_setup_data(CONF_AUTH_TOKEN, auth_info["access_token"])
@@ -536,6 +601,12 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
                 return
 
             await self.mass.music.tracks.add_provider_mappings(db_item_id, [new_mapping])
+            # read after the add: a membership a running sync just took away stays away
+            lib_track = await self.mass.music.tracks.get_library_item(db_item_id)
+            if self._stale_mapping_in_library(lib_track, stale_id):
+                await self.mass.music.tracks.update_provider_mapping(
+                    db_item_id, self.instance_id, new_mapping.item_id, in_library=True
+                )
             await self.mass.music.tracks.remove_provider_mapping(
                 db_item_id, self.instance_id, stale_id
             )
@@ -547,3 +618,10 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
                 live_id,
                 err,
             )
+
+    def _stale_mapping_in_library(self, lib_track: Track, stale_id: str) -> bool:
+        """Return whether a library track is in the user's library through a stale Tidal id."""
+        return any(
+            m.in_library and m.provider_instance == self.instance_id and m.item_id == stale_id
+            for m in lib_track.provider_mappings
+        )

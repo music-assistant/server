@@ -14,10 +14,13 @@ from music_assistant.models.setup_flow import SetupFlowError
 from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_CONTENT_TYPE,
     CONF_ENTRY_PATH,
+    CONF_ENTRY_RATINGS_AS_LIKES,
     DEFAULT_MEDIA_FOLDER,
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ConfigValueType
+
     from music_assistant.models.setup_flow import SetupSession
 
 # the setup asks for the content type as a question with a button per type, and starts on
@@ -29,6 +32,12 @@ _CONTENT_TYPE_ENTRY = replace(
     default_value=None,
     value=CONF_ENTRY_CONTENT_TYPE.default_value,
     expanded_options=True,
+)
+# one of the settings, offered here too so the first sync already brings the likes in
+_RATINGS_AS_LIKES_ENTRY = replace(
+    CONF_ENTRY_RATINGS_AS_LIKES,
+    translation_key="setup_ratings_as_likes",
+    category="generic",
 )
 _OVERLAP_WARNING = ConfigEntry(key="overlap_warning", type=ConfigEntryType.ALERT, required=False)
 _OVERLAP_CHOICE = ConfigEntry(
@@ -45,7 +54,8 @@ async def run_setup(session: SetupSession) -> None:
 
     A new folder must be an existing folder in an available storage location the caller may
     use, and the user confirms it when other music sources read its files too; on reconfigure
-    an unchanged folder is accepted without these checks.
+    an unchanged folder is accepted without these checks. A new music source can also start with
+    the ratings in its files used as likes and dislikes.
 
     :param session: The setup session driving the flow.
     """
@@ -55,14 +65,20 @@ async def run_setup(session: SetupSession) -> None:
         if session.mass.storage.can_hold_music_source(DEFAULT_MEDIA_FOLDER, manages_all_sources)
         else None
     )
-    entries = (_CONTENT_TYPE_ENTRY, replace(CONF_ENTRY_PATH, default_value=default_folder))
+    entries = [_CONTENT_TYPE_ENTRY, replace(CONF_ENTRY_PATH, default_value=default_folder)]
+    if session.context.kind == "setup":
+        entries.append(_RATINGS_AS_LIKES_ENTRY)
     errors: dict[str, str | SetupFlowError] | None = None
     setup_data = dict(session.context.setup_data)
+    options: dict[str, ConfigValueType] = {}
     while True:
         form_entries = [
-            replace(entry, value=setup_data.get(entry.key, entry.value)) for entry in entries
+            replace(entry, value={**setup_data, **options}.get(entry.key, entry.value))
+            for entry in entries
         ]
         submitted = await session.form(form_entries, step_id="user", errors=errors, last_step=True)
+        if _RATINGS_AS_LIKES_ENTRY.key in submitted:
+            options[_RATINGS_AS_LIKES_ENTRY.key] = submitted.pop(_RATINGS_AS_LIKES_ENTRY.key)
         setup_data.update(submitted)
         path = str(setup_data[CONF_ENTRY_PATH.key])
         if not path.strip():
@@ -80,7 +96,8 @@ async def run_setup(session: SetupSession) -> None:
                 errors = None
                 continue
         try:
-            await session.finish(setup_data)
+            is_music = setup_data[CONF_ENTRY_CONTENT_TYPE.key] == "music"
+            await session.finish(setup_data, options if is_music else None)
             return
         except SetupFlowError as err:
             errors = {"base": err}

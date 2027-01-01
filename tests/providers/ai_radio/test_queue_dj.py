@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from music_assistant_models.enums import EventType, MediaType, PlaybackState
+from music_assistant_models.enums import EventType, ImageType, MediaType, PlaybackState
 from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidCommand,
@@ -21,6 +21,7 @@ from music_assistant_models.errors import (
     MusicAssistantError,
 )
 from music_assistant_models.event import MassEvent
+from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.player_queues.helpers import committed_index
@@ -2634,6 +2635,39 @@ async def test_a_show_replacing_another_keeps_its_opening(tmp_path: Path) -> Non
 
     assert _layout(dj) == _show_layout(tracks)
     assert dj._dj_queues["queue-1"].station_id == "morning_show"
+
+
+async def test_a_show_added_to_a_playing_queue_gets_its_picture_on_the_first_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The breaks planned while a show joins a playing queue carry the show's own picture."""
+    dj = _make_show_dj(tmp_path, [_track(index) for index in range(2)], current_index=0)
+    dj.player_queues._queue.state = PlaybackState.PLAYING
+    uploaded = MediaItemImage(
+        type=ImageType.THUMB,
+        path="custom_images/ai_radio.morning_show.abc.png",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    dj._stations["morning_show"]["image"] = uploaded.to_dict()
+
+    def _create_task(
+        target: Coroutine[Any, Any, Any], task_id: str | None = None
+    ) -> asyncio.Task[Any]:
+        # the server starts its tasks eagerly, so the first pass runs inside the arm
+        return asyncio.Task(target, name=task_id, eager_start=True)
+
+    monkeypatch.setattr(dj.mass, "create_task", _create_task)
+
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_ITEMS_UPDATED, "queue-1"))
+
+    clips = [
+        item
+        for item in dj.player_queues.items("queue-1")
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+    ]
+    assert clips
+    assert [clip.media_item.metadata.images for clip in clips] == [[uploaded]] * len(clips)
 
 
 async def test_a_regular_pass_after_the_opening_changes_nothing(tmp_path: Path) -> None:

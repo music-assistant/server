@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from functools import partial
 from types import MethodType
@@ -54,16 +55,27 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
 )
 from music_assistant.controllers.config.troubleshoot.player import (
     CONF_CONTINUOUS_STREAM_HINT,
+    CONF_DELIVERY_ACTION,
+    CONF_DELIVERY_HINT,
+    CONF_DELIVERY_LEADER_NOTE,
+    CONF_DELIVERY_OPTIONS,
     CONF_DROPOUTS_HINT,
     CONF_NO_SOUND_HINT,
     CONF_OUTPUT_PROTOCOL_HINT,
     CONF_PUBLISH_IP_HINT,
     CONF_VIA,
+    DELIVERY_ACTION_STEP_ID,
+    DELIVERY_OPTIONS_STEP_ID,
+    DELIVERY_REPORT,
+    DELIVERY_RESET,
+    DELIVERY_RESET_STEP_ID,
+    DELIVERY_TRIED_STEP_ID,
+    DELIVERY_TRY,
     PUBLISH_IP_STEP_ID,
 )
 from music_assistant.controllers.players.controller import PlayerController
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
-from music_assistant.models.player_protocol import PlayableFormat
+from music_assistant.models.player_protocol import PlayableFormat, PlaybackQuirk
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from scripts.build_translations import build_translations_source
 from tests.common import MockProtocol, use_player_registry
@@ -120,6 +132,39 @@ class _UncompressedAndCompressedProtocol(MockProtocol):
         ]
 
 
+class _BridgeProtocol(MockProtocol):
+    """A bridge that rides on another protocol and takes uncompressed audio only."""
+
+    # whether the playback quality of the protocol it rides on decides what it is sent
+    follows_underlying: bool = True
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codec of its one level."""
+        return [PlayableFormat(ContentType.PCM, (44100,), (16,))]
+
+    @property
+    def playback_quality_protocol_id(self) -> str:
+        """Return the id of the protocol it rides on when it follows that one, else its own."""
+        if self.follows_underlying and self.underlying_protocol_id is not None:
+            return self.underlying_protocol_id
+        return super().playback_quality_protocol_id
+
+
+class _OwnQualityBridgeProtocol(_BridgeProtocol):
+    """A bridge that rides on another protocol, with playback quality levels of its own."""
+
+    follows_underlying = False
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs of its two levels."""
+        return [
+            PlayableFormat(ContentType.FLAC, (44100,), (16,)),
+            PlayableFormat(ContentType.OPUS, (44100,), (16,)),
+        ]
+
+
 class _OneStreamProtocol(MockProtocol):
     """A protocol that gets a queue as one stream pushed to it, so leaves track by track out."""
 
@@ -173,6 +218,47 @@ class _SonosLikeProtocol(_UncompressedLiveProtocol):
         }
 
 
+class _FileProtocol(MockProtocol):
+    """A protocol of a player that is built around files, which is its only playback quirk."""
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the one quirk."""
+        return {PlaybackQuirk.FETCHES_FILES}
+
+
+class _KeepsNextTrackProtocol(MockProtocol):
+    """A protocol of a player that keeps its old next track, which its provider acts on."""
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the one quirk."""
+        return {PlaybackQuirk.KEEPS_OLD_NEXT_TRACK}
+
+    @property
+    def applicable_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return every quirk."""
+        return set(PlaybackQuirk)
+
+
+class _FilePartProtocol(MockProtocol):
+    """A protocol of a player that also asks for a stream as a part of a file."""
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the two quirks."""
+        return {PlaybackQuirk.FETCHES_FILES, PlaybackQuirk.REQUIRES_CONTENT_RANGE}
+
+
+class _PushedProtocol(MockProtocol):
+    """A protocol that is fed its audio instead of fetching it over HTTP."""
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """Return that it gets no HTTP stream."""
+        return False
+
+
 @pytest.fixture
 async def mass(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicAssistant]:
     """Provide a server with a players registry that picks outputs for real, and the strings."""
@@ -184,6 +270,8 @@ async def mass(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicAssistant]:
         "get_playback_protocol",
         "_select_best_output_protocol",
         "_get_grouped_output_protocol",
+        "override_playback_quirks",
+        "_restart_playback_after_config_change",
     ):
         setattr(players, name, MethodType(getattr(PlayerController, name), players))
     mass_minimal.player_queues = MagicMock()
@@ -249,17 +337,122 @@ def _attach_dlna(mass: MusicAssistant, player: Player) -> MockProtocol:
     return protocol
 
 
+async def _attach_bridge(
+    mass: MusicAssistant,
+    player: Player,
+    underlying_protocol_id: str | None,
+    protocol_class: type[_BridgeProtocol] = _BridgeProtocol,
+    protocol_id: str = "bridge_1",
+) -> MockProtocol:
+    """Attach a bridge that rides on a protocol of a player, which plays through it."""
+    _, bridge = attach_on_config(
+        mass,
+        "sendspin",
+        protocol_id,
+        PLAYER_NAME,
+        role=ProtocolRole.AUDIO,
+        player=player,
+        features=set(FEATURES),
+        protocol_class=protocol_class,
+    )
+    bridge._attr_underlying_protocol_id = underlying_protocol_id
+    mass.config.create_protocol_record(
+        protocol_id,
+        provider="sendspin",
+        player_id=player.player_id,
+        role=ProtocolRole.AUDIO,
+        default_name=None,
+    )
+    player.refresh_state(signal_event=False)
+    await mass.config.save_player_config(
+        player.player_id, {CONF_PREFERRED_OUTPUT_PROTOCOL: protocol_id}
+    )
+    return bridge
+
+
+async def _attach_bridged_group(
+    mass: MusicAssistant,
+    underlying_protocol_id: str | None = "own_1",
+    protocol_class: type[_BridgeProtocol] = _BridgeProtocol,
+) -> None:
+    """Attach the player synced to a leader on a bridge that follows its underlying quality."""
+    leader, _ = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    player, _ = _attach_player(mass)
+    leader_bridge = await _attach_bridge(mass, leader, "leader_1", protocol_id="bridge_leader")
+    await _attach_bridge(mass, player, underlying_protocol_id, protocol_class)
+    leader_bridge._attr_group_members = ["bridge_leader", "bridge_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
+
+
 async def _value(mass: MusicAssistant, player_id: str, key: str) -> ConfigValueType:
     """Return a value of the config of a player."""
     return (await mass.config.get_player_config(player_id)).values[key].value
 
 
-async def _pick(mass: MusicAssistant, problem: str) -> SetupFlowStep:
+async def _pick(mass: MusicAssistant, problem: str, player_id: str = PLAYER_ID) -> SetupFlowStep:
     """Start the troubleshooter of the player and pick a problem."""
-    step = await mass.config.troubleshoot_player(PLAYER_ID)
+    step = await mass.config.troubleshoot_player(player_id)
     assert step.type == FlowStepType.FORM
     assert step.step_id == "problem"
     return await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: problem})
+
+
+async def _pick_delivery(
+    mass: MusicAssistant, action: str, player_id: str = PLAYER_ID
+) -> SetupFlowStep:
+    """Start the troubleshooter for a problem that is not listed, and pick how to go on."""
+    step = await _pick(mass, "not_listed", player_id)
+    assert step.step_id == DELIVERY_ACTION_STEP_ID
+    return await mass.config.submit_setup_flow(step.flow_id, {CONF_DELIVERY_ACTION: action})
+
+
+async def _try_quirks(
+    mass: MusicAssistant, quirks: list[str], player_id: str = PLAYER_ID
+) -> SetupFlowStep:
+    """Try playback quirks on the player through the troubleshooter."""
+    step = await _pick_delivery(mass, DELIVERY_TRY, player_id)
+    assert step.step_id == DELIVERY_OPTIONS_STEP_ID
+    return await mass.config.submit_setup_flow(step.flow_id, {CONF_DELIVERY_OPTIONS: quirks})
+
+
+def _attach_synced_player(
+    mass: MusicAssistant, protocol_class: type[MockProtocol] = MockProtocol
+) -> tuple[MockProtocol, MockProtocol]:
+    """Attach the player synced to a leader that plays files; return both their protocols."""
+    _, leader_protocol = _attach_player(
+        mass, _FileProtocol, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    _, protocol = _attach_player(mass, protocol_class)
+    _set_synced(mass, leader_protocol, synced=True)
+    return protocol, leader_protocol
+
+
+def _set_synced(mass: MusicAssistant, leader_protocol: MockProtocol, *, synced: bool) -> None:
+    """Sync the player to the leader, or take it out of the group."""
+    leader_protocol._attr_group_members = ["leader_1", "own_1"] if synced else []
+    leader, player = mass.players.get_player(LEADER_ID), mass.players.get_player(PLAYER_ID)
+    assert leader is not None
+    assert player is not None
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == (LEADER_ID if synced else None)
+
+
+async def _delivery_actions(mass: MusicAssistant, player_id: str = PLAYER_ID) -> list[object]:
+    """Return how the troubleshooter of the player lets the user go on without a listed problem."""
+    step = await _pick(mass, "not_listed", player_id)
+    assert step.step_id == DELIVERY_ACTION_STEP_ID
+    entry = next(entry for entry in step.entries if entry.key == CONF_DELIVERY_ACTION)
+    return [option.value for option in entry.options]
+
+
+def _delivery_lines(details: str) -> list[str]:
+    """Return the lines of a report about the delivery options that are tried."""
+    return [line for line in details.splitlines() if line.startswith("Delivery options")]
 
 
 def _setting_entries(step: SetupFlowStep) -> dict[str, ConfigValueType]:
@@ -592,6 +785,135 @@ async def test_dropouts_sets_the_protocol_the_player_plays_through(mass: MusicAs
     assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == "lossless_uncompressed"
 
 
+@pytest.mark.parametrize(
+    ("rides_on", "prefix"), [("own_1", ""), ("dlna_1", f"dlna_1{CONF_PROTOCOL_KEY_SPLITTER}")]
+)
+@pytest.mark.parametrize(
+    ("problem", "level"), [("no_sound", "lossless_compressed"), ("dropouts", "compressed")]
+)
+async def test_a_bridge_gets_the_quality_of_the_protocol_it_rides_on(
+    mass: MusicAssistant, rides_on: str, prefix: str, problem: str, level: str
+) -> None:
+    """The level offered for a player that plays through a bridge is saved where the bridge reads it."""
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+    await _attach_bridge(mass, player, rides_on)
+    key = f"{prefix}{CONF_PLAYBACK_QUALITY}"
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    via, problems = step.entries
+    assert via.translation_params == ["Mock Sendspin"]
+    assert problem in [option.value for option in problems.options]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: problem})
+    assert step.type == FlowStepType.FORM
+    assert _setting_entries(step) == {key: level}
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    values = (await mass.config.get_player_config(PLAYER_ID)).values
+    assert [
+        entry.key
+        for entry in values.values()
+        if entry.key.endswith(CONF_PLAYBACK_QUALITY) and entry.value == level
+    ] == [key]
+
+
+async def test_a_bridge_keeps_its_own_playback_method(mass: MusicAssistant) -> None:
+    """Only the quality is that of the protocol it rides on."""
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1")
+
+    step = await _pick(mass, "pause_between_tracks")
+
+    key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_METHOD}"
+    assert _setting_entries(step) == {key: "continuous"}
+
+
+async def test_a_bridge_with_a_quality_of_its_own_is_offered_that(mass: MusicAssistant) -> None:
+    """The protocol it rides on is left alone when that does not decide what it is sent."""
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1", _OwnQualityBridgeProtocol)
+
+    step = await _pick(mass, "no_sound")
+
+    key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
+    assert _setting_entries(step) == {key: "compressed"}
+
+
+@pytest.mark.parametrize(
+    ("rides_on", "protocol_class", "key", "problem", "level"),
+    [
+        ("own_1", _BridgeProtocol, CONF_PLAYBACK_QUALITY, "no_sound", "lossless_compressed"),
+        ("own_1", _BridgeProtocol, CONF_PLAYBACK_QUALITY, "dropouts", "compressed"),
+        # no bridge, but a client with a quality of its own
+        (
+            None,
+            _OwnQualityBridgeProtocol,
+            f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}",
+            "dropouts",
+            "compressed",
+        ),
+    ],
+)
+async def test_a_bridged_leader_keeps_its_own_quality(
+    mass: MusicAssistant,
+    rides_on: str | None,
+    protocol_class: type[_BridgeProtocol],
+    key: str,
+    problem: str,
+    level: str,
+) -> None:
+    """Each speaker of the group is sent its own quality, so only that of the player changes."""
+    await _attach_bridged_group(mass, rides_on, protocol_class)
+
+    step = await _pick(mass, problem)
+    assert _setting_entries(step) == {key: level}
+    noted = CONF_GROUP_LEADER_NOTE in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert await _value(mass, PLAYER_ID, key) == level
+    assert await _value(mass, LEADER_ID, CONF_PLAYBACK_QUALITY) == "lossless_uncompressed"
+    assert not noted
+
+
+async def test_a_bridged_member_leaves_the_quality_of_another_leader_alone(
+    mass: MusicAssistant,
+) -> None:
+    """The quality of a leader that follows no other protocol does not reach the bridge."""
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1")
+    leader, _ = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    leader_client = await _attach_bridge(
+        mass, leader, None, _OwnQualityBridgeProtocol, protocol_id="client_leader"
+    )
+    leader_client._attr_group_members = ["client_leader", "bridge_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
+
+    values = await player_troubleshoot.get_group_leader_values(
+        mass, player, {CONF_PLAYBACK_QUALITY: "compressed"}
+    )
+
+    assert values is None
+
+
+async def test_a_bridged_leader_gets_the_playback_method_of_its_member(
+    mass: MusicAssistant,
+) -> None:
+    """The playback method of the group is that of its leader, on a bridge too."""
+    await _attach_bridged_group(mass)
+
+    step = await _pick(mass, "pause_between_tracks")
+    assert CONF_GROUP_LEADER_NOTE in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    key = f"bridge_leader{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_METHOD}"
+    assert await _value(mass, LEADER_ID, key) == "continuous"
+
+
 @pytest.mark.parametrize("already_compressed", [False, True])
 async def test_dropouts_without_a_lighter_level_reports(
     mass: MusicAssistant, already_compressed: bool
@@ -915,7 +1237,7 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
     """A problem that is not listed goes to the report, whose details never name the player."""
     _, protocol = _attach_player(mass)
 
-    step = await _pick(mass, "not_listed")
+    step = await _pick_delivery(mass, DELIVERY_REPORT)
 
     assert step.type == FlowStepType.FINISH
     assert step.step_id == REPORT_STEP_ID
@@ -952,6 +1274,272 @@ async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssista
         assert step.to_dict()["title"] == "Report the problem"
     finally:
         TRANSLATION_RESOLVER.reset(token)
+
+
+async def test_not_listed_asks_first_whether_to_report_or_to_try(mass: MusicAssistant) -> None:
+    """A player that fetches its audio can try other delivery options; reporting comes first."""
+    _attach_player(mass)
+
+    step = await _pick(mass, "not_listed")
+
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == DELIVERY_ACTION_STEP_ID
+    (entry,) = step.entries
+    # a client submits such a step on the pick itself
+    assert entry.required
+    assert entry.expanded_options
+    assert [option.value for option in entry.options] == [DELIVERY_REPORT, DELIVERY_TRY]
+
+
+@pytest.mark.parametrize("own_protocol", ["fed its audio", "of a group"])
+async def test_a_player_without_delivery_options_goes_right_to_the_report(
+    mass: MusicAssistant, own_protocol: str
+) -> None:
+    """A player that fetches no stream by its own playback quirks is asked nothing extra."""
+    protocol_class = _PushedProtocol if own_protocol == "fed its audio" else MockProtocol
+    _, protocol = _attach_player(mass, protocol_class)
+    if own_protocol == "of a group":
+        protocol._attr_role = ProtocolRole.VIRTUAL
+
+    step = await _pick(mass, "not_listed")
+
+    assert step.step_id == REPORT_STEP_ID
+
+
+def test_every_delivery_option_has_a_label_and_a_description() -> None:
+    """Each quirk a user can try is offered with a label and with what it does."""
+    strings = build_translations_source()
+    entry = f"core.config.config_entries.{CONF_DELIVERY_OPTIONS}"
+
+    for quirk in PlaybackQuirk:
+        assert strings[f"{entry}.options.{quirk.value}"]
+        description = strings[f"{entry}.option_descriptions.{quirk.value}"]
+        assert description.startswith(f"{quirk.value}: ")
+
+
+async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) -> None:
+    """The form shows the quirks in effect; what is submitted counts at once, for this run only."""
+    _, protocol = _attach_player(mass, _FileProtocol)
+    config = await mass.config.get_player_config(PLAYER_ID)
+
+    step = await _pick_delivery(mass, DELIVERY_TRY)
+
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == DELIVERY_OPTIONS_STEP_ID
+    assert step.last_step
+    assert [entry.key for entry in step.entries] == [CONF_DELIVERY_HINT, CONF_DELIVERY_OPTIONS]
+    options = step.entries[1]
+    assert options.multi_value
+    assert options.value == ["fetches_files"]
+    assert [option.value for option in options.options] == [
+        "fetches_files",
+        "requires_complete_files",
+        "requires_content_length",
+        "requires_zero_wav_data_size",
+        "requires_content_range",
+    ]
+    finish = await mass.config.submit_setup_flow(
+        step.flow_id, {CONF_DELIVERY_OPTIONS: ["fetches_files", "requires_zero_wav_data_size"]}
+    )
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == DELIVERY_TRIED_STEP_ID
+    assert finish.result == {"player_id": PLAYER_ID}
+    assert protocol.playback_quirks == {
+        PlaybackQuirk.FETCHES_FILES,
+        PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE,
+    }
+    assert (await mass.config.get_player_config(PLAYER_ID)).to_dict() == config.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "tried", "gets_parts"),
+    [
+        (_FileProtocol, ["fetches_files", "requires_content_range"], True),
+        (_FilePartProtocol, ["fetches_files"], False),
+    ],
+    ids=["switched_on", "switched_off"],
+)
+async def test_a_stream_as_a_part_of_a_file_is_switched_on_and_off(
+    mass: MusicAssistant, protocol_class: type[MockProtocol], tried: list[str], gets_parts: bool
+) -> None:
+    """A player without the option can try it, and a player that has it can try without."""
+    _, protocol = _attach_player(mass, protocol_class)
+
+    finish = await _try_quirks(mass, tried)
+
+    assert finish.step_id == DELIVERY_TRIED_STEP_ID
+    assert (PlaybackQuirk.REQUIRES_CONTENT_RANGE in protocol.playback_quirks) is gets_parts
+
+
+async def test_a_player_gets_the_delivery_option_that_only_its_provider_acts_on(
+    mass: MusicAssistant,
+) -> None:
+    """An option that does nothing for most players is offered where it does something."""
+    _attach_player(mass, _KeepsNextTrackProtocol)
+
+    step = await _pick_delivery(mass, DELIVERY_TRY)
+
+    options = step.entries[1]
+    assert options.value == ["keeps_old_next_track"]
+    assert [option.value for option in options.options] == [quirk.value for quirk in PlaybackQuirk]
+
+
+@pytest.mark.parametrize("emptied", [[], None])
+async def test_the_only_delivery_option_of_a_player_can_be_taken_out(
+    mass: MusicAssistant, emptied: list[str] | None
+) -> None:
+    """An emptied choice is no quirk at all, both as an empty list and as a cleared value."""
+    _, protocol = _attach_player(mass, _FileProtocol)
+    step = await _pick_delivery(mass, DELIVERY_TRY)
+    # what a client puts back for an emptied choice
+    assert step.entries[1].default_value == []
+
+    finish = await mass.config.submit_setup_flow(step.flow_id, {CONF_DELIVERY_OPTIONS: emptied})
+
+    assert finish.step_id == DELIVERY_TRIED_STEP_ID
+    assert protocol.playback_quirks == set()
+
+
+async def test_tried_delivery_options_are_shown_and_put_back(mass: MusicAssistant) -> None:
+    """While options are tried the form shows them, and the user can go back to the normal ones."""
+    _, protocol = _attach_player(mass, _FileProtocol)
+    await _try_quirks(mass, ["requires_content_length"])
+
+    step = await _pick(mass, "not_listed")
+    assert [option.value for option in step.entries[0].options] == [
+        DELIVERY_REPORT,
+        DELIVERY_TRY,
+        DELIVERY_RESET,
+    ]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_DELIVERY_ACTION: DELIVERY_TRY})
+    assert step.entries[1].value == ["requires_content_length"]
+    finish = await _pick_delivery(mass, DELIVERY_RESET)
+
+    assert finish.step_id == DELIVERY_RESET_STEP_ID
+    assert protocol.playback_quirks == {PlaybackQuirk.FETCHES_FILES}
+    step = await _pick(mass, "not_listed")
+    assert DELIVERY_RESET not in [option.value for option in step.entries[0].options]
+
+
+async def test_picking_the_normal_delivery_options_ends_the_try(mass: MusicAssistant) -> None:
+    """Exactly the options a player normally has put it back to normal."""
+    _, protocol = _attach_player(mass, _FileProtocol)
+    await _try_quirks(mass, [])
+
+    finish = await _try_quirks(mass, ["fetches_files"])
+
+    assert finish.step_id == DELIVERY_RESET_STEP_ID
+    assert mass.players.get_playback_quirks_override(protocol.protocol_id) is None
+
+
+async def test_the_report_names_the_delivery_options_that_are_tried(mass: MusicAssistant) -> None:
+    """The details tell what is switched on and off against the normal options of the player."""
+    _, protocol = _attach_player(mass, _FileProtocol)
+    await _try_quirks(mass, ["requires_zero_wav_data_size", "requires_content_length"])
+
+    step = await _pick_delivery(mass, DELIVERY_REPORT)
+
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["details"].splitlines()[:4] == [
+        "Device: Test Manufacturer Test Model",
+        f"Plays through: {protocol.provider.manifest.name}",
+        "Delivery options switched on to try: requires_content_length, requires_zero_wav_data_size",
+        "Delivery options switched off to try: fetches_files",
+    ]
+    assert PLAYER_NAME not in step.result["details"]
+
+
+async def test_a_synced_player_is_pointed_to_its_leader_for_delivery_options(
+    mass: MusicAssistant,
+) -> None:
+    """A synced player has nothing to try: the leader fetches the audio of the group."""
+    _attach_synced_player(mass)
+
+    step = await _pick(mass, "not_listed")
+
+    assert [entry.key for entry in step.entries] == [
+        CONF_DELIVERY_LEADER_NOTE,
+        CONF_DELIVERY_ACTION,
+    ]
+    note, action = step.entries
+    assert note.translation_params == ["Living room"]
+    assert [option.value for option in action.options] == [DELIVERY_REPORT]
+
+
+async def test_a_synced_player_stops_only_its_own_try(mass: MusicAssistant) -> None:
+    """A player that joined a group during its try can end it, which leaves the leader's alone."""
+    protocol, leader_protocol = _attach_synced_player(mass)
+    tried = {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+    for target in (protocol, leader_protocol):
+        await mass.players.override_playback_quirks(target, tried)
+    assert await _delivery_actions(mass) == [DELIVERY_REPORT, DELIVERY_RESET]
+
+    finish = await _pick_delivery(mass, DELIVERY_RESET)
+
+    assert finish.step_id == DELIVERY_RESET_STEP_ID
+    assert protocol.playback_quirks == set()
+    assert leader_protocol.playback_quirks == tried
+
+
+async def test_a_try_of_the_leader_leaves_its_member_alone(mass: MusicAssistant) -> None:
+    """The troubleshooter of the leader changes the leader only."""
+    protocol, leader_protocol = _attach_synced_player(mass)
+
+    finish = await _try_quirks(mass, ["requires_content_length"], LEADER_ID)
+
+    assert finish.step_id == DELIVERY_TRIED_STEP_ID
+    assert leader_protocol.playback_quirks == {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+    assert mass.players.get_playback_quirks_override(protocol.protocol_id) is None
+
+
+async def test_a_leader_can_stop_its_try_after_the_member_left(mass: MusicAssistant) -> None:
+    """The try stays with the leader, which can end it, and nothing of it is on the member."""
+    _, leader_protocol = _attach_synced_player(mass)
+    await _try_quirks(mass, [], LEADER_ID)
+    _set_synced(mass, leader_protocol, synced=False)
+
+    assert await _delivery_actions(mass) == [DELIVERY_REPORT, DELIVERY_TRY]
+    assert DELIVERY_RESET in await _delivery_actions(mass, LEADER_ID)
+    await _pick_delivery(mass, DELIVERY_RESET, LEADER_ID)
+
+    assert leader_protocol.playback_quirks == {PlaybackQuirk.FETCHES_FILES}
+
+
+async def test_the_report_of_a_synced_player_names_what_its_leader_tries(
+    mass: MusicAssistant,
+) -> None:
+    """What is tried on the leader is in the report of the player, without the leader's name."""
+    _attach_synced_player(mass)
+    await _try_quirks(mass, ["requires_content_length"], LEADER_ID)
+
+    step = await _pick_delivery(mass, DELIVERY_REPORT)
+
+    assert step.result is not None
+    assert _delivery_lines(step.result["details"]) == [
+        "Delivery options switched on to try on the group leader: requires_content_length",
+        "Delivery options switched off to try on the group leader: fetches_files",
+    ]
+    assert "Living room" not in step.result["details"]
+
+
+async def test_the_report_of_a_synced_player_does_not_repeat_what_its_leader_tries(
+    mass: MusicAssistant,
+) -> None:
+    """The leader has no lines of its own when the same is tried on it as on the player."""
+    protocol, leader_protocol = _attach_synced_player(mass, _FileProtocol)
+    for target in (protocol, leader_protocol):
+        await mass.players.override_playback_quirks(
+            target, {PlaybackQuirk.FETCHES_FILES, PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+        )
+
+    step = await _pick_delivery(mass, DELIVERY_REPORT)
+
+    assert step.result is not None
+    assert _delivery_lines(step.result["details"]) == [
+        "Delivery options switched on to try: requires_content_length"
+    ]
 
 
 async def test_protocol_problem_lets_the_user_set_its_delay(mass: MusicAssistant) -> None:
@@ -1083,7 +1671,7 @@ async def test_describe_offers_the_suggested_player_settings(
     prompt = _sent_prompt(ai_query)
     assert "Device: Test Manufacturer Test Model" in prompt
     assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_uncompressed"' in prompt
-    assert "<player> lost its connection" in prompt
+    assert re.search(r"<player-\w{8}> lost its connection", prompt)
     assert PLAYER_NAME not in prompt
     assert step.step_id == "ai_answer"
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
@@ -1150,6 +1738,47 @@ async def test_describe_names_the_settings_of_another_protocol_by_their_key(
         "Wi-Fi too slow.\n\nSuggested settings:\n- Playback quality: High quality, compressed"
     )
     assert key not in step.result["ai_analysis"]
+
+
+@pytest.mark.parametrize(
+    ("rides_on", "prefix"), [("own_1", ""), ("dlna_1", f"dlna_1{CONF_PROTOCOL_KEY_SPLITTER}")]
+)
+async def test_describe_shows_the_quality_a_bridge_follows(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, rides_on: str, prefix: str
+) -> None:
+    """The engine sees the quality of the protocol the bridge rides on, and its change goes there."""
+    ai_query = use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+    await _attach_bridge(mass, player, rides_on)
+    key = f"{prefix}{CONF_PLAYBACK_QUALITY}"
+    # tells it apart from the quality of the bridge and of the other protocol
+    await mass.config.save_player_config(PLAYER_ID, {key: "lossless_compressed"})
+
+    step = await _describe(mass)
+
+    prompt = _sent_prompt(ai_query)
+    assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_compressed"' in prompt
+    assert "Plays through: Mock Sendspin" in prompt
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+    assert _setting_entries(step) == {key: "compressed"}
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+    assert await _value(mass, PLAYER_ID, key) == "compressed"
+
+
+async def test_describe_shows_the_own_quality_of_a_bridge_that_follows_none(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The protocol such a bridge rides on is left alone."""
+    use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1", _OwnQualityBridgeProtocol)
+
+    step = await _describe(mass)
+
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+    key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
+    assert _setting_entries(step) == {key: "compressed"}
 
 
 async def _describe(mass: MusicAssistant) -> SetupFlowStep:

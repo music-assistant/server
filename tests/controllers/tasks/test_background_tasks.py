@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -25,7 +25,9 @@ from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.provider import ProviderManifest
 
 import music_assistant.controllers.music.media.playlists as playlists_module
+from music_assistant.constants import CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED
 from music_assistant.controllers.cache import CacheController
+from music_assistant.controllers.config.migrations import migrate
 from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.metadata.constants import (
     MISSING_METADATA_SCAN_TASK_ID,
@@ -764,15 +766,21 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
     handler_called = asyncio.Event()
 
     async def fake_get_library_item(_db_playlist_id: int) -> SimpleNamespace:
-        return SimpleNamespace(name="Test playlist", access=None)
+        mapping = SimpleNamespace(provider_domain="builtin", provider_instance="builtin")
+        return SimpleNamespace(name="Test playlist", access=None, provider_mappings=[mapping])
 
     async def fake_handle_add_playlist_tracks(
-        db_playlist_id: str | int, uris: list[str], user_id: str | None, parent_uri: str | None
+        db_playlist_id: str | int,
+        uris: list[str],
+        user_id: str | None,
+        parent_uri: str | None,
+        known_items: object,
     ) -> None:
         assert db_playlist_id == "42"
         assert uris == ["spotify://track/1", "spotify://track/2"]
         assert user_id == "user-123"
         assert parent_uri == "spotify://playlist/3"
+        assert known_items is None
         handler_called.set()
 
     monkeypatch.setattr(playlist_controller, "get_library_item", fake_get_library_item)
@@ -873,13 +881,13 @@ async def test_schedule_provider_sync_registers_scheduled_background_tasks(
         "provider_name": "Spotify",
         "media_type": "artist",
     }
-    assert artists_task.schedule == TaskSchedule.hourly(every=12)
+    assert artists_task.schedule == TaskSchedule.hourly(every=24)
     assert artists_task.next_run is not None
     assert artists_task.allow_retry is True
 
     assert albums_task.translation_key == "background_task.sync_provider_albums"
     assert albums_task.metadata["media_type"] == "album"
-    assert albums_task.schedule == TaskSchedule.hourly(every=12)
+    assert albums_task.schedule == TaskSchedule.hourly(every=24)
 
     with pytest.raises(InvalidDataError):
         tasks_controller.get_task(music._get_sync_task_id(provider, MediaType.TRACK))
@@ -985,14 +993,102 @@ async def test_core_maintenance_tasks_register_nightly_schedules(
 
     # Metadata maintenance tasks pick a random time spread across the full day
     # to avoid spiking the shared MusicBrainz mirror, but share one time per instance.
-    assert artist_scan_task.schedule is not None
-    assert artist_scan_task.schedule.type == TaskScheduleType.DAILY
-    assert artist_scan_task.schedule.hour is not None
-    assert artist_scan_task.schedule.minute is not None
-    assert 0 <= artist_scan_task.schedule.hour <= 23
-    assert 0 <= artist_scan_task.schedule.minute <= 59
-    assert artist_scan_task.schedule == playlist_scan_task.schedule
-    assert thumb_cleanup_task.schedule == artist_scan_task.schedule
+    assert playlist_scan_task.schedule is not None
+    assert playlist_scan_task.schedule.type == TaskScheduleType.DAILY
+    assert playlist_scan_task.schedule.hour is not None
+    assert playlist_scan_task.schedule.minute is not None
+    assert 0 <= playlist_scan_task.schedule.hour <= 23
+    assert 0 <= playlist_scan_task.schedule.minute <= 59
+    assert thumb_cleanup_task.schedule == playlist_scan_task.schedule
+    assert artist_scan_task.schedule == TaskSchedule.hourly()
+
+
+async def test_missing_metadata_scan_first_run_is_spread_over_an_hour(
+    mass_minimal: MusicAssistant,
+    tasks_controller: TasksController,
+) -> None:
+    """A new install runs the hourly missing metadata scan at a random moment of its first hour."""
+    assert mass_minimal.config._data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] is True
+    metadata = MetaDataController(mass_minimal)
+    mass_minimal.metadata = metadata
+    with patch(
+        "music_assistant.controllers.metadata.controller.random.uniform", return_value=1234.5
+    ) as uniform:
+        metadata._register_maintenance_tasks()
+
+    uniform.assert_called_once_with(0, 3600)
+    scan = tasks_controller._get_managed_task(MISSING_METADATA_SCAN_TASK_ID)
+    assert scan.task_info.schedule == TaskSchedule.hourly()
+    assert scan.timer_delay == 1234.5
+
+
+async def test_missing_metadata_scan_moves_an_existing_daily_schedule_to_hourly(
+    mass_minimal: MusicAssistant,
+    tasks_controller: TasksController,
+) -> None:
+    """An install that ran the scan daily runs it hourly after its settings are migrated."""
+    last_run = datetime.now(UTC) - timedelta(minutes=20)
+    tasks_controller._set_persisted_task_states(
+        {
+            MISSING_METADATA_SCAN_TASK_ID: {
+                "status": "success",
+                "last_run": last_run.isoformat(),
+                "schedule": {
+                    "type": "daily",
+                    "enabled": True,
+                    "every": 1,
+                    "hour": 3,
+                    "minute": 12,
+                },
+                "schedule_enabled": True,
+            }
+        }
+    )
+    mass_minimal.config._data.pop(CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED)
+    assert await migrate(mass_minimal.config._data) is True
+
+    metadata = MetaDataController(mass_minimal)
+    mass_minimal.metadata = metadata
+    metadata._register_maintenance_tasks()
+
+    scan = tasks_controller.get_task(MISSING_METADATA_SCAN_TASK_ID)
+    assert scan.schedule == TaskSchedule.hourly()
+    assert scan.status == TaskStatus.SUCCESS
+    assert scan.last_run == last_run
+    # a run within the last hour still counts: the next one follows an hour after it
+    assert scan.next_run == last_run + timedelta(hours=1)
+    stored = tasks_controller._get_persisted_task_states()[MISSING_METADATA_SCAN_TASK_ID]
+    assert stored["schedule"] == {"type": "hourly", "enabled": True, "every": 1}
+
+
+async def test_missing_metadata_scan_keeps_a_paused_or_later_picked_daily_schedule(
+    mass_minimal: MusicAssistant,
+    tasks_controller: TasksController,
+) -> None:
+    """A paused scan stays paused, and a daily schedule picked after the move stays daily."""
+    daily = {"type": "daily", "enabled": True, "every": 1, "hour": 3, "minute": 12}
+    paused = {**daily, "enabled": False}
+    tasks_controller._set_persisted_task_states(
+        {MISSING_METADATA_SCAN_TASK_ID: {"schedule": paused, "schedule_enabled": False}}
+    )
+    mass_minimal.config._data.pop(CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED)
+    await migrate(mass_minimal.config._data)
+
+    metadata = MetaDataController(mass_minimal)
+    mass_minimal.metadata = metadata
+    metadata._register_maintenance_tasks()
+
+    scan = tasks_controller.get_task(MISSING_METADATA_SCAN_TASK_ID)
+    assert scan.schedule == TaskSchedule(type=TaskScheduleType.HOURLY, enabled=False, every=1)
+    assert scan.next_run is None
+
+    # the user picks a daily schedule again; a later migration and registration keep it
+    tasks_controller.update_task_schedule(scan.id, TaskSchedule.daily(hour=3, minute=12))
+    assert await migrate(mass_minimal.config._data) is False
+    metadata._register_maintenance_tasks()
+    assert tasks_controller.get_task(MISSING_METADATA_SCAN_TASK_ID).schedule == TaskSchedule(
+        type=TaskScheduleType.DAILY, enabled=False, every=1, hour=3, minute=12
+    )
 
 
 async def test_musicbrainz_link_task_registers_hourly(
@@ -1145,3 +1241,48 @@ async def test_schedule_update_metadata_uses_managed_background_task(
         await asyncio.sleep(0.01)
     else:
         raise AssertionError("Metadata lookup task did not finish successfully")
+
+
+async def test_schedule_update_metadata_goes_ahead_of_pending_work(
+    mass_minimal: MusicAssistant,
+    tasks_controller: TasksController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The metadata update of an opened item runs before background work queued earlier."""
+    metadata = MetaDataController(mass_minimal)
+    mass_minimal.metadata = metadata
+    execution_order: list[str] = []
+    blocker = asyncio.Event()
+
+    async def blocking_handler() -> None:
+        await blocker.wait()
+
+    async def sync_handler() -> None:
+        execution_order.append("sync")
+
+    async def fake_update_metadata(item: object) -> object:
+        execution_order.append("metadata")
+        return item
+
+    monkeypatch.setattr(metadata, "update_metadata", fake_update_metadata)
+    tasks_controller._max_concurrent_tasks = 1
+    tasks_controller.run_background_task(name="blocker", handler=blocking_handler)
+    tasks_controller.run_background_task(name="sync", handler=sync_handler)
+    metadata.schedule_update_metadata(
+        cast(
+            "Any",
+            SimpleNamespace(
+                name="Test Artist",
+                media_type=MediaType.ARTIST,
+                provider="library",
+                uri="artist://library/123",
+                metadata=SimpleNamespace(last_refresh=0),
+                provider_mappings=[SimpleNamespace(in_library=True)],
+            ),
+        )
+    )
+
+    blocker.set()
+    await asyncio.sleep(0.1)
+
+    assert execution_order == ["metadata", "sync"]

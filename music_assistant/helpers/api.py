@@ -63,6 +63,7 @@ QUEUE_ID_ARGUMENTS: Final[frozenset[str]] = frozenset(
 )
 
 _REDACTED = "<redacted>"
+_EMBEDDED_IMAGE_PREFIX = "data:image/"
 _SECRET_KEY_SUFFIXES = (
     "password",
     "passwd",
@@ -82,15 +83,16 @@ _SECRET_KEY_SUFFIXES = (
     "private_key",
 )
 # a config values map (its secure entries can have any key), a guest join code or sign-in
-# code, and a PKCE code verifier
-_SECRET_KEYS = ("values", "code", "code_verifier")
+# code, a PKCE code verifier, and the code a device signs in with
+_SECRET_KEYS = ("values", "code", "code_verifier", "device_code")
 _RE_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*")
 # without \u escapes, every redaction needs one of these in the (lowercased) message text:
-# the end of a secret key, a whole secret key or a JWT
+# the end of a secret key, a whole secret key, a JWT or an embedded image
 _SECRET_HINTS = (
     *(f'{suffix}"' for suffix in _SECRET_KEY_SUFFIXES),
     *(f'"{key}"' for key in _SECRET_KEYS),
     "eyj",
+    _EMBEDDED_IMAGE_PREFIX,
 )
 
 
@@ -393,7 +395,10 @@ def parse_value(
     origin = get_origin(value_type)
     if origin is tuple and (subtypes := get_args(value_type)) and subtypes[-1] is not Ellipsis:
         return _parse_fixed_length_tuple(name, value, value_type, subtypes, allow_value_convert)
-    if origin in (tuple, list, set, frozenset, Sequence, Iterable):
+    # a list subclass such as UniqueList is rebuilt as its own type
+    if origin in (tuple, list, set, frozenset, Sequence, Iterable) or (
+        isinstance(origin, type) and issubclass(origin, list)
+    ):
         return _parse_sequence(name, value, value_type, origin, allow_value_convert)
     if origin is dict:
         return _parse_dict(name, value, value_type, allow_value_convert)
@@ -439,7 +444,8 @@ def redact_secrets(data: Any) -> Any:
     Return a copy of API message data with its secrets replaced by a placeholder, for logging.
 
     Hides every string under a secret-looking key (passwords, tokens, keys, join codes) or a
-    config ``values`` map, and every JWT. The keys and all other values stay readable.
+    config ``values`` map, every JWT and every embedded image. The keys and all other values
+    stay readable.
 
     :param data: Decoded API message data (dicts, lists and scalars).
     """
@@ -872,7 +878,7 @@ def _redact_secrets(data: Any, secret: bool) -> Any:
     :param secret: Whether every string in the data is a secret.
     """
     if isinstance(data, str):
-        if secret and data:
+        if (secret and data) or data.startswith(_EMBEDDED_IMAGE_PREFIX):
             return _REDACTED
         return _RE_JWT.sub(_REDACTED, data) if "eyJ" in data else data
     if isinstance(data, list):

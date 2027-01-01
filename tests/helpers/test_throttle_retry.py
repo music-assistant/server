@@ -19,6 +19,7 @@ from music_assistant.helpers.throttle_retry import (
     MAX_RETRY_AFTER,
     MAX_WAIT_TIME,
     REQUEST_PRIORITY,
+    Burst,
     RequestPriority,
     Throttler,
     ThrottlerManager,
@@ -1009,6 +1010,45 @@ class TestThrottlerPriorities:
             assert await throttler.acquire(RequestPriority.NORMAL) == 0
         assert fake_clock.sleeps == []
 
+    async def test_burst_runs_ahead_of_the_rate_limit(self, fake_clock: FakeClock) -> None:
+        """A burst goes out at its own interval, until the rate limit paces the requests again."""
+        throttler = Throttler(rate_limit=1, period=10, burst=Burst(size=3, interval=1))
+        assert await throttler.acquire(RequestPriority.NORMAL) == 0
+        for _ in range(3):
+            assert await throttler.acquire(RequestPriority.NORMAL) == pytest.approx(1)
+        # four requests take 40 seconds at the rate limit and the burst runs 30 ahead of it
+        assert await throttler.acquire(RequestPriority.NORMAL) == pytest.approx(7)
+        assert await throttler.acquire(RequestPriority.HIGH) == pytest.approx(10)
+
+    async def test_burst_fills_again_at_the_rate_limit(self, fake_clock: FakeClock) -> None:
+        """A quiet period gives back a request of the burst per period, and never more of them."""
+        throttler = Throttler(rate_limit=1, period=10, burst=Burst(size=3, interval=1))
+        for _ in range(5):
+            await throttler.acquire(RequestPriority.NORMAL)
+        fake_clock.now += 20
+        waits = [await throttler.acquire(RequestPriority.NORMAL) for _ in range(3)]
+        assert waits == pytest.approx([0, 1, 9])
+        fake_clock.now += 100000
+        waits = [await throttler.acquire(RequestPriority.NORMAL) for _ in range(5)]
+        assert waits == pytest.approx([0, 1, 1, 1, 7])
+
+    async def test_burst_keeps_the_long_run_at_the_rate_limit(self, fake_clock: FakeClock) -> None:
+        """Requests without a pause end up at the rate limit, plus the one burst they had."""
+        throttler = Throttler(rate_limit=1, period=2, burst=Burst(size=100, interval=0.5))
+        requests = 0
+        while fake_clock.now < 3600:
+            await throttler.acquire(RequestPriority.NORMAL)
+            requests += 1
+        assert requests == pytest.approx(1800 + 100, abs=2)
+
+    async def test_low_priority_does_not_burst(self, fake_clock: FakeClock) -> None:
+        """A burst is not for background work, which keeps the pace of the rate limit."""
+        throttler = Throttler(rate_limit=1, period=2, burst=Burst(size=100, interval=0.5))
+        assert await throttler.acquire(RequestPriority.LOW) == 0
+        assert await throttler.acquire(RequestPriority.LOW) == pytest.approx(4)
+        assert await throttler.acquire(RequestPriority.NORMAL) == pytest.approx(0.5)
+        assert await throttler.acquire(RequestPriority.LOW) == pytest.approx(3.5)
+
     async def test_low_priority_gets_half_of_a_rate_limit_of_one(
         self, fake_clock: FakeClock
     ) -> None:
@@ -1152,6 +1192,18 @@ class TestThrottlerManagerPriority:
             async with throttler.acquire():
                 pytest.fail("a request went out during a cooldown")
         assert fake_clock.now == 0
+
+    async def test_set_rate_limit_changes_the_burst(self, fake_clock: FakeClock) -> None:
+        """A new rate limit sets the burst along with it, without one there is none."""
+        throttler = ThrottlerManager(rate_limit=1, period=10)
+        throttler.set_rate_limit(rate_limit=1, period=10, burst=Burst(size=3, interval=1))
+        async with throttler.acquire():
+            pass
+        async with throttler.acquire() as delay:
+            assert delay == pytest.approx(1)
+        throttler.set_rate_limit(rate_limit=1, period=10)
+        async with throttler.acquire() as delay:
+            assert delay == pytest.approx(10)
 
     async def test_set_rate_limit_changes_the_low_limit(self, fake_clock: FakeClock) -> None:
         """A raised rate limit raises the share of low priority requests along with it."""

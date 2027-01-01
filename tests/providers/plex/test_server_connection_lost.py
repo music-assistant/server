@@ -48,7 +48,7 @@ def _make_provider(*, loaded: bool = True) -> Any:
     mock_config = MagicMock()
     mock_config.instance_id = INSTANCE_ID
     config_values = {"library_type": "music", "log_level": "INFO"}
-    mock_config.get_value = lambda key: config_values.get(key)
+    mock_config.get_value = lambda key, default=None: config_values.get(key, default)
     setup_data = {
         CONF_AUTH_TOKEN: AUTH_TOKEN_UNAUTH,
         CONF_LOCAL_SERVER_IP: "192.168.1.10",

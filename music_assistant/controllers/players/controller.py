@@ -74,7 +74,7 @@ if TYPE_CHECKING:
 
     from music_assistant import MusicAssistant
     from music_assistant.helpers.json import SerializableType
-    from music_assistant.models.player_protocol import PlayerProtocol
+    from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 
 class PlayerController(
@@ -147,6 +147,9 @@ class PlayerController(
         self._pending_protocol_evaluations: dict[str, asyncio.TimerHandle] = {}
         # the live external AudioSource playing on each player
         self.audio_sources = AudioSourceSessions(mass)
+        # the playback quirks the user tries instead of the declared ones, by protocol id:
+        # only held in memory, so a restart ends the try
+        self._playback_quirks_overrides: dict[str, frozenset[PlaybackQuirk]] = {}
         self._dsp_restarted_at: dict[str, float] = {}
         # what waits for the follow-up of a DSP change made during a restart, by player id
         self._dsp_follow_ups: dict[str, asyncio.Future[float]] = {}
@@ -215,6 +218,8 @@ class PlayerController(
             "player_protocols": [
                 {
                     "type": player.type.value,
+                    "manufacturer": player.device_info.manufacturer,
+                    "model": player.device_info.model,
                     "available": player.available,
                     "protocols": [
                         {
@@ -222,6 +227,7 @@ class PlayerController(
                             "role": protocol.role.value,
                             "available": protocol.available,
                             "active": protocol.active,
+                            **self._get_quirks_diagnostics(protocol.protocol_id),
                         }
                         for protocol in player.protocols
                     ],
@@ -264,3 +270,13 @@ class PlayerController(
     def __iter__(self) -> Iterator[Player]:
         """Iterate over all players."""
         return iter(self._players.values())
+
+    def _get_quirks_diagnostics(self, protocol_id: str) -> dict[str, SerializableType]:
+        """Return the playback quirks of a protocol, next to the declared ones during a try."""
+        if (protocol := self.get_protocol(protocol_id)) is None:
+            # detached, as while its provider is not loaded
+            return {}
+        quirks = {"playback_quirks": protocol.playback_quirks}
+        if self.get_playback_quirks_override(protocol_id) is not None:
+            quirks["declared_playback_quirks"] = protocol.declared_playback_quirks
+        return {key: sorted(quirk.value for quirk in value) for key, value in quirks.items()}

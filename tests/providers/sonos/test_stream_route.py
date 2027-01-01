@@ -22,8 +22,10 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
-from music_assistant.models.player import Player
+from music_assistant.controllers.streams.hls_stream import is_hls_url, stream_url_codec
+from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_cloud_queue import (
@@ -100,6 +102,18 @@ def _make_speaker(
     return player, group
 
 
+def _make_soundbar(monkeypatch: pytest.MonkeyPatch) -> tuple[SonosPlayer, MagicMock]:
+    """Create a soundbar that plays 5.1 and is set to it, as `_make_speaker` does a speaker."""
+    player, group = _make_speaker(monkeypatch)
+    player._attr_device_info = DeviceInfo(model="Beam", manufacturer="Sonos", model_id="S31")
+    # the choice of the channel count is that of the real streams controller
+    audio = cast("MagicMock", player.mass).streams.audio
+    for name in ("requested_channel_count", "stream_channel_count"):
+        setattr(audio, name, MethodType(getattr(StreamsAudio, name), audio))
+    audio.get_output_channels.return_value = "5.1"
+    return player, group
+
+
 def _media(media_type: MediaType, item_id: str = "item0") -> PlayerMedia:
     """Return the media of a queue item to play."""
     return PlayerMedia(
@@ -163,6 +177,25 @@ def _set_queue(player: SonosPlayer, *media_types: MediaType) -> None:
         return _media(types[queue_item.queue_item_id], queue_item.queue_item_id)
 
     queues.player_media_from_queue_item = _player_media
+
+
+def _set_tracks(player: SonosPlayer, *channels: int) -> None:
+    """Let the queue of the speaker hold a track of each given channel count, in that order."""
+    _set_queue(player, *(MediaType.TRACK for _ in channels))
+    for queue_item, count in zip(
+        cast("Any", player.mass.player_queues).items, channels, strict=True
+    ):
+        queue_item.media_item = MagicMock(media_type=MediaType.TRACK, uri="library://track/0")
+        queue_item.streamdetails = StreamDetails(
+            provider="filesystem",
+            item_id=queue_item.queue_item_id,
+            audio_format=AudioFormat(content_type=ContentType.FLAC, channels=count),
+            media_type=MediaType.TRACK,
+            stream_type=StreamType.LOCAL_FILE,
+            path="/music/track.flac",
+            duration=180,
+            allow_seek=True,
+        )
 
 
 def _media_of_load(player: SonosPlayer, load: str) -> PlayerMedia:
@@ -620,6 +653,51 @@ async def test_a_track_goes_out_as_an_hls_stream_by_default(
     assert item["track"]["contentType"] == "application/vnd.apple.mpegurl"
     assert item.get("policies") == {"canSeek": True}
     assert player.is_served_in_parts("item0")
+
+
+async def test_a_5_1_track_goes_to_a_soundbar_as_an_item_like_any_hls_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 5.1 track goes out in Dolby Digital Plus, the stereo track behind it in FLAC."""
+    player, group = _make_soundbar(monkeypatch)
+    _set_tracks(player, 6, 2)
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    surround, stereo = (
+        _make_cloud_queue()._parse_sonos_queue_item(player, media, "wire id")
+        for media in window.items
+    )
+
+    group.play_cloud_queue.assert_awaited_once()
+    surround_url, stereo_url = (item["track"].pop("mediaUrl") for item in (surround, stereo))
+    assert surround_url.endswith(f"/pos/0/{player.protocol_id}.eac3/index.m3u8?round=0")
+    assert stereo_url.endswith(f"/pos/1/{player.protocol_id}.flac/index.m3u8?round=0")
+    assert surround == stereo
+    assert surround["track"]["contentType"] == "application/vnd.apple.mpegurl"
+    assert surround["policies"] == {"canSeek": True}
+    assert player.is_served_in_parts("item0")
+
+
+async def test_a_5_1_track_further_on_plays_in_5_1_out_of_the_window_the_speaker_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track that is not known yet is told as FLAC, and that url plays it in 5.1 all the same."""
+    player, _ = _make_soundbar(monkeypatch)
+    _set_tracks(player, 6, 6, 6)
+    third = cast("Any", player.mass.player_queues).items[2]
+    details, third.streamdetails = third.streamdetails, None
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    # its stream details are loaded by the time the speaker fetches it
+    third.streamdetails = details
+    told = [stream_url_codec(media.uri) for media in window.items]
+    delivery = player.mass.streams._item_delivery
+
+    assert told == [ContentType.EAC3, ContentType.EAC3, ContentType.FLAC]
+    assert all(is_hls_url(media.uri) for media in window.items)
+    assert delivery.hls_codec(player, third, told[2]) == ContentType.EAC3
 
 
 async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_source_is_open(

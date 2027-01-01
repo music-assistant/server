@@ -47,7 +47,7 @@ CONF_SPOTIFY_NORMALIZATION = "spotify_normalization"
 CONF_PLAYING_ELSEWHERE = "playing_elsewhere"
 PLAYING_ELSEWHERE_TAKE_OVER = "take_over"
 PLAYING_ELSEWHERE_LEAVE_PLAYING = "leave_playing"
-# seconds a playback start waits for Spotify to say where the account plays
+# seconds Spotify is given to say where the account plays
 PLAYING_ELSEWHERE_TIMEOUT = 2
 # The playback session registers under this name, so it shows up as a device in
 # the user's Spotify apps for as long as Music Assistant is playing. Deliberately
@@ -80,19 +80,22 @@ CREDENTIALS_FILE = "credentials.json"
 GLOBAL_SEARCH_TIMEOUT = 4
 # results per media type a search goes deep on the global session (every search without a
 # custom Client ID, and the playlist search with one): each page of 10 is a request on the
-# budget all installs without their own Client ID share (1 per 2 seconds), and it keeps the
-# playlist search within GLOBAL_SEARCH_TIMEOUT
+# budget all installs without their own Client ID share (1 per 2 seconds in the long run), and
+# it keeps the playlist search within GLOBAL_SEARCH_TIMEOUT
 GLOBAL_SEARCH_LIMIT = 20
 # a podcast's episode list is kept until the podcast goes unused this long, and kept current
 # from the first page of its listing
 EPISODE_LIST_EXPIRATION = 30 * 24 * 3600
-# seconds an episode list is served without checking Spotify; as long as the library sync
-# interval, so the background jobs check a list about twice a day
+# seconds an episode list is served without checking Spotify, so the background jobs check a
+# list at most about twice a day
 EPISODE_LIST_CHECK_INTERVAL = 12 * 3600
 # seconds between two requests for the page with the oldest unplayed episode of a list
 EPISODE_PROGRESS_CHECK_INTERVAL = 3600
 # episodes per page of a show's episode listing, the most Spotify returns
 EPISODE_PAGE_SIZE = 50
+# seconds after which a change of a library listing has all its pages read again, as its
+# entries beyond the first page are otherwise never read again
+LIBRARY_FULL_READ_INTERVAL = 7 * 24 * 3600
 
 # OAuth Settings
 SCOPE = [
@@ -119,5 +122,14 @@ SCOPE = [
 # Other Constants
 LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX = "liked_songs"
 
+# Cache entry with the ids of the liked songs that Spotify lists as a copy, per copy id
+CACHE_KEY_LIKED_SONG_ORIGINALS = "liked_song_originals"
+
 # Item types requested from a playlist, so episodes come back as episode objects
 PLAYLIST_ITEM_TYPES = "track,episode"
+
+# Most items Spotify returns per request for a playlist
+PLAYLIST_PAGE_SIZE = 50
+
+# Most items Spotify accepts per request to remove them from a playlist
+PLAYLIST_REMOVE_LIMIT = 100

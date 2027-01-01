@@ -53,6 +53,7 @@ from music_assistant.controllers.room_correction.measuring import whole_seconds
 from music_assistant.controllers.room_correction.session_base import StepError
 from music_assistant.helpers.room_correction.checks import MAX_LATENCY_S
 from music_assistant.helpers.room_correction.models import LiveLevel
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.room_correction.common import (
     ORIGINAL_VOLUME,
     PLAYER_ID,
@@ -176,14 +177,16 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
 
     monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
     session = await start_session(controller)
-    for requires_content_length in (True, False):
+    for needs_length in (True, False):
         player.fresh_start_protocol = SimpleNamespace(
             protocol_id="protocol-1",
             get_supported_sample_rates=lambda _codec: [(48000, 24)],
             output_codec=ContentType.FLAC,
             reads_wav_header=True,
+            uses_http_streaming=True,
             playable_formats=[],
-            requires_content_length=requires_content_length,
+            playback_quirks={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if needs_length else set(),
+            layout_channel_count=lambda: None,
         )
         await measure_step(session)
 
@@ -552,7 +555,7 @@ async def test_speaker_set_to_one_channel_is_measured_as_one_speaker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The output channels set for the output an idle player will play through count."""
-    output = SimpleNamespace(protocol_id="protocol-1")
+    output = SimpleNamespace(protocol_id="protocol-1", layout_channel_count=lambda: None)
     player.fresh_start_protocol = output
     channels = Mock(return_value="left")
     monkeypatch.setattr(mass.streams.audio, "get_output_channels", channels)
@@ -564,15 +567,17 @@ async def test_speaker_set_to_one_channel_is_measured_as_one_speaker(
 
 
 @pytest.mark.parametrize("output_channels", ["5.1", "7.1"])
-async def test_speaker_set_to_5_1_or_7_1_is_measured_as_a_stereo_player(
+async def test_speaker_set_to_5_1_or_7_1_that_gets_a_stereo_stream_is_measured_as_stereo(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
     player: PlayerDouble,
     monkeypatch: pytest.MonkeyPatch,
     output_channels: str,
 ) -> None:
-    """A 5.1 or 7.1 choice plays the stereo sweep on the front pair, so both are measured."""
-    player.fresh_start_protocol = SimpleNamespace(protocol_id="protocol-1")
+    """A 5.1 or 7.1 choice whose codec does not carry that layout plays stereo, both are measured."""
+    player.fresh_start_protocol = SimpleNamespace(
+        protocol_id="protocol-1", layout_channel_count=lambda: None
+    )
     monkeypatch.setattr(
         mass.streams.audio, "get_output_channels", Mock(return_value=output_channels)
     )
@@ -580,6 +585,33 @@ async def test_speaker_set_to_5_1_or_7_1_is_measured_as_a_stereo_player(
     data = await controller.start_session(PLAYER_ID)
 
     assert data.channels == ["FL", "FR"]
+
+
+@pytest.mark.parametrize(("output_channels", "layout"), [("5.1", 6), ("7.1", 8)])
+async def test_player_whose_stream_plays_5_1_or_7_1_is_not_measured(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    output_channels: str,
+    layout: int,
+) -> None:
+    """A player whose own stream plays 5.1 or 7.1 plays no correction, so it plays no signal."""
+    player.fresh_start_protocol = SimpleNamespace(
+        protocol_id="protocol-1", layout_channel_count=lambda: layout
+    )
+    monkeypatch.setattr(
+        mass.streams.audio, "get_output_channels", Mock(return_value=output_channels)
+    )
+
+    with pytest.raises(
+        ActionUnavailable, match=ERROR_MESSAGES[ErrorCode.MULTI_CHANNEL_OUTPUT]
+    ) as refused:
+        await controller.start_session(PLAYER_ID)
+
+    assert refused.value.data == {"code": ErrorCode.MULTI_CHANNEL_OUTPUT.value}
+    assert controller.sessions == {}
+    cast("AsyncMock", mass.players.play_media).assert_not_awaited()
 
 
 async def test_room_session_guides_through_room_spots(
@@ -688,13 +720,13 @@ async def test_new_test_volume_needs_the_phone_check_again(
     session = await start_session(controller, volume=30)
     await measure_step(session)
     controller.set_volume(session.session_id, 20)
-    mass.players.cmd_volume_set.reset_mock()  # type: ignore[attr-defined]
+    mass.players.set_volume_instantly.reset_mock()  # type: ignore[attr-defined]
 
     await measure_step(session)
 
     assert session.spots == []
     assert session.checks.level is not None
-    levels = [call.args[1] for call in mass.players.cmd_volume_set.call_args_list]  # type: ignore[attr-defined]
+    levels = [call.args[1] for call in mass.players.set_volume_instantly.call_args_list]  # type: ignore[attr-defined]
     assert levels == [20]
 
 
@@ -1211,7 +1243,7 @@ async def test_switched_off_player_is_switched_on_to_measure_and_off_again(
 
     monkeypatch.setattr(mass.players, "cmd_power", AsyncMock(side_effect=_power))
     monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock(side_effect=_power))
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     session = await start_session(controller, volume=35)
     await measure_step(session)
 
@@ -1372,7 +1404,7 @@ async def test_failed_analysis_gives_the_player_back_before_the_session_ends(
     async def _set_volume(_player_id: str, volume_level: int) -> None:
         overrides.append(("volume", volume_level))
 
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
 
     session.controller.engine_lock.release()
     await asyncio.wait(analyses)
@@ -1443,14 +1475,15 @@ async def test_recording_runs_on_for_the_slowest_start_seen_and_the_spread(
     [
         ([(44100, 16), (22050, 16)], "mp3", ["mp3"], (44100, "PCM_16", "mp3")),
         ([(44100, 24), (48000, 24), (96000, 24)], "flac", ["flac"], (48000, "PCM_24", "flac")),
-        # AirPlay plays only ALAC, and its provider decodes the signal itself
-        ([(44100, 16)], "alac", ["alac"], (44100, "PCM_16", "flac")),
+        # AirPlay takes PCM from the server, which decodes the signal itself
+        ([(44100, 16)], "alac pushed", ["alac", "aac"], (44100, "PCM_16", "flac")),
+        ([(44100, 16)], "aac pushed", ["alac", "aac"], (44100, "PCM_16", "flac")),
         ([(48000, 24)], "ogg", ["ogg", "mp3"], (48000, "PCM_24", "mp3")),
         ([(44100, 16), (48000, 24)], "wav", ["flac", "wav"], (44100, "PCM_16", "wav")),
         # a Squeezebox set to WAV would play its header as audio
         ([(44100, 16), (48000, 24)], "wav raw", ["wav", "flac"], (48000, "PCM_24", "flac")),
     ],
-    ids=["mp3", "flac", "alac", "ogg", "wav", "raw_wav"],
+    ids=["mp3", "flac", "alac", "aac", "ogg", "wav", "raw_wav"],
 )
 async def test_test_signal_has_a_format_the_player_takes(
     mass: MusicAssistant,
@@ -1471,8 +1504,10 @@ async def test_test_signal_has_a_format_the_player_takes(
         ),
         output_codec=ContentType.try_parse(codec.partition(" ")[0]),
         reads_wav_header=not codec.endswith("raw"),
+        uses_http_streaming=not codec.endswith("pushed"),
         playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
-        requires_content_length=False,
+        playback_quirks=set(),
+        layout_channel_count=lambda: None,
     )
     formats: list[tuple[int, str, str]] = []
 
@@ -1686,7 +1721,7 @@ async def test_muted_player_is_unmuted_to_measure_and_muted_again(
         commands.append(("stop", None))
 
     monkeypatch.setattr(mass.players, "cmd_volume_mute", AsyncMock(side_effect=_mute))
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock(side_effect=_stop))
     session = await start_session(controller, volume=35)
     await measure_step(session)
@@ -1906,7 +1941,9 @@ async def test_player_that_cannot_be_switched_on_fails_only_the_step(
 @pytest.mark.parametrize(
     "error", [RuntimeError("no connection"), asyncio.CancelledError()], ids=["raised", "lost"]
 )
-@pytest.mark.parametrize("command", ["cmd_stop", "cmd_volume_mute", "cmd_volume_set", "play_media"])
+@pytest.mark.parametrize(
+    "command", ["cmd_stop", "cmd_volume_mute", "set_volume_instantly", "play_media"]
+)
 async def test_command_that_fails_with_any_error_fails_only_the_step(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
@@ -2024,7 +2061,7 @@ async def test_player_grouped_while_it_is_switched_on_keeps_its_volume(
 
     assert session.error == ErrorCode.GROUPED_PLAYER
     mute.assert_not_awaited()
-    cast("AsyncMock", mass.players.cmd_volume_set).assert_not_awaited()
+    cast("AsyncMock", mass.players.set_volume_instantly).assert_not_awaited()
 
 
 async def test_volume_chosen_before_the_noise_plays_leaves_the_music_alone(
@@ -2040,7 +2077,7 @@ async def test_volume_chosen_before_the_noise_plays_leaves_the_music_alone(
     await asyncio.sleep(0)
     await controller.cancel_session(session.session_id)
 
-    cast("AsyncMock", mass.players.cmd_volume_set).assert_not_awaited()
+    cast("AsyncMock", mass.players.set_volume_instantly).assert_not_awaited()
     assert session.volume == 40
 
 
@@ -2059,7 +2096,7 @@ async def test_volume_chosen_while_the_player_takes_the_one_before_it_is_set_as_
         player.state.volume_level = volume_level
 
     played_at: list[int] = []
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     monkeypatch.setattr(
         mass.players,
         "play_media",
@@ -2092,7 +2129,7 @@ async def test_volume_the_player_takes_slowly_is_not_set_again_after_a_cancel(
             await taken.wait()
         player.state.volume_level = volume_level
 
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     # the last choice is what the player still reports while it takes the first
     for volume in (25, 20):
         controller.set_volume(session.session_id, volume)
@@ -2220,7 +2257,7 @@ async def test_player_grouped_while_it_is_made_ready_plays_no_test_signal(
         player.state.volume_level = volume_level
         player.state.active_group = "group-1"
 
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     session = await start_session(controller, volume=35)
 
     await measure_step(session)
@@ -2339,7 +2376,7 @@ async def test_player_that_refuses_its_volume_is_still_muted_and_switched_off(
     session = await start_session(controller, volume=20)
     await measure_step(session)
     monkeypatch.setattr(
-        mass.players, "cmd_volume_set", AsyncMock(side_effect=PlayerCommandFailed("refused"))
+        mass.players, "set_volume_instantly", AsyncMock(side_effect=PlayerCommandFailed("refused"))
     )
 
     await controller.cancel_session(session.session_id)
@@ -2375,7 +2412,7 @@ async def test_cancel_goes_through_when_every_command_fails_with_any_error(
     failing = AsyncMock(side_effect=error)
     commands = {
         name: AsyncMock(side_effect=error)
-        for name in ("cmd_stop", "cmd_volume_set", "cmd_volume_mute", "cmd_power")
+        for name in ("cmd_stop", "set_volume_instantly", "cmd_volume_mute", "cmd_power")
     }
     for name, command in commands.items():
         monkeypatch.setattr(mass.players, name, command)
@@ -2398,7 +2435,7 @@ async def test_volume_the_session_never_changed_is_not_written_back(
 
     await controller.cancel_session(session.session_id)
 
-    cast("AsyncMock", mass.players.cmd_volume_set).assert_not_awaited()
+    cast("AsyncMock", mass.players.set_volume_instantly).assert_not_awaited()
 
 
 async def test_last_spot_leaves_nothing_to_measure_or_skip(

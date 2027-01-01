@@ -19,6 +19,7 @@ from music_assistant_models.audio_processing import (
     AudioQuality,
     AudioQueueProcessing,
 )
+from music_assistant_models.dsp import DSPState
 from music_assistant_models.enums import ContentType, CrossfadeMode, VolumeNormalizationMode
 
 from music_assistant.helpers.audio import get_bit_rate
@@ -54,6 +55,8 @@ class AudioOutputPlan:
     alters_audio: bool = False
     # the number of filter params of the player's DSP, which lead the list
     dsp_param_count: int = 0
+    # the player gets the audio of the source as it is, also in a lossy codec
+    passthrough: bool = False
 
 
 @dataclass(slots=True)
@@ -74,6 +77,7 @@ class _AudioOutputEntry:
     handoff_format: AudioFormat | None = None
     dsp_config_id: str | None = None
     alters_audio: bool = False
+    passthrough: bool = False
 
 
 @dataclass(slots=True)
@@ -240,6 +244,15 @@ class AudioProcessingManager:
             session.volume_normalization_mode = VolumeNormalizationMode.DISABLED
         self._publish_source(player_id, session)
 
+    def refresh_source(self, player_id: str) -> None:
+        """
+        Publish the audio details of a live AudioSource again, after its stream details changed.
+
+        :param player_id: Player that owns the source selection.
+        """
+        if (session := self._source_sessions.get(player_id)) is not None:
+            self._publish_source(player_id, session)
+
     def update_output(
         self,
         player_id: str,
@@ -292,6 +305,7 @@ class AudioProcessingManager:
                 handoff_format=deepcopy(output_plan.handoff_format),
                 dsp_config_id=output_plan.dsp_config_id,
                 alters_audio=output_plan.alters_audio,
+                passthrough=output_plan.passthrough,
             )
             entry.details.player_ids = [destination_player_id]
             entries[destination_player_id] = entry
@@ -663,6 +677,25 @@ class AudioProcessingManager:
         return current_changed
 
 
+def passthrough_output_plan(player_id: str, output_format: AudioFormat) -> AudioOutputPlan:
+    """
+    Return the output of a player that a file is passed through to.
+
+    :param player_id: The player.
+    :param output_format: The format of the file.
+    """
+    return AudioOutputPlan(
+        filter_params=[],
+        output_details=AudioOutputDetails(
+            player_ids=[player_id],
+            dsp=AudioDSPDetails(state=DSPState.DISABLED),
+            output_format=output_format,
+        ),
+        input_format=output_format,
+        passthrough=True,
+    )
+
+
 def get_audio_quality(audio_format: AudioFormat | None) -> AudioQuality:
     """
     Classify an audio format using server-owned codec semantics.
@@ -858,6 +891,8 @@ def _is_bit_perfect(
     source_format = streamdetails.audio_format
     queue_processing = item.queue_processing
     output_format = output.details.output_format
+    if output.passthrough:
+        return True
     if output_format is None or queue_processing is None or queue_processing.pcm_format is None:
         return None
     if item.alters_audio or output.alters_audio:
@@ -904,6 +939,7 @@ def _is_bit_perfect(
     dsp_alters_audio = (
         bool(details.dsp.filters)
         or details.dsp.loudness_bass_db is not None
+        or bool(details.dsp.speaker_delays_ms)
         or details.dsp.room_correction_name is not None
     )
     return not (dsp_alters_audio or details.source_channel is not None)

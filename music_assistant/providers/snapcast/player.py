@@ -287,6 +287,7 @@ class SnapCastPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Stop processing the state updates of the snapclient."""
         await super().on_detach()
+        self._cancel_return_to_stream()
         if self._update_worker:
             self._update_worker.cancel()
             self._update_worker = None
@@ -314,6 +315,12 @@ class SnapCastPlayer(PlayerProtocol):
                 grp.stream == ma_stream.stream_id for grp in self.snap_provider._snapserver.groups
             ):
                 ma_stream.request_stop_stream()
+                if ma_stream.has_control_script:
+                    self.mass.create_task(
+                        self._return_to_stream(ma_stream),
+                        task_id=self._return_to_stream_task_id,
+                        abort_existing=True,
+                    )
             return
 
         self.poke_player_update()
@@ -404,6 +411,7 @@ class SnapCastPlayer(PlayerProtocol):
             msg = "A synced player cannot receive play commands directly"
             raise RuntimeError(msg)
 
+        self._cancel_return_to_stream()
         ma_stream = await self.snap_provider.get_snapcast_media_stream(
             media, filter_settings_owner=self.protocol_id
         )
@@ -525,9 +533,11 @@ class SnapCastPlayer(PlayerProtocol):
                 )
                 is not None
             ):
-                await self.mass.player_queues.play_index(
-                    resume_queue.queue_id, resume_item.queue_item_id, resume_pos
-                )
+                # resumed by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.player_queues.play_index(
+                        resume_queue.queue_id, resume_item.queue_item_id, resume_pos
+                    )
             else:
                 await self._restore_snap_stream(player_group, prev_snap_stream_id)
         finally:
@@ -545,6 +555,45 @@ class SnapCastPlayer(PlayerProtocol):
     def poke_player_update(self) -> None:
         """Signal that a player state update should be processed."""
         self._poke_evt.set()
+
+    @property
+    def _return_to_stream_task_id(self) -> str:
+        """Return the id of the task that puts the group back on its stream after a stop."""
+        return f"snapcast_return_to_stream_{self.protocol_id}"
+
+    def _cancel_return_to_stream(self) -> None:
+        """Keep the group where it is, also when a stop was about to put it back."""
+        self.mass.cancel_task(self._return_to_stream_task_id)
+
+    async def _return_to_stream(self, ma_stream: SnapcastMAStream) -> None:
+        """
+        Put the group back on the stream it was stopped on, once that stream is idle.
+
+        A Snapcast client only has the controls and the title of the stream its group is on.
+
+        :param ma_stream: The stream of the queue the group was stopped on.
+        """
+        queue_id = ma_stream.source_id
+        assert queue_id is not None  # for type checking
+        queue_player_id = self.mass.player_queues.player_id_for(queue_id)
+        await ma_stream.wait_until_idle()
+        group = self.snap_client.group
+        stream_id = ma_stream.stream_id
+        if (
+            group is None
+            or stream_id is None
+            or group.name != self.protocol_id
+            or group.stream != "default"
+            or self.snap_provider.get_snap_ma_stream(stream_id) is not ma_stream
+            # a move of the queue stops this player first, and the clients of this group
+            # would then control the player that holds the queue by now
+            or self.mass.player_queues.player_id_for(queue_id) != queue_player_id
+            # another player plays the queue by now
+            or ma_stream.filter_settings_owner != self.protocol_id
+        ):
+            return
+        await group.set_stream(stream_id)
+        self.poke_player_update()
 
     def _handle_player_update(self, snap_client: SnapclientProto) -> None:
         """Forward snap_client updates."""

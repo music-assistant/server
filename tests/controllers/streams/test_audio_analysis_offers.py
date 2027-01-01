@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Coroutine
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,6 +37,8 @@ def _aa_provider(
     prov.media_types = media_types
     prov.start_analysis = AsyncMock(return_value=True)
     prov.process_pcm_chunk = AsyncMock()
+    prov.takes_analysis_audio = False
+    prov.feed_pcm_chunk = partial(AudioAnalysisProvider.feed_pcm_chunk, prov)
     prov.finalize = AsyncMock()
     prov.cancel = AsyncMock()
     return prov

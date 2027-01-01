@@ -16,6 +16,7 @@ from aiosendspin.server import (
     ClientDisconnectedEvent,
     SignalState,
     SourceSignalChangedEvent,
+    SourceStream,
     SourceStreamEndedEvent,
     SourceStreamStartedEvent,
 )
@@ -38,11 +39,19 @@ from music_assistant.controllers.players import PlayerController
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.sendspin.constants import (
     CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_DELAY,
     CONF_SOURCE_NAME,
     DEFAULT_SOURCE_NAME,
+    SOURCE_DELAY_LOW,
+    SOURCE_DELAY_NORMAL,
 )
 from music_assistant.providers.sendspin.provider import SendspinProvider
-from music_assistant.providers.sendspin.sources import OUTPUT_FORMAT, TARGET_LATENCY_MS
+from music_assistant.providers.sendspin.sources import (
+    BRIDGE_LATENCY_MS,
+    CHUNK_DURATION_MS,
+    OUTPUT_FORMAT,
+    STALL_CATCH_UP_S,
+)
 
 from .source_fakes import (
     _FakeClient,
@@ -87,6 +96,23 @@ class _StubBridge:
 def fake_client() -> _FakeClient:
     """Return a connected client with an active source role."""
     return _FakeClient("client-1", name="Turntable")
+
+
+@pytest.fixture
+async def clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Return a clock that only moves by what a source stream sleeps, and by the test itself."""
+    clock = SimpleNamespace(now=0.0, on_sleep=lambda: None)
+    real_sleep = asyncio.sleep
+
+    async def _sleep(delay: float) -> None:
+        clock.now += delay
+        clock.on_sleep()
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock.now)
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    monkeypatch.setattr(sources_module, "raw_clock_ns", lambda: round(clock.now * 1e9))
+    return clock
 
 
 async def _sendspin_provider() -> SendspinProvider:
@@ -513,22 +539,41 @@ async def _start_streaming(
     return bridge
 
 
-async def test_bridge_holds_the_target_latency(
+async def test_bridge_holds_what_the_delay_of_the_input_asks_for(
     fake_client: _FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The clock bridge of a started source buffers the target latency."""
+    """The clock bridge follows the setting, and a change of it while the input plays."""
     latencies: list[int] = []
+    bridges: list[_StubBridge] = []
 
     def _bridge(**kwargs: Any) -> _StubBridge:
         latencies.append(kwargs["target_latency_ms"])
-        return _StubBridge()
+        bridges.append(_StubBridge())
+        return bridges[-1]
 
     monkeypatch.setattr(sources_module, "AsrcSourceBridge", _bridge)
     sources = await make_sources([fake_client])
     await sources.on_source_selected("client-1", "player-1", "queue-1", "session-1")
-    fake_client.emit(SourceStreamStartedEvent(audio_format=NATIVE_FORMAT, handle=_fake_handle([])))
+    handle = SourceStream(NATIVE_FORMAT)
+    fake_client.emit(SourceStreamStartedEvent(audio_format=NATIVE_FORMAT, handle=handle))
+    before, after = (b"\x01\x02\x03\x04", 1_000_000), (b"\x05\x06\x07\x08", 1_020_000)
+    handle._push(*before)
     await _settle()
-    assert latencies == [TARGET_LATENCY_MS]
+    assert latencies == [BRIDGE_LATENCY_MS[SOURCE_DELAY_NORMAL]]
+
+    # a change of another setting leaves the audio alone
+    sources.on_client_config_updated("client-1")
+    await _settle()
+    assert len(latencies) == 1
+
+    get_config(sources).values[("client-1", CONF_SOURCE_DELAY)] = SOURCE_DELAY_LOW
+    sources.on_client_config_updated("client-1")
+    await _settle()
+    assert latencies[1:] == [BRIDGE_LATENCY_MS[SOURCE_DELAY_LOW]]
+    # the client sends on in the same stream
+    handle._push(*after)
+    await _settle()
+    assert [bridge.fed for bridge in bridges] == [[before], [after]]
 
 
 async def test_stream_fails_when_the_source_never_starts(
@@ -559,7 +604,7 @@ def _record_bridge_outputs(sources: Any, monkeypatch: pytest.MonkeyPatch) -> lis
     """Make the sources build stub bridges and return the output rates they were built for."""
     rates: list[int] = []
 
-    def _create(_input_format: Any, output_format: AudioFormat) -> _StubBridge:
+    def _create(_input_format: Any, output_format: AudioFormat, _latency_ms: int) -> _StubBridge:
         rates.append(output_format.sample_rate)
         return _StubBridge()
 
@@ -615,20 +660,11 @@ async def test_details_kept_across_a_pause_rebuild_the_bridge(
 
 
 async def test_stream_paces_by_the_frames_it_reads(
-    fake_client: _FakeClient, monkeypatch: pytest.MonkeyPatch
+    fake_client: _FakeClient, clock: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """At 44.1 kHz a chunk rounds down to whole frames, and the pacing must follow it."""
     sources = await make_sources([fake_client])
     await _start_streaming(sources, fake_client, monkeypatch)
-    clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock.now)
-    real_sleep = asyncio.sleep
-
-    async def _sleep(delay: float) -> None:
-        clock.now += delay
-        await real_sleep(0)
-
-    monkeypatch.setattr(asyncio, "sleep", _sleep)
     played = AudioFormat(
         content_type=ContentType.PCM_S24LE, sample_rate=44100, bit_depth=24, channels=2
     )
@@ -636,6 +672,72 @@ async def test_stream_paces_by_the_frames_it_reads(
     # The loop waits after each chunk but the last.
     frames_waited_for = sum(len(chunk) for chunk in chunks[:-1]) // 4
     assert clock.now == pytest.approx(frames_waited_for / 44100)
+
+
+async def test_audio_is_due_at_the_pace_it_is_pulled_at(
+    fake_client: _FakeClient, clock: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stall leaves the play times where they were, and lets the held up audio in first."""
+    sources = await make_sources([fake_client])
+    bridge = await _start_streaming(sources, fake_client, monkeypatch)
+    stream = sources.get_audio_stream(_stream_details())
+    timing = sources.get_timing("client-1")
+    assert timing is not None
+
+    for index in range(20):
+        if index == 5:
+            bridge.occupancy_us = 50_000
+            clock.now += 0.3
+            # the source's audio of the stall comes in while the stream waits for it
+            clock.on_sleep = lambda: setattr(bridge, "occupancy_us", 500_000)
+        await anext(stream)
+    await stream.aclose()
+
+    frames = 48000 * CHUNK_DURATION_MS // 1000
+    due = [timing.play_time(index * frames, frames, 48000) for index in range(20)]
+    assert due == [(0, round(index * CHUNK_DURATION_MS * 1e6)) for index in range(20)]
+    # and the stream caught up with them
+    assert clock.now == pytest.approx(19 * CHUNK_DURATION_MS / 1000)
+
+
+async def test_a_stall_the_source_has_no_audio_for_moves_the_play_times(
+    fake_client: _FakeClient, clock: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catching up on audio that is not there would play silence instead of what comes next."""
+    sources = await make_sources([fake_client])
+    await _start_streaming(sources, fake_client, monkeypatch)
+    stream = sources.get_audio_stream(_stream_details())
+    timing = sources.get_timing("client-1")
+    assert timing is not None
+
+    await anext(stream)
+    clock.now += 0.3
+    await anext(stream)
+    await stream.aclose()
+
+    frames = 48000 * CHUNK_DURATION_MS // 1000
+    assert timing.play_time(frames, frames, 48000) == (0, round((0.3 + STALL_CATCH_UP_S) * 1e9))
+
+
+async def test_silence_of_the_server_counts_in_the_stream_it_went_into(
+    fake_client: _FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stream that was replaced does not move the play times of the one that replaced it."""
+    sources = await make_sources([fake_client])
+    await _start_streaming(sources, fake_client, monkeypatch)
+    replaced = sources.get_audio_stream(_stream_details())
+    stream = sources.get_audio_stream(_stream_details())
+    timing = sources.get_timing("client-1")
+    assert timing is not None
+
+    sources.on_silence(replaced, 0, 480)
+    sources.on_silence(stream, 0, 4800)
+    await anext(stream)
+    await stream.aclose()
+
+    found = timing.play_time(0, 9600, 48000)
+    assert found is not None
+    assert found[0] == 4800
 
 
 async def test_source_stream_end_flushes_the_live_bridge(

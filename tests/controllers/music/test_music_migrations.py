@@ -1538,6 +1538,54 @@ async def test_migration_of_the_length_of_plays_survives_missing_tables(
     assert ("duration" in columns) is has_play_history
 
 
+@pytest.mark.parametrize(
+    ("domain", "metadata", "expected"),
+    [
+        ("audible", '{"description":"","label":"x"}', '{"label":"x"}'),
+        ("audible", '{"description":"None","label":"x"}', '{"label":"x"}'),
+        ("audible", '{"description":"A voyage."}', '{"description":"A voyage."}'),
+        ("other", '{"description":"None"}', '{"description":"None"}'),
+        ("audible", "{broken", "{broken"),
+        ("audible", None, None),
+    ],
+)
+async def test_migration_clears_placeholder_descriptions_of_audible_books(
+    database: DatabaseConnection, domain: str, metadata: str | None, expected: str | None
+) -> None:
+    """Only a placeholder description of an Audible book is cleared, also on a second run."""
+    await database.execute("ALTER TABLE audiobooks ADD COLUMN metadata json")
+    await database.execute(
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS} "
+        "(media_type TEXT, item_id INTEGER, provider_domain TEXT)"
+    )
+    await database.insert("audiobooks", {"item_id": 1, "metadata": metadata})
+    await database.insert(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {"media_type": "audiobook", "item_id": 1, "provider_domain": domain},
+    )
+    logger = MagicMock()
+
+    for _ in range(2):
+        await migrate_database(
+            MagicMock(), database, logger, prev_version=77, create_tables=AsyncMock()
+        )
+        row = await database.get_row("audiobooks", {"item_id": 1})
+        assert row is not None
+        assert row["metadata"] == expected
+    logger.warning.assert_not_called()
+
+
+async def test_migration_of_audible_descriptions_survives_missing_columns(
+    database: DatabaseConnection,
+) -> None:
+    """The step for the Audible descriptions does not fail without the columns it reads."""
+    logger = MagicMock()
+    await migrate_database(
+        MagicMock(), database, logger, prev_version=77, create_tables=AsyncMock()
+    )
+    logger.warning.assert_called_once()
+
+
 async def test_migration_drops_the_token_from_audiobookshelf_image_urls(
     database: DatabaseConnection,
 ) -> None:

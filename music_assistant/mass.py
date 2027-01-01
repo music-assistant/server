@@ -61,6 +61,7 @@ from music_assistant.constants import (
     CONF_PROVIDERS,
     CONF_SERVER_ID,
     CONFIGURABLE_CORE_CONTROLLERS,
+    DEFAULT_HOST,
     DEFAULT_PROVIDERS,
     MASS_LOGGER_NAME,
     MASS_VERSION,
@@ -104,12 +105,13 @@ from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver import WebserverController
+from music_assistant.controllers.webserver.controller import DEFAULT_SERVER_PORT
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
     system_auth_context,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.api import APICommandHandler, api_command
 from music_assistant.helpers.build_info import get_official_build_info
@@ -138,6 +140,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
+from music_assistant.models.auth_provider import AuthProvider
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player_provider import PlayerProvider
@@ -154,6 +157,8 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.controllers.community_catalog.models import CommunityProvider
+    from music_assistant.controllers.streams.analysis_worker_mode import AnalysisWorker
+    from music_assistant.controllers.streams.analysis_worker_page import AnalysisWorkerPage
     from music_assistant.models.core_controller import CoreController
 
 isdir = wrap(os.path.isdir)
@@ -182,6 +187,8 @@ PROVIDER_ASYNC_INIT_TIMEOUT = 300
 # Seconds before each retry of a failed provider load; the last delay repeats.
 PROVIDER_RETRY_DELAYS = (10, 30, 60, 120)
 PROVIDER_RETRY_JITTER = 3
+# Folder inside the data and the cache folder that holds the files of an analysis worker.
+ANALYSIS_WORKER_DIR = "analysis_worker"
 
 _R = TypeVar("_R")
 _ProviderT = TypeVar("_ProviderT", bound=Provider)
@@ -202,6 +209,11 @@ def is_audio_analysis_provider(
 ) -> TypeGuard[AudioAnalysisProvider]:
     """Type guard that returns true if a provider is an audio analysis provider."""
     return provider.type == ProviderType.AUDIO_ANALYSIS
+
+
+def is_auth_provider(provider: ProviderInstanceType) -> TypeGuard[AuthProvider]:
+    """Type guard that returns true if a provider is an auth provider."""
+    return provider.type == ProviderType.AUTH
 
 
 class _UnexpectedSetupError(SetupFailedError):
@@ -300,6 +312,9 @@ class MusicAssistant:
     ai: AIController
     provider_proxy: ProviderProxyController
     room_correction: RoomCorrectionController
+    # only on a Music Assistant that runs as an analysis worker
+    analysis_worker: AnalysisWorker
+    analysis_worker_page: AnalysisWorkerPage
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -476,6 +491,8 @@ class MusicAssistant:
         TimelineRateKeeper(self).start()
         # load builtin providers (always needed, also in safe mode)
         await self._load_builtin_providers()
+        # load auth providers (also in safe mode), so the login page offers every sign-in method
+        await self._load_auth_providers()
         # load regular providers (skip when in safe mode)
         # providers are loaded in background tasks so they won't block
         # the startup if they fail or take a long time to load
@@ -554,6 +571,85 @@ class MusicAssistant:
         if self._http_session_no_ssl and not self._http_session_no_ssl.closed:
             await self._http_session_no_ssl.close()
         # the teardown above can schedule new timers (e.g. when stopping playback)
+        self._cancel_tracked_timers()
+        if (runtime_path := getattr(self, "runtime_path", None)) is not None:
+            await asyncio.to_thread(shutil.rmtree, runtime_path, ignore_errors=True)
+        self._set_state(CoreState.STOPPED)
+
+    async def start_analysis_worker(
+        self, bind_ip: str = DEFAULT_HOST, port: int = DEFAULT_SERVER_PORT
+    ) -> None:
+        """
+        Start running as an analysis worker, in place of a server.
+
+        A worker only analyses audio for the server it is paired with: it has no library, no
+        players and no API, and announces nothing. It serves one page, on which it is paired
+        with a server. It keeps its own files in a folder of its own inside the data and the
+        cache folder, apart from those of a server.
+
+        :param bind_ip: The IP address the page listens on, every address by default.
+        :param port: The port of the page.
+        :raises OSError: When the page can not listen there, as when the port is in use.
+        """
+        # a server never imports the worker
+        from music_assistant.controllers.streams.analysis_worker_mode import (  # noqa: PLC0415
+            AnalysisWorker,
+        )
+        from music_assistant.controllers.streams.analysis_worker_page import (  # noqa: PLC0415
+            AnalysisWorkerPage,
+        )
+
+        self.loop = asyncio.get_running_loop()
+        self.loop_thread_id = threading.get_ident()
+        self.version = MASS_VERSION
+        self.storage_path = os.path.join(self.storage_path, ANALYSIS_WORKER_DIR)
+        self.cache_path = os.path.join(self.cache_path, ANALYSIS_WORKER_DIR)
+        await self._setup_storage()
+        self.config = ConfigController(self)
+        await self.config.setup()
+        LOGGER.info("Starting Music Assistant as analysis worker, version %s", self.version)
+        # only started: it finds the servers on the network and registers no service
+        self.discovery = DiscoveryController(self)
+        await self.discovery.start_zeroconf()
+        await self.__load_provider_manifests()
+        # the providers expect a cache, and the analysis controller of a streams controller;
+        # that one is not set up, so it serves no stream and opens no database
+        self.cache = CacheController(self)
+        self.cache.config = await self.config.get_core_config(self.cache.domain)
+        await self.cache.setup(self.cache.config)
+        self.streams = StreamsController(self)
+        self.analysis_worker = AnalysisWorker(self)
+        await self.analysis_worker.start()
+        self.analysis_worker_page = AnalysisWorkerPage(self, self.analysis_worker)
+        await self.analysis_worker_page.start(bind_ip, port)
+        self._set_state(CoreState.RUNNING)
+
+    async def stop_analysis_worker(self) -> None:
+        """Stop running as an analysis worker."""
+        LOGGER.info("Stop called, cleaning up...")
+        self._set_state(CoreState.STOPPING)
+        for task in list(self._tracked_tasks.values()):
+            task.cancel()
+        # a failed start may not have come to every part, so each one is closed independently
+        closing: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        if (page := getattr(self, "analysis_worker_page", None)) is not None:
+            closing.append(("page of the analysis worker", page.close))
+        if (analysis_worker := getattr(self, "analysis_worker", None)) is not None:
+            closing.append(("analysis worker", analysis_worker.close))
+        for provider in self._providers.values():
+            provider.unloading = True
+            closing.append((f"{provider.domain} provider", provider.unload))
+        if (streams := getattr(self, "streams", None)) is not None:
+            closing.append(("audio analysis controller", streams.audio_analysis.close))
+        for controller_name in ("discovery", "config", "cache"):
+            if (controller := getattr(self, controller_name, None)) is not None:
+                closing.append((f"{controller_name} controller", controller.close))
+        for name, close in closing:
+            try:
+                await close()
+            except Exception:
+                LOGGER.exception("Error while closing the %s", name)
+        self._providers.clear()
         self._cancel_tracked_timers()
         if (runtime_path := getattr(self, "runtime_path", None)) is not None:
             await asyncio.to_thread(shutil.rmtree, runtime_path, ignore_errors=True)
@@ -661,7 +757,8 @@ class MusicAssistant:
         """
         Run a menu action of a provider instance for a media item, as the calling user.
 
-        Answers nothing, or the outcome to show the user (a message and/or a url to open once).
+        Answers nothing, or the outcome to show the user (a message, and/or a url or a path of
+        the provider's page to open once).
 
         :param instance_id: The provider instance that declares the action.
         :param action_id: The id of the action in the manifest of the provider.
@@ -702,7 +799,7 @@ class MusicAssistant:
         result = await provider.handle_menu_action(action_id, uri, player_id)
         if result is not None:
             result.translation_owner = result.translation_owner or provider.translation_owner
-            result = without_insecure_open_url(provider, result)
+            result = checked_action_result(provider, result)
         return result
 
     @api_command("providers/open_page", required_scope=Scope.PROVIDERS_READ)
@@ -1312,7 +1409,8 @@ class MusicAssistant:
                 exc_info=_provider_error_traceback(exc),
             )
             return
-        for dep_prov_conf in prov_configs:
+        # an auth provider goes first, so its sign-in is not kept waiting by a slow dependent
+        for dep_prov_conf in sorted(prov_configs, key=lambda conf: conf.type != ProviderType.AUTH):
             if not dep_prov_conf.enabled:
                 continue
             manifest = self.get_provider_manifest(dep_prov_conf.domain)
@@ -1457,6 +1555,27 @@ class MusicAssistant:
             if dep_prov.manifest.depends_on == prov_conf.domain:
                 await self.unload_provider(dep_prov.instance_id)
 
+    async def load_worker_provider(self, domain: str) -> AudioAnalysisProvider | None:
+        """
+        Load an audio analysis provider with its default settings, for an analysis worker.
+
+        :param domain: Domain of the provider.
+        :returns: The loaded provider, or None for a provider that does not take the analysis
+            audio, which a worker can not run.
+        :raises UnsupportedSystemError: When this machine can not run the provider.
+        """
+        await self.config.create_builtin_provider_config(domain)
+        conf = (await self.config.get_provider_configs(provider_domain=domain))[0]
+        provider = await self._create_provider_instance(conf, self._provider_manifests[domain])
+        # before its init, which may ask for what only the analysis of a whole file needs
+        if not isinstance(provider, AudioAnalysisProvider) or not provider.takes_analysis_audio:
+            return None
+        async with _provider_load_step(domain, "initialize", PROVIDER_ASYNC_INIT_TIMEOUT):
+            await provider.handle_async_init()
+        self._providers[provider.instance_id] = provider
+        provider.available = True
+        return provider
+
     async def unload_provider(self, instance_id: str, is_removed: bool = False) -> None:
         """Unload a provider."""
         # this waits (bounded) for a running sync to unwind: provider.unload() below tears
@@ -1495,6 +1614,8 @@ class MusicAssistant:
                 if provider.domain in self._provider_ready_events:
                     self._provider_ready_events[provider.domain].clear()
                 self._providers.pop(instance_id, None)
+                if is_auth_provider(provider):
+                    self.webserver.auth.on_auth_provider_changed(instance_id, loaded=False)
                 self.discovery.on_provider_unload(instance_id)
                 self.webserver.provider_pages.drop_instance(instance_id)
                 if instance_id in self._frozen_provider_ids:
@@ -1665,6 +1786,25 @@ class MusicAssistant:
             for conf in builtin_configs:
                 tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
 
+    async def _load_auth_providers(self) -> None:
+        """
+        Load the regular (non-builtin) auth providers and wait for them to complete.
+
+        They load in safe mode too, so no sign-in method is missing from the login page.
+        A failing auth provider does not fail the setup.
+        """
+        prov_configs = await self.config.get_provider_configs(provider_type=ProviderType.AUTH)
+        auth_configs = [
+            prov_conf
+            for prov_conf in prov_configs
+            if prov_conf.enabled
+            and (manifest := self._provider_manifests.get(prov_conf.domain))
+            and not manifest.builtin
+        ]
+        async with asyncio.TaskGroup() as tg:
+            for conf in auth_configs:
+                tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
+
     async def _load_providers(self) -> None:
         """
         Load regular (non-builtin) providers from config.
@@ -1702,6 +1842,7 @@ class MusicAssistant:
             prov_conf
             for prov_conf in prov_configs
             if prov_conf.enabled
+            and prov_conf.type != ProviderType.AUTH
             and (
                 not (manifest := self._provider_manifests.get(prov_conf.domain))
                 or not manifest.builtin
@@ -1754,6 +1895,28 @@ class MusicAssistant:
             # automatically when the dependency is loaded
             return
 
+        provider = await self._create_provider_instance(conf, prov_manifest, auto_setup=auto_setup)
+
+        # run async setup
+        async with _provider_load_step(domain, "initialize", PROVIDER_ASYNC_INIT_TIMEOUT):
+            await provider.handle_async_init()
+
+        if isinstance(provider, MusicProvider):
+            try:
+                # before the instance goes live, so it never serves another account
+                await self.music.check_provider_account(provider)
+            except Exception:
+                # the instance is not registered yet, so nothing else would unload it
+                await provider.unload()
+                raise
+
+        await self._register_loaded_provider(provider, conf)
+
+    async def _create_provider_instance(
+        self, conf: ProviderConfig, prov_manifest: ProviderManifest, *, auto_setup: bool = False
+    ) -> ProviderInstanceType:
+        """Create the instance of a provider with its stored config, ready for its async init."""
+        domain = conf.domain
         # seed the config with its stored raw values so any construction-time option reads
         # in setup()/__init__ see them (the fully-typed entries are only resolvable once the
         # instance exists, and are applied by rehydrate_provider_config just below)
@@ -1783,21 +1946,7 @@ class MusicAssistant:
             # value is missing or malformed when a provider refuses to load
             msg = f"Configuration is invalid: {err}"
             raise SetupFailedError(msg) from err
-
-        # run async setup
-        async with _provider_load_step(domain, "initialize", PROVIDER_ASYNC_INIT_TIMEOUT):
-            await provider.handle_async_init()
-
-        if isinstance(provider, MusicProvider):
-            try:
-                # before the instance goes live, so it never serves another account
-                await self.music.check_provider_account(provider)
-            except Exception:
-                # the instance is not registered yet, so nothing else would unload it
-                await provider.unload()
-                raise
-
-        await self._register_loaded_provider(provider, conf)
+        return provider
 
     async def _register_loaded_provider(
         self, provider: ProviderInstanceType, conf: ProviderConfig
@@ -1863,6 +2012,8 @@ class MusicAssistant:
                 )
             provider.initialized.set()
             self.get_provider_ready_event(provider.domain).set()
+            if is_auth_provider(provider):
+                self.webserver.auth.on_auth_provider_changed(provider.instance_id, loaded=True)
             # announce the provider to clients only now: loaded_in_mass() is where a
             # provider registers its API commands, so signalling any earlier lets a client
             # reacting to the event call a command that is not registered yet
