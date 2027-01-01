@@ -85,6 +85,19 @@ async def test_active_state_marker_delivered(pipe_path: str) -> None:
         await reader.stop()
 
 
+async def test_client_session_is_delivered(pipe_path: str) -> None:
+    """The start and the end of an AirPlay client's session are delivered."""
+    updates: list[dict[str, Any]] = []
+    reader = MetadataReader(pipe_path, logging.getLogger("test"), updates.append)
+    await reader.start()
+    try:
+        await _write(pipe_path, _item("ssnc", "pbeg") + _item("ssnc", "pend"))
+        await _wait_for(lambda: len(updates) == 2)
+        assert updates == [{"client_connected": True}, {"client_connected": False}]
+    finally:
+        await reader.stop()
+
+
 async def test_flush_and_resume_are_delivered(pipe_path: str) -> None:
     """A flush and a resume of the AirPlay client are delivered as play_state updates."""
     updates: list[dict[str, Any]] = []

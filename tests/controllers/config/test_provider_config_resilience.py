@@ -33,6 +33,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_PROVIDERS,
@@ -66,6 +67,7 @@ async def test_migrate_leaves_valid_provider_configs_alone() -> None:
     data: dict[str, Any] = {
         CONF_DSP_GAINS_MIGRATED: True,
         CONF_DSP_LIMITER_MIGRATED: True,
+        CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: True,
         CONF_PROVIDERS: {
             "filesystem_local--1": {
                 "domain": "filesystem_local",

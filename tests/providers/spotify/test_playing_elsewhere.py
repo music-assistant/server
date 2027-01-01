@@ -184,6 +184,21 @@ async def test_a_device_without_a_name_is_still_named() -> None:
     assert await prov.playing_elsewhere(alternative_available=True) == "another device"
 
 
+@pytest.mark.parametrize(
+    ("answer", "idle"),
+    [
+        ({}, True),
+        (ON_PHONE, False),
+        (_playback("Phone", is_playing=False), False),
+        (RetriesExhausted("Spotify rate limited the shared client"), False),
+    ],
+    ids=["nothing_active", "playing", "paused", "no_answer"],
+)
+async def test_an_account_is_idle_only_when_spotify_says_so(answer: Any, *, idle: bool) -> None:
+    """A device that plays or is paused uses the account, and no answer confirms nothing."""
+    assert await _make_provider(answer=answer).account_is_idle() is idle
+
+
 async def test_the_option_is_offered_for_soloist_only() -> None:
     """Librespot never takes the account over, so there is nothing to decide there."""
     soloist = await _make_provider().get_config_entries()

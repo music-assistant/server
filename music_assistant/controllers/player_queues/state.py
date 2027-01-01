@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import logging
 from dataclasses import MISSING, dataclass, field, fields
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
+    Audiobook,
     ItemMapping,
     MediaItemType,
+    Podcast,
+    Radio,
     media_from_dict,
 )
 from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
@@ -28,6 +32,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    ATTR_SHOWN_AS,
     MASS_LOGGER_NAME,
 )
 from music_assistant.controllers.player_queues.constants import CACHE_FORMAT_VERSION
@@ -69,6 +74,36 @@ class RunningPlay(NamedTuple):
     seek_time: float = 0
 
 
+class QueueStep(Enum):
+    """Where a step within a queue (next, previous) stands that does not play its item yet."""
+
+    WAITING = auto()  # the queue shows the item, its start on the player is still to come
+    STARTING = auto()  # the item starts on the player; a further step takes its place
+    DROPPED = auto()  # the step gave way to another command, which ends the transition to the item
+
+
+class DetachedPosition(NamedTuple):
+    """Where a player is in a stream session, for when it comes back from a detach without a position."""
+
+    session_id: str
+    elapsed_time: float
+    elapsed_time_last_updated: float
+    # a paused player stays where it is
+    paused: bool
+
+
+@dataclass(slots=True)
+class ListeningSession:
+    """Uninterrupted play of one audiobook, podcast or radio, credited to the user who added it."""
+
+    listened_item: Audiobook | Podcast | Radio | ItemMapping
+    userid: str
+    started_at: float
+    last_seen_at: float
+    last_written_at: float
+    seconds: float = 0
+
+
 @dataclass(slots=True)
 class PlayerQueueData:
     """The complete server-side record for a queue: the wire `PlayerQueue` plus all server-only state."""
@@ -104,11 +139,19 @@ class PlayerQueueData:
 
     # runtime-only fields below; not persisted, reset to these defaults on restart
     prev_state: CompareState | None = None
+    listening_session: ListeningSession | None = None
     transitioning: bool = False
     # the queue's own play action runs (a skip, a seek, a resume, a replace, a play now): it
     # goes on to the track that action plays, though its player can still report a pause until
     # that track plays
     own_play_action: bool = False
+    # where a step within the queue (next, previous) stands, None once its item plays, and when
+    # (monotonic) the last one was asked for
+    step: QueueStep | None = None
+    last_step_time: float | None = None
+    # when (monotonic) the player was sent the item that starts. Kept when a further step or a
+    # stop breaks that start off, as the player can still be about to play the item
+    start_sent_at: float | None = None
     # a command (a pause, a stop) halted the playback of the queue's items and it has not played
     # since: the queue keeps its place, and its player going idle is not the end of the queue
     halted_by_command: bool = False
@@ -141,6 +184,9 @@ class PlayerQueueData:
     # the play log entry the player's flow stream position was last found in; each pass of a
     # repeating item has an entry of its own
     flow_log_entry_playing: PlayLogEntry | None = None
+    # the position in the flow stream its player had when its protocol detached: a device that
+    # plays on meanwhile can come back without one
+    detached_position: DetachedPosition | None = None
     # the play of the current item that runs on while the stream details of an item that repeats
     # itself already start its next play
     running_play: RunningPlay | None = None
@@ -312,6 +358,8 @@ class PlayerQueueData:
                 item.userid = state_data.get("userid")
             if queue_id is not None:
                 item.queue_id = queue_id
+            # whatever hid the item ended with the restart, so nothing would show it again
+            item.extra_attributes.pop(ATTR_SHOWN_AS, None)
             if item.media_type == MediaType.AUDIO_SOURCE:
                 # a live source plays when it is selected on a player, never from a queue: one
                 # that a stored queue still holds stays in its place as an unavailable item
@@ -414,6 +462,7 @@ FIELDS_THAT_MOVE: Final = frozenset(
         "play_action_refcount",
         "running_play",
         "last_counted_play",
+        "listening_session",
         "flow_buffer_completed",
         "flow_queue_exhausted",
         "flow_started_over",
@@ -457,7 +506,11 @@ FIELDS_RESET_BY_A_MOVE: Final = frozenset(
         "prev_state",
         "flow_mode_stream_log",
         "flow_log_entry_playing",
+        "detached_position",
         "transitioning",
+        "step",
+        "last_step_time",
+        "start_sent_at",
         "session_id",
         "started_session_id",
         "played_session_id",

@@ -345,7 +345,7 @@ async def remove_from_playlist(
         )
     if not to_remove:
         raise ToolError(f"Nothing to remove from the playlist {target.name}")
-    # the uris make the removal fail when the playlist changed since it was listed
+    # the uris keep the removal to these items when the playlist changed since it was listed
     await mass.music.playlists.remove_playlist_tracks(
         target.item_id, tuple(to_remove), list(to_remove.values())
     )

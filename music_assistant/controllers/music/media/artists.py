@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
@@ -41,6 +41,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaCollection,
     MediaItemImage,
+    Playlist,
     ProviderMapping,
     Track,
     UniqueList,
@@ -63,6 +64,7 @@ from music_assistant.controllers.music.constants import (
     MAX_LISTING_EXTENSIONS,
     SIMILAR_ITEMS_LIMIT,
 )
+from music_assistant.controllers.music.favorites import with_user_favorites
 from music_assistant.controllers.music.helpers import (
     metadata_for_update,
     provider_mappings_for_update,
@@ -130,6 +132,9 @@ class ArtistsController(MediaControllerBase[Artist]):
         # again (through the MusicBrainz cache)
         self._match_lookups: dict[int, _ArtistLookups] = {}
         # register (extra) api handlers
+        self.mass.register_api_command(
+            "music/artists/artist_playlists", self.playlists, required_scope=Scope.LIBRARY_READ
+        )
         api_base = self.api_base
         self.mass.register_api_command(
             f"music/{api_base}/letter_index",
@@ -450,6 +455,41 @@ class ArtistsController(MediaControllerBase[Artist]):
             extra_query_params={"artist_id": int(item_id)},
             in_library_only=True,
         )
+
+    async def playlists(
+        self,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+    ) -> list[Playlist]:
+        """
+        Return up to 100 public playlists created by an artist on a music source.
+
+        :param item_id: The artist's ID on the selected provider.
+        :param provider_instance_id_or_domain: The selected music source.
+        """
+        provider = self.mass.music.get_visible_provider(provider_instance_id_or_domain)
+        if (
+            not isinstance(provider, MusicProvider)
+            or not provider.available
+            or not provider.supports_feature(ProviderFeature.ARTIST_PLAYLISTS)
+        ):
+            return []
+        playlists = (await provider.get_artist_playlists(item_id))[:100]
+        library = self.mass.music.playlists
+        library_items = await library.get_library_items_by_prov_id(
+            provider_instance=provider.instance_id,
+            provider_item_ids=[playlist.item_id for playlist in playlists],
+        )
+        by_source_id = {
+            mapping.item_id: item
+            for item in library_items
+            if library.visible_to_caller(item)
+            for mapping in item.provider_mappings
+            if mapping.provider_instance == provider.instance_id and mapping.in_library
+        }
+        # The provider results can be cached and reused for other users.
+        items = [by_source_id.get(playlist.item_id) or replace(playlist) for playlist in playlists]
+        return await with_user_favorites(self.mass, get_current_user(), items)
 
     async def albums(  # noqa: PLR0913
         self,
@@ -1569,11 +1609,43 @@ class ArtistsController(MediaControllerBase[Artist]):
             artist_types.append(ArtistType(row["artist_type"]))
         return artist_types
 
+    async def get_sources_of_items_removed_with(self, item: Artist) -> list[set[str]]:
+        """
+        Return which music sources hold the library items that are removed along with an artist.
+
+        :param item: The library artist that would be removed, together with the albums and
+            tracks of a singer or the audiobooks of an author or narrator.
+        """
+        # must select exactly what remove_item_from_library removes
+        if item.artist_type == ArtistType.SINGER:
+            album_ids = (
+                f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id"
+            )
+            item_ids_queries = {
+                MediaType.ALBUM: album_ids,
+                MediaType.TRACK: (
+                    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({album_ids}) "
+                    f"UNION SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} "
+                    "WHERE artist_id = :artist_id"
+                ),
+            }
+        else:
+            item_ids_queries = {
+                MediaType.AUDIOBOOK: (
+                    f"SELECT audiobook_id FROM {DB_TABLE_AUDIOBOOK_ARTISTS} "
+                    "WHERE artist_id = :artist_id"
+                )
+            }
+        return await self._get_sources_by_library_item(
+            item_ids_queries, {"artist_id": int(item.item_id)}
+        )
+
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete record from the database."""
         db_id = int(item_id)  # ensure integer
         library_item = await self.get_library_item(db_id)
 
+        # get_sources_of_items_removed_with must match what is removed here
         if library_item.artist_type == ArtistType.SINGER:
             await self._remove_music_artist_from_library(db_id=db_id, recursive=recursive)
         elif library_item.artist_type in (ArtistType.AUTHOR, ArtistType.NARRATOR):

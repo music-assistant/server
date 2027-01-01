@@ -466,6 +466,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=8,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(20),
             fade_in_bytes_len=_seconds(20),
         )
@@ -491,6 +492,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(SMART_CROSSFADE_DURATION),
         )
@@ -533,6 +535,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -561,6 +564,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(30),
             fade_in_bytes_len=_seconds(30),
         )
@@ -584,6 +588,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(15),
             fade_in_bytes_len=_seconds(15),
         )
@@ -610,6 +615,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )
@@ -634,6 +640,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )
@@ -654,6 +661,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -690,6 +698,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -729,6 +738,7 @@ class TestMixerBuild:
                 pcm_format=PCM,
                 standard_crossfade_duration=10,
                 mode=CrossfadeMode.SMART_CROSSFADE,
+                with_analysis=True,
                 fade_out_data=b"\x00" * _seconds(45),
                 fade_in_bytes_len=_seconds(45),
             )
@@ -767,6 +777,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -790,6 +801,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -817,6 +829,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )
@@ -856,6 +869,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )

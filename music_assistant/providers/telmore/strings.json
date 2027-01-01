@@ -9,6 +9,12 @@
       }
     }
   },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to Telmore Musik",
+      "description": "Enter the username and password you sign in with at [Telmore Musik](https://musik.telmore.dk). You need a subscription that includes Telmore Musik."
+    }
+  },
   "manifest": {
     "description": "Telmore Musik, a Danish music streaming service."
   },

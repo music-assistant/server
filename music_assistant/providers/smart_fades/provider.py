@@ -27,13 +27,13 @@ from music_assistant.models.audio_analysis_provider import (
 )
 
 from . import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
+from .constants import ANALYSIS_VERSION
 from .dbn_postprocessor import DBNDownBeatTracker
 from .feature_extractor import AdvancedBeatFeatureExtractor
 from .helpers import (
     aggregate_series_to_bins,
     calculate_overall_bpm,
     compute_band_rms_frames,
-    decode_pcm_chunk_to_mono,
 )
 from .resources.skey_model import KEY_MAP as SKEY_KEY_MAP
 from .resources.skey_model import VQT, ChromaNet, CropCQT, load_skey_components
@@ -114,11 +114,11 @@ class SmartFadesProvider(AudioAnalysisProvider):
     """Smart fades audio analysis provider using Beat This for beat tracking."""
 
     max_analysis_duration = ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS
-    # v3: FireRed AED vocal activity
-    analysis_version = 3
+    analysis_version = ANALYSIS_VERSION
     # We only want to analyze tracks
     media_types = frozenset({MediaType.TRACK})
     has_unloadable_models = True
+    takes_analysis_audio = True
 
     def __init__(
         self,
@@ -166,9 +166,8 @@ class SmartFadesProvider(AudioAnalysisProvider):
         if not data:
             return
 
-        pcm_mono = await self._run_offloaded(
-            decode_pcm_chunk_to_mono, data.input_audio_format, pcm_chunk
-        )
+        # copied, as torch wants writable memory
+        pcm_mono = np.frombuffer(pcm_chunk, dtype=np.float32).copy()
         if pcm_mono.size == 0:
             return
 
@@ -507,7 +506,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
         data: SmartFadesData,
         last: bool,
     ) -> None:
-        """Resample source PCM to 16 kHz and extract FireRed fbank features."""
+        """Resample PCM to 16 kHz and extract FireRed fbank features."""
         fbank = data.vocal_fbank
         resampler = data.vocal_resampler
         if fbank is None:

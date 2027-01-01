@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -47,7 +47,7 @@ from tests.common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Iterator
 
     from music_assistant import MusicAssistant
     from music_assistant.models.player import Player
@@ -567,8 +567,10 @@ class _PlayingQueues(UnlinkedQueueIds):
     def on_player_update(self, player: Player, changed_values: dict[str, tuple[Any, Any]]) -> None:
         """Ignore the player updates."""
 
-    def _drop_pending_step(self, queue_id: str) -> None:
-        """Hold no step to drop."""
+    @contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+        """Hold no step to take the place of."""
+        yield
 
     _show_play_action = PlayerQueuesController._show_play_action
 
@@ -596,6 +598,7 @@ class _PowerableProtocol(MockProtocol):
         self._cache.clear()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 class TestGroupAndMemberLockOrder:
     """
     A command on a group member takes the group's lock before the member's own.
@@ -822,7 +825,7 @@ class TestGroupAndMemberLockOrder:
 
         await controller.play_announcement("extra", "http://test/announce.mp3")
 
-        assert lock_keys[:2] == ["playback_g1", "playback_extra"]
+        assert lock_keys[:3] == ["announcement_extra", "playback_g1", "playback_extra"]
 
     async def test_an_announcement_takes_the_group_lock_first(self, mock_mass: MagicMock) -> None:
         """An announcement on a group member locks the group before the member."""
@@ -832,7 +835,7 @@ class TestGroupAndMemberLockOrder:
 
         await controller.play_announcement("member", "http://test/announce.mp3")
 
-        assert lock_keys[:2] == ["playback_g1", "playback_member"]
+        assert lock_keys[:3] == ["announcement_member", "playback_g1", "playback_member"]
 
     async def test_an_announcement_changes_the_membership_under_the_group_lock(
         self, mock_mass: MagicMock

@@ -91,6 +91,7 @@ def flow_queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNames
         seek_position=0,
         seconds_streamed=0,
         duration=duration,
+        allow_seek=True,
         is_realtime=False,
         volume_normalization_mode=None,
     )
@@ -370,6 +371,8 @@ def open_item_stream(
     queue_item: SimpleNamespace,
     crossfade_mode: CrossfadeMode,
     session_id: str = "session-1",
+    *,
+    with_analysis: bool = True,
 ) -> AsyncGenerator[bytes]:
     """Open the item's own stream, as the player's request for its url does."""
     return audio.get_queue_item_stream_with_smartfade(
@@ -379,6 +382,7 @@ def open_item_stream(
         crossfade_mode=crossfade_mode,
         standard_crossfade_duration=STANDARD_CROSSFADE_DURATION,
         session_id=session_id,
+        with_analysis=with_analysis,
     )
 
 

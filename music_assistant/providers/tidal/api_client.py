@@ -11,6 +11,7 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     RateLimited,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 
 from music_assistant.controllers.provider_proxy import on_shared_app
@@ -177,9 +178,14 @@ class TidalAPIClient:
 
     @throttle_with_retries
     async def _request(
-        self, /, method: str, endpoint: str, **kwargs: Any
+        self, /, method: str, endpoint: str, *, retry_api_error: bool = True, **kwargs: Any
     ) -> tuple[dict[str, Any], str]:
-        """Handle API requests internally."""
+        """
+        Handle API requests internally.
+
+        :param retry_api_error: Whether an error answer of the API is retried. If not, it
+            raises RetriesExhausted at once.
+        """
         if not await self.auth.ensure_valid_token():
             raise LoginFailed("Failed to authenticate with Tidal")
 
@@ -209,7 +215,7 @@ class TidalAPIClient:
             method, url, headers=headers, params=params, **kwargs
         ) as response:
             if response.status != 401:
-                return await self._handle_response(response, endpoint)
+                return await self._handle_response(response, endpoint, retry_api_error)
 
         # The token was rejected before its known expiry (e.g. invalidated
         # server-side): force a refresh and retry the request once.
@@ -221,12 +227,17 @@ class TidalAPIClient:
         async with self.mass.http_session.request(
             method, url, headers=headers, params=params, **kwargs
         ) as response:
-            return await self._handle_response(response, endpoint)
+            return await self._handle_response(response, endpoint, retry_api_error)
 
     async def _handle_response(
-        self, response: ClientResponse, endpoint: str
+        self, response: ClientResponse, endpoint: str, retry_api_error: bool = True
     ) -> tuple[dict[str, Any], str]:
-        """Handle API response and common error conditions."""
+        """
+        Handle API response and common error conditions.
+
+        :param retry_api_error: Whether an error answer of the API is retried. If not, it
+            raises RetriesExhausted at once.
+        """
         if response.status == 401:
             raise LoginFailed("Authentication failed")
         if response.status == 404:
@@ -236,6 +247,9 @@ class TidalAPIClient:
             raise RateLimited("Tidal Rate limit reached", backoff_time=retry_after)
         if response.status >= 400:
             text = await response.text()
+            if not retry_api_error:
+                self.logger.debug("API error, not retried: %s - %s", response.status, text)
+                raise RetriesExhausted("API error")
             self.logger.error("API error: %s - %s", response.status, text)
             raise ResourceTemporarilyUnavailable("API error")
 

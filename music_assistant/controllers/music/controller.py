@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import aclosing, suppress
 from copy import deepcopy
@@ -52,6 +53,7 @@ from music_assistant_models.media_items import (
     BrowseFolder,
     Genre,
     ItemMapping,
+    MediaItemImage,
     MediaItemType,
     Playlist,
     Podcast,
@@ -124,6 +126,9 @@ from music_assistant.controllers.music.helpers import (
     filter_search_results,
     select_resume_point,
     sibling_instance_mappings,
+)
+from music_assistant.controllers.music.library_search import (
+    is_near_exact_match,
     sort_search_result,
 )
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
@@ -182,7 +187,8 @@ from music_assistant.helpers.provider_access import (
     access_allows,
     exact_provider,
     hidden_music_sources,
-    own_music_sources,
+    may_write_to_source,
+    music_sources_access,
     playback_instance_for,
     source_owner,
     visible_items,
@@ -275,6 +281,19 @@ _ROOT_FOLDERS: Final[dict[ProviderFeature, str]] = {
     ProviderFeature.LIBRARY_PODCASTS: "podcasts",
     ProviderFeature.SOUND_EFFECTS: "sound_effects",
     ProviderFeature.RECOMMENDATIONS: "recommendations",
+}
+
+
+# the field of the search results for each media type the library is searched for
+_LIBRARY_SEARCH_FIELDS: Final[dict[MediaType, str]] = {
+    MediaType.ARTIST: "artists",
+    MediaType.ALBUM: "albums",
+    MediaType.GENRE: "genres",
+    MediaType.TRACK: "tracks",
+    MediaType.PLAYLIST: "playlists",
+    MediaType.RADIO: "radio",
+    MediaType.AUDIOBOOK: "audiobooks",
+    MediaType.PODCAST: "podcasts",
 }
 
 
@@ -454,6 +473,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self.bookmarks = BookmarksController(self.mass)
         self._database: DatabaseConnection | None = None
         self._sync_lock = asyncio.Lock()
+        # the like and unlike writes to one service run in the order they were made
+        self._library_like_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -742,6 +763,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         limit: int = 25,
         library_only: bool = False,
         providers: list[str] | None = None,
+        tolerant: bool = True,
     ) -> SearchResults:
         """
         Perform global search for media items on all providers.
@@ -755,6 +777,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             the library. Omit to search the library and all available providers.
             Provider items that are in the library are only left out of the results
             when the library is included.
+        :param tolerant: Return the library items whose name only comes close to the query
+            (a spelling error, a number written differently) when the library has no
+            literal match for it in any of the media types.
         """
         if not search_query.strip():
             # several providers reject an empty query with a hard error
@@ -801,7 +826,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user = get_current_user()
         cache_key = (
             f"{search_query}-{'-'.join(sorted([mt.value for mt in media_types]))}-{limit}-"
-            f"{int(include_library)}-{','.join(search_providers)}-"
+            f"{int(include_library)}-{int(tolerant)}-{','.join(search_providers)}-"
             f"{f'{user.user_id}:{user.role}' if user else ''}"
         )
         if cache := await self.mass.cache.get(
@@ -823,9 +848,23 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # used to deduplicate provider results and to skip provider searches for media
         # types that already have a (near) exact match in the library
         library_results = SearchResults()
+        covered_media_types: set[tuple[MediaType, str]] = set()
         results_per_provider: list[SearchResults] = []
         if include_library:
             library_results = await self.search_library(search_query, media_types, limit=limit)
+            if providers is None:
+                # only apply the exact match shortcut on a regular global search;
+                # an explicit providers selection must always search those providers
+                covered_media_types = self._get_covered_media_types(library_results, search_query)
+            if tolerant and not any(
+                getattr(library_results, field) for field in _LIBRARY_SEARCH_FIELDS.values()
+            ):
+                # names that come close to the query only count when no media type holds
+                # it, and after the shortcut is decided: a guess never goes before a
+                # literal match and never stands in for a provider
+                library_results = await self.search_library(
+                    search_query, media_types, limit=limit, tolerant=True
+                )
             results_per_provider.append(library_results)
         all_results_complete = True
         if search_providers:
@@ -845,13 +884,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 for item in items
                 for prov_mapping in cast("MediaItemType", item).provider_mappings
             }
-            # only apply the exact match shortcut on a regular global search;
-            # an explicit providers selection must always search those providers
-            covered_media_types = (
-                self._get_covered_media_types(library_results, search_query)
-                if providers is None
-                else set()
-            )
             provider_searches: list[Coroutine[Any, Any, SearchResults | None]] = []
             for provider_instance in search_providers:
                 if not (prov := self.get_visible_provider(provider_instance)):
@@ -889,80 +921,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 all_results_complete = False
                 if isinstance(res, BaseException):
                     self.logger.error("Search on provider failed", exc_info=res)
-        # return result from all providers while keeping index
-        # so the result is sorted as each provider delivered
-        result = SearchResults(
-            artists=[
-                item
-                for sublist in zip_longest(*[x.artists for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            albums=[
-                item
-                for sublist in zip_longest(*[x.albums for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            genres=[
-                item
-                for sublist in zip_longest(*[x.genres for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            tracks=[
-                item
-                for sublist in zip_longest(*[x.tracks for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            playlists=[
-                item
-                for sublist in zip_longest(*[x.playlists for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            radio=[
-                item
-                for sublist in zip_longest(*[x.radio for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            audiobooks=[
-                item
-                for sublist in zip_longest(*[x.audiobooks for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            podcasts=[
-                item
-                for sublist in zip_longest(*[x.podcasts for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            sound_effects=[
-                item
-                for sublist in zip_longest(*[x.sound_effects for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-        )
-
-        # the search results should already be sorted by relevance
-        # but we apply one extra round of sorting and that is to put exact name
-        # matches and library items first
-        for field in (
-            "artists",
-            "albums",
-            "genres",
-            "tracks",
-            "playlists",
-            "radio",
-            "audiobooks",
-            "podcasts",
-            "sound_effects",
-        ):
-            setattr(result, field, sort_search_result(search_query, getattr(result, field)))
+        result = self._combine_search_results(results_per_provider, search_query, limit)
         # only cache the combined result if all providers contributed,
         # so a failed or timed out provider is retried on a next search
         if all_results_complete:
@@ -1053,6 +1012,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         search_query: str,
         media_types: list[MediaType],
         limit: int = 10,
+        tolerant: bool = False,
     ) -> SearchResults:
         """
         Perform search on the library.
@@ -1060,29 +1020,23 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param search_query: Search query
         :param media_types: A list of media_types to include.
         :param limit: number of items to return in the search (per type).
+        :param tolerant: Return the items whose name comes close to the query (a spelling
+            error, a number written differently) instead of the ones that hold it literally.
         """
-        result_fields: dict[MediaType, str] = {
-            MediaType.ARTIST: "artists",
-            MediaType.ALBUM: "albums",
-            MediaType.GENRE: "genres",
-            MediaType.TRACK: "tracks",
-            MediaType.PLAYLIST: "playlists",
-            MediaType.RADIO: "radio",
-            MediaType.AUDIOBOOK: "audiobooks",
-            MediaType.PODCAST: "podcasts",
-        }
         result = SearchResults()
         # search all media types in parallel, each is an independent db query
-        searchable_media_types = [x for x in media_types if x in result_fields]
+        searchable_media_types = [x for x in media_types if x in _LIBRARY_SEARCH_FIELDS]
         search_results = await asyncio.gather(
             *[
-                self.get_controller(media_type).search(search_query, "library", limit=limit)
-                for media_type in searchable_media_types
+                controller.search_library_tolerant(search_query, limit)
+                if tolerant
+                else controller.search(search_query, "library", limit=limit)
+                for controller in map(self.get_controller, searchable_media_types)
             ]
         )
         for media_type, items in zip(searchable_media_types, search_results, strict=True):
             if items:
-                setattr(result, result_fields[media_type], items)
+                setattr(result, _LIBRARY_SEARCH_FIELDS[media_type], items)
         return result
 
     @api_command("music/browse", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
@@ -1617,6 +1571,29 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
         return result
 
+    async def get_playlog_name_and_image(
+        self, item_id: str, provider_instance_id: str, media_type: MediaType
+    ) -> tuple[str, MediaItemImage | None] | None:
+        """
+        Return the name and image a played item had when it was played, None if never played.
+
+        :param item_id: The provider's id of the item.
+        :param provider_instance_id: The provider instance the item was played from.
+        :param media_type: The media type of the item.
+        """
+        db_row = await self.database.get_row(
+            DB_TABLE_MEDIA_PROGRESS,
+            {
+                "item_id": item_id,
+                "provider": provider_instance_id,
+                "media_type": media_type.value,
+            },
+        )
+        if db_row is None:
+            return None
+        image = MediaItemImage.from_dict(json_loads(db_row["image"])) if db_row["image"] else None
+        return db_row["name"], image
+
     @api_command("music/item_by_uri", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
     async def get_item_by_uri(
         self, uri: str, allow_update_metadata: bool = False
@@ -1843,6 +1820,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             ),
         )
         ctrl = self.get_controller(item.media_type)
+        if full_item.provider != "library" and (
+            library_item := await ctrl.get_visible_library_item_by_prov_id(
+                full_item.item_id, full_item.provider
+            )
+        ):
+            # get_item serves a builtin track or radio as is, also when the library holds it
+            full_item = library_item
         if full_item.provider != "library":
             if favorite is None:
                 # nothing to clear on an item that is not in the library
@@ -1870,9 +1854,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # forward to the music sources this user may write to, never to somebody else's
         for prov_mapping in self._write_target_mappings(full_item.provider_mappings):
             provider = exact_provider(self.mass, prov_mapping.provider_instance)
-            if not isinstance(provider, MusicProvider) or not self.library_favorites_edit_supported(
-                provider, full_item.media_type
+            if not isinstance(provider, MusicProvider):
+                continue
+            if (
+                full_item.media_type == MediaType.TRACK
+                and await provider.library_tracks_are_user_likes()
             ):
+                self._write_library_like(provider, prov_mapping, full_item, favorite)
+                continue
+            if not self.library_favorites_edit_supported(provider, full_item.media_type):
                 continue
             if favorite:
                 await provider.set_favorite(prov_mapping.item_id, full_item.media_type, favorite)
@@ -1926,11 +1916,17 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         Remove item from the library.
 
         Destructive! Will remove the item and all dependants.
+
+        :param media_type: The media type of the item.
+        :param library_item_id: Library id of the item.
+        :param recursive: Also remove the items that depend on it, such as the tracks of an album.
+        :raises InsufficientPermissions: The item, or an item removed along with it, is only
+            in the library of music sources of other users, or it is a playlist the caller may
+            not manage.
         """
         ctrl = self.get_controller(media_type)
         full_item = await ctrl.get_library_item(library_item_id)
-        # ctrl is chosen by media_type, so it matches full_item's runtime type
-        cast("MediaControllerBase[MediaItemType]", ctrl).check_removal_allowed(full_item)
+        await self.check_library_removal_allowed(full_item, recursive)
         # remove from the music sources this user may write to, never from somebody else's
         for prov_mapping in self._write_target_mappings(full_item.provider_mappings):
             if not prov_mapping.in_library:
@@ -1946,6 +1942,47 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             self.mass.create_task(provider.library_remove(prov_mapping.item_id, media_type))
         # remove from library
         await ctrl.remove_item_from_library(library_item_id, recursive)
+
+    async def check_library_removal_allowed(self, item: MediaItemType, recursive: bool) -> None:
+        """
+        Raise when the current user may not remove an item from the library.
+
+        A caller that acts for the server itself, without a current user, may remove everything.
+
+        :param item: The library item to remove.
+        :param recursive: Whether the items that depend on it are removed as well.
+        :raises InsufficientPermissions: Every music source that has the item, or an item removed
+            along with it, in its library is one the user may not write to, or the item is a
+            playlist the user may not manage.
+        """
+        # the controller is chosen by the media type of the item, so it takes this item
+        ctrl = cast("MediaControllerBase[MediaItemType]", self.get_controller(item.media_type))
+        ctrl.check_removal_allowed(item)
+        if (user := get_current_user()) is None:
+            return
+        # a mapping on a plugin or on a source that no longer exists has nobody to ask
+        music_sources = set(music_sources_access(self.mass))
+        writable = {x for x in music_sources if may_write_to_source(self.mass, x, user)}
+
+        def _only_others_hold(sources: set[str]) -> bool:
+            holding = sources & music_sources
+            return bool(holding) and not holding & writable
+
+        if _only_others_hold({x.provider_instance for x in item.provider_mappings if x.in_library}):
+            raise InsufficientPermissions(
+                "This item is in the library of another user's music source",
+                translation_key="library_item_of_other_user",
+            )
+        if not recursive:
+            return
+        for sources in await ctrl.get_sources_of_items_removed_with(item):
+            await asyncio.sleep(0)  # yield to eventloop
+            if _only_others_hold(sources):
+                raise InsufficientPermissions(
+                    "Removing this item would remove items in the library of another user's "
+                    "music source",
+                    translation_key="library_removal_affects_other_user",
+                )
 
     @api_command("music/library/add_item", required_scope=Scope.LIBRARY_WRITE)
     async def add_item_to_library(
@@ -2460,6 +2497,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             search_query=search_query,
             media_types=[MediaType.TRACK],
             providers=["library"] if library_only else None,
+            # a track by an artist with a name that only comes close is another track
+            tolerant=False,
         )
         for allow_item_mapping in (False, True):
             for search_track in search_result.tracks:
@@ -3056,8 +3095,25 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
     async def remove_provider_mapping(
         self, media_type: MediaType, db_id: str, mapping: ProviderMapping
     ) -> None:
-        """Remove provider mapping from the given library item."""
+        """
+        Remove a provider mapping from a library item, and the item along with its last mapping.
+
+        :param media_type: The media type of the item.
+        :param db_id: Library id of the item.
+        :param mapping: The provider mapping to remove.
+        :raises InsufficientPermissions: It is the last mapping, and the caller may not remove
+            the item from the library.
+        """
         ctrl = self.get_controller(media_type)
+        try:
+            library_item = await ctrl.get_library_item(db_id)
+        except MediaNotFoundError:
+            return  # already removed
+        if all(
+            x.provider_instance == mapping.provider_instance and x.item_id == mapping.item_id
+            for x in library_item.provider_mappings
+        ):
+            await self.check_library_removal_allowed(library_item, recursive=True)
         await ctrl.remove_provider_mapping(db_id, mapping.provider_instance, mapping.item_id)
 
     @api_command("music/match_providers", required_scope=Scope.LIBRARY_MANAGE)
@@ -3434,6 +3490,68 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 item.media_type, item.item_id, set(item.metadata.genres)
             )
 
+    def _write_library_like(
+        self,
+        provider: MusicProvider,
+        mapping: ProviderMapping,
+        track: MediaItemType,
+        favorite: bool | None,
+    ) -> None:
+        """
+        Add a liked track to the library of a service whose library tracks are its likes.
+
+        A track that is no longer liked, or disliked, is removed from that library instead. The
+        writes to one service run in the order they were made; nothing is written with sync
+        back off.
+
+        :param provider: The music source to write to.
+        :param mapping: The track's provider mapping on that source.
+        :param track: The library track.
+        :param favorite: The user's new state on the track.
+        """
+        if not (
+            self.library_edit_supported(provider, MediaType.TRACK)
+            and self.library_sync_back_enabled(provider, MediaType.TRACK)
+        ):
+            return
+        library_track_id = int(track.item_id)
+        if not favorite:
+            self.mass.create_task(self._remove_library_like(provider, mapping, library_track_id))
+            return
+        prov_item = deepcopy(track)
+        prov_item.provider = mapping.provider_instance
+        prov_item.item_id = mapping.item_id
+        self.mass.create_task(
+            self._add_library_like(provider, mapping, library_track_id, prov_item)
+        )
+
+    async def _add_library_like(
+        self,
+        provider: MusicProvider,
+        mapping: ProviderMapping,
+        library_track_id: int,
+        prov_item: MediaItemType,
+    ) -> None:
+        """
+        Add a track to the library of a service whose library tracks are its likes.
+
+        :param provider: The music source to write to.
+        :param mapping: The track's provider mapping on that source.
+        :param library_track_id: Library (database) id of the track.
+        :param prov_item: The track to add, as an item of that source.
+        """
+        async with self._library_like_locks[provider.instance_id]:
+            if await provider.library_add(prov_item):
+                await provider.list_library_track(library_track_id, mapping.item_id)
+
+    async def _remove_library_like(
+        self, provider: MusicProvider, mapping: ProviderMapping, library_track_id: int
+    ) -> None:
+        """Remove a track from the library of a service whose library tracks are its likes."""
+        async with self._library_like_locks[provider.instance_id]:
+            if await provider.library_remove(mapping.item_id, MediaType.TRACK):
+                await provider.unlist_library_track(library_track_id)
+
     def _write_target_mappings(
         self,
         provider_mappings: Iterable[ProviderMapping],
@@ -3456,18 +3574,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user = get_current_user()
         if user is None:
             return list(provider_mappings)
-        own = set(own_music_sources(self.mass, user))
-        visible = visible_music_sources(self.mass, user)
-        targets: list[ProviderMapping] = []
-        for mapping in provider_mappings:
-            instance_id = mapping.provider_instance
-            if instance_id in own:
-                targets.append(mapping)
-            elif source_owner(self.mass, instance_id) is not None:
-                continue
-            elif visible is None or instance_id in visible:
-                targets.append(mapping)
-        return targets
+        return [
+            mapping
+            for mapping in provider_mappings
+            if may_write_to_source(self.mass, mapping.provider_instance, user)
+        ]
 
     def _apply_user_provider_filter(
         self,
@@ -3787,12 +3898,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         for the search query that is mapped to that provider.
         """
         covered: set[tuple[MediaType, str]] = set()
-        # extract the artist and title part in case the
-        # query is formatted as "artist - title"
-        if " - " in search_query:
-            artist_part, title_part = search_query.split(" - ", 1)
-        else:
-            artist_part, title_part = None, search_query
         items: Sequence[MediaItemType | ItemMapping]
         for items in (
             library_results.artists,
@@ -3804,17 +3909,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_results.podcasts,
         ):
             for item in items:
-                if compare_strings(item.name, search_query, strict=False):
-                    pass
-                elif artist_part and compare_strings(item.name, title_part, strict=False):
-                    # the item name matches the title part only,
-                    # so the artist part must match one of the item artists
-                    if not any(
-                        compare_strings(artist.name, artist_part, strict=False)
-                        for artist in getattr(item, "artists", [])
-                    ):
-                        continue
-                else:
+                if not is_near_exact_match(item, search_query):
                     continue
                 for prov_mapping in cast("MediaItemType", item).provider_mappings:
                     if not prov_mapping.available:
@@ -3822,6 +3917,48 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_domain))
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
+
+    def _combine_search_results(
+        self,
+        results_per_provider: list[SearchResults],
+        search_query: str,
+        limit: int,
+    ) -> SearchResults:
+        """
+        Combine the search results of the library and the providers into one result.
+
+        :param results_per_provider: The results of each source, those of the library first.
+        :param search_query: Search query.
+        :param limit: Number of items to return (per type).
+        """
+        result = SearchResults()
+        for field in (
+            "artists",
+            "albums",
+            "genres",
+            "tracks",
+            "playlists",
+            "radio",
+            "audiobooks",
+            "podcasts",
+            "sound_effects",
+        ):
+            # return result from all providers while keeping index
+            # so the result is sorted as each provider delivered
+            items = [
+                item
+                for sublist in zip_longest(
+                    *(getattr(results, field) for results in results_per_provider)
+                )
+                for item in sublist
+                if item is not None
+            ]
+            # the search results should already be sorted by relevance
+            # but we apply one extra round of sorting and that is to put the (near) exact
+            # name matches first; the limit comes after it, so that such a match is never
+            # cut off in favour of the first item of another source
+            setattr(result, field, sort_search_result(search_query, items)[:limit])
+        return result
 
     async def _import_album_tracks_if_enabled(self, album: Album) -> None:
         """Import all album tracks for providers that have this enabled and wait until done."""

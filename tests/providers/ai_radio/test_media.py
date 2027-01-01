@@ -144,6 +144,25 @@ async def test_get_radio_uses_the_source_playlist_thumb() -> None:
     assert radio.metadata.images[0].path == "/tmp/air.png"  # noqa: S108
 
 
+async def test_get_radio_prefers_the_uploaded_picture() -> None:
+    """A show with an uploaded picture shows it instead of its source playlist's thumb."""
+    uploaded = MediaItemImage(
+        type=ImageType.THUMB,
+        path="custom_images/ai_radio.morning_show.abc.png",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    media = _Media({"morning_show": {**STATION, "image": uploaded.to_dict()}})
+    thumb = MediaItemImage(type=ImageType.THUMB, path="https://img/42.jpg", provider="spotify")
+    media.mass.music.playlists.get_library_item_by_prov_id = AsyncMock(
+        return_value=_playlist_with([thumb])
+    )
+
+    radio = await media.get_radio("morning_show")
+
+    assert radio.metadata.images == [uploaded]
+
+
 async def test_library_upkeep_replaces_a_stale_image() -> None:
     """A show row still carrying the AI Radio cover is overwritten with the playlist's thumb."""
     media = _Media({"morning_show": STATION})

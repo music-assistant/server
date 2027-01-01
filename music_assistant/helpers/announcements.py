@@ -145,7 +145,7 @@ async def apply_announcement_volume(
     # the command travels through the controller so it lands on the control that owns
     # the output, on that control's own scale
     results = await asyncio.gather(
-        *[mass.players.cmd_volume_set(target.player_id, volume_level) for target in changed],
+        *[mass.players.set_volume_instantly(target.player_id, volume_level) for target in changed],
         return_exceptions=True,
     )
     for target, result in zip(changed, results, strict=True):
@@ -170,7 +170,7 @@ async def restore_announcement_volume(
     """
     for player_id in list(bumped):
         try:
-            await mass.players.cmd_volume_set(player_id, bumped[player_id])
+            await mass.players.set_volume_instantly(player_id, bumped[player_id])
         except Exception as err:  # noqa: BLE001 - a failing player must not stop restoring the others
             logger.warning(
                 "Could not restore the volume of %s after the announcement: %r", player_id, err

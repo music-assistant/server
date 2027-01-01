@@ -607,7 +607,9 @@ async def test_seat_level_check_plays_ten_volume_steps_lower(
                 player.state.volume_level = volume_level
 
         monkeypatch.setattr(
-            mass.players, "cmd_volume_set", AsyncMock(side_effect=_report_only_the_test_volume)
+            mass.players,
+            "set_volume_instantly",
+            AsyncMock(side_effect=_report_only_the_test_volume),
         )
     controller.engine.marker_offset_s = 0.0  # type: ignore[union-attr]
     capture = FakeCapture()
@@ -615,7 +617,7 @@ async def test_seat_level_check_plays_ten_volume_steps_lower(
     await measure_step(session)
     capture.block.clear()
     session.measure()
-    while mass.players.cmd_volume_set.call_count < 2:  # type: ignore[attr-defined]
+    while mass.players.set_volume_instantly.call_count < 2:  # type: ignore[attr-defined]
         await asyncio.sleep(0)
     capture.block.set()
     assert session._task is not None
@@ -623,7 +625,7 @@ async def test_seat_level_check_plays_ten_volume_steps_lower(
 
     await measure_step(session)
 
-    levels = [call.args[1] for call in mass.players.cmd_volume_set.call_args_list]  # type: ignore[attr-defined]
+    levels = [call.args[1] for call in mass.players.set_volume_instantly.call_args_list]  # type: ignore[attr-defined]
     assert levels == [35, 25, 35]
 
 
@@ -848,13 +850,13 @@ async def test_test_volume_is_set_once_and_the_user_volume_returns_after_measuri
 
     await measure_step(session)
     await measure_step(session)
-    levels = [call.args[1] for call in mass.players.cmd_volume_set.call_args_list]  # type: ignore[attr-defined]
+    levels = [call.args[1] for call in mass.players.set_volume_instantly.call_args_list]  # type: ignore[attr-defined]
     assert levels == [35]
 
     session.finish()
     assert session._task is not None
     await asyncio.wait([session._task])
-    levels = [call.args[1] for call in mass.players.cmd_volume_set.call_args_list]  # type: ignore[attr-defined]
+    levels = [call.args[1] for call in mass.players.set_volume_instantly.call_args_list]  # type: ignore[attr-defined]
     assert levels == [35, ORIGINAL_VOLUME]
 
 
@@ -875,7 +877,7 @@ async def test_user_volume_returns_only_once_the_player_stopped(
         set_while.append(player.state.playback_state)
         player.state.volume_level = volume_level
 
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     computing = next_event(mass, lambda data: data.state == SessionState.COMPUTING)
 
     session.finish()
@@ -2041,7 +2043,7 @@ async def test_real_engine_session_corrects_a_simulated_room(
         lambda player_id, *_args, **_kwargs: player if player_id == PLAYER_ID else None,
     )
     monkeypatch.setattr(mass.players, "get_fresh_start_protocol", lambda _player: None)
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock())
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock())
     monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock())
     monkeypatch.setattr(mass.players, "get_active_queue", lambda _player: None)
     monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: None)
@@ -2377,7 +2379,7 @@ async def test_cancel_while_the_volume_returns_still_gives_the_player_back(
             await asyncio.Event().wait()
         player.state.volume_level = volume_level
 
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
     session.finish()
     await restoring.wait()
 
@@ -2638,3 +2640,44 @@ async def test_source_that_is_no_queue_resumes_after_measuring(
 
     resumed = cast("AsyncMock", mass.players.cmd_resume).await_args_list
     assert [call.args for call in resumed] == [(PLAYER_ID, "spotify_connect", media)]
+
+
+@pytest.mark.parametrize("resumed", ["queue", "source"])
+async def test_music_measuring_stopped_resumes_as_playback_the_server_continues(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    resumed: str,
+) -> None:
+    """The resume stops no other player to take over the stream of a one-stream account."""
+    continued: list[bool] = []
+
+    async def _resume(*_args: Any) -> None:
+        continued.append(mass.players.continues_playback())
+
+    if resumed == "queue":
+        queue = music_queue(PlaybackState.PLAYING)
+        monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+        monkeypatch.setattr(mass.player_queues, "play_index", AsyncMock(side_effect=_resume))
+    else:
+        player.state.playback_state = PlaybackState.PLAYING
+        player.state.active_source = "spotify_connect"
+        player.state.current_media = PlayerMedia(uri="spotify://connect")
+        monkeypatch.setattr(mass.players, "cmd_resume", AsyncMock(side_effect=_resume))
+
+    async def _stop(_player_id: str) -> None:
+        player.state.playback_state = PlaybackState.IDLE
+        if resumed == "queue":
+            queue.state = PlaybackState.IDLE
+
+    monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock(side_effect=_stop))
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+
+    session.finish()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert continued == [True]

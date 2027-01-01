@@ -122,11 +122,13 @@ current_client_id: ContextVar[str | None] = ContextVar("current_client_id", defa
 current_peer_address: ContextVar[str | None] = ContextVar("current_peer_address", default=None)
 
 
-async def get_authenticated_user(request: web.Request) -> User | None:
+async def get_authenticated_user(request: web.Request, resource: str | None = None) -> User | None:
     """
     Get authenticated user from request.
 
     :param request: The aiohttp request.
+    :param resource: The URL of the resource the request is for, to also accept a token that only
+        works with that resource.
     """
     # Return the user resolved by an earlier call on this same request
     if USER_CONTEXT_KEY in request:
@@ -154,7 +156,7 @@ async def get_authenticated_user(request: web.Request) -> User | None:
     token = parts[1]
 
     # Authenticate with token (works for both user tokens and API keys)
-    user = await mass.webserver.auth.authenticate_with_token(token)
+    user = await mass.webserver.auth.authenticate_with_token(token, resource)
     if user:
         # Security: Deny homeassistant system user on regular (non-Ingress) webserver
         if not is_request_from_ingress(request) and user.username == HOMEASSISTANT_SYSTEM_USER:
@@ -190,7 +192,7 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
         return None
     user_label = ingress_username or ingress_user_id
 
-    ha_username, ha_display_name, avatar_url = await get_ha_user_details(mass, ingress_user_id)
+    ha_username, ha_display_name, picture_path = await get_ha_user_details(mass, ingress_user_id)
     linked_user = await mass.webserver.auth.get_user_by_provider_link(
         AuthProviderType.HOME_ASSISTANT, ingress_user_id, include_disabled=True
     )
@@ -211,7 +213,7 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
             # an account without a username gets its user ID, as on the Home Assistant login
             ha_username or ingress_username or ingress_user_id,
             ha_display_name or ingress_display_name,
-            avatar_url,
+            picture_path,
             allow_create=True,
             match_username=bool(ha_username),
         )

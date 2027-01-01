@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import numpy as np
+import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items.audio_format import AudioFormat
@@ -32,8 +34,6 @@ from tests.providers.sendspin.test_dsp_channel_alignment import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from uuid import UUID
-
-    import pytest
 
 LAYOUT = 6
 LAYOUT_FORMAT = AudioFormat(
@@ -131,11 +131,21 @@ async def test_a_clip_is_left_out_of_audio_at_another_rate_whatever_its_channels
     assert overlay.mix(pcm, 0, other_rate) is pcm
 
 
+@pytest.mark.parametrize("level_offset", [None, -7.66])
 async def test_an_announcement_in_a_5_1_item_plays_at_the_same_samples_on_every_member(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, level_offset: float | None
 ) -> None:
-    """The clip is cut into the audio sent ahead of a 5.1 item, for stereo and 5.1 alike."""
+    """
+    The clip is cut into the audio sent ahead of a 5.1 item, for stereo and 5.1 alike.
+
+    It plays at its own level, also where the 5.1 item is turned down to that of its mix.
+    """
     harness = _LayoutMixHarness(monkeypatch)
+    # it plays item by item
+    cast("Any", harness.session.player).flow_mode = False
+    cast("Any", harness.session)._get_item_streamdetails.return_value = MagicMock()
+    streams_audio = cast("Any", harness.session.player.mass.streams.audio)
+    streams_audio.pulled_level_offset.return_value = level_offset
     try:
         await harness.start()
         await harness.commit(50)
@@ -150,6 +160,7 @@ async def test_an_announcement_in_a_5_1_item_plays_at_the_same_samples_on_every_
         folded = np.frombuffer(
             fold_pcm_to_stereo(music.tobytes(), LAYOUT_FORMAT), dtype="<f4"
         ).reshape(-1, 2)
+        music *= np.float32(10 ** ((level_offset or 0) / 20))
         start = (start_us - stereo_first_us) * SAMPLE_RATE // 1_000_000
         overlay = slice(start, start + OVERLAY_FRAMES)
         gain = _overlay_gain()[:, np.newaxis]

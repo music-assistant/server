@@ -35,7 +35,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
-from ipaddress import IPv4Address, IPv6Address, ip_address, ip_interface
+from ipaddress import (
+    IPv4Address,
+    IPv4Network,
+    IPv6Address,
+    IPv6Network,
+    ip_address,
+    ip_interface,
+)
 from itertools import islice
 from pathlib import Path
 from types import ModuleType, TracebackType
@@ -645,8 +652,12 @@ _SEARCH_PAREN_PATTERN = re.compile(
     rf"[\(\[][^\)\]]*\b({_SEARCH_PATTERN})\b[^\)\]]*[\)\]]",
     re.IGNORECASE,
 )
+# strips from the first spaced " - " whose part (up to the next one) starts with a year, a
+# featuring credit or a version word ("Mixed" too), or holds a version word later on
+# ("Non-Album Single"); a hyphen inside a word is no separator
 _SEARCH_HYPHEN_PATTERN = re.compile(
-    rf"(\s*-\s*(\d{{4}}|{_SEARCH_PATTERN}).*)$",
+    rf"\s+-\s+(?:\d{{4}}\b|(?:{_FEAT_PATTERN})\b|(?:{_VERSION_PATTERN})"
+    rf"|(?:(?!\s-\s).)*?\b(?:{_VERSION_PATTERN})\b).*$",
     re.IGNORECASE,
 )
 
@@ -1386,6 +1397,36 @@ async def is_on_local_subnet(local_ip: str, target_ip: str) -> bool:
     :param target_ip: IP address of the device to check.
     """
     return await asyncio.to_thread(_is_on_local_subnet, local_ip, target_ip)
+
+
+async def get_local_network(local_ip: str) -> IPv4Network | IPv6Network | None:
+    """
+    Return the network a local interface address is on, or None when no interface holds it.
+
+    :param local_ip: An address of this host.
+    """
+    return await asyncio.to_thread(_get_local_network, local_ip)
+
+
+async def get_ip_per_network(
+    local_ips: Iterable[str],
+) -> dict[IPv4Network | IPv6Network, str]:
+    """
+    Return the first of the given addresses on each network, leaving out the loopback network.
+
+    :param local_ips: Addresses of this host, the preferred ones first.
+    """
+    ip_per_network: dict[IPv4Network | IPv6Network, str] = {}
+    for ip in local_ips:
+        network = await get_local_network(ip)
+        if network is not None and not network.is_loopback:
+            ip_per_network.setdefault(network, ip)
+    return ip_per_network
+
+
+async def get_interface_names() -> dict[str, str]:
+    """Return the name of the network interface (e.g. eth0) of each address of this host."""
+    return await asyncio.to_thread(_get_interface_names)
 
 
 async def get_ip_pton(ip_string: str) -> bytes:
@@ -2502,13 +2543,29 @@ def _is_on_local_subnet(local_ip: str, target_ip: str) -> bool:
         target = ip_address(target_ip)
     except ValueError:
         return False
+    network = _get_local_network(local_ip)
+    return network is not None and target in network
+
+
+def _get_local_network(local_ip: str) -> IPv4Network | IPv6Network | None:
+    """Return the network of a local interface address, or None when none holds it (blocking)."""
     for adapter in ifaddr.get_adapters():
         for ip in adapter.ips:
             # ifaddr returns IPv6 addresses as (address, flowinfo, scope_id) tuples
             ip_str = ip.ip[0] if isinstance(ip.ip, tuple) else ip.ip
             if ip_str == local_ip:
-                return target in ip_interface(f"{ip_str}/{ip.network_prefix}").network
-    return False
+                return ip_interface(f"{ip_str}/{ip.network_prefix}").network
+    return None
+
+
+def _get_interface_names() -> dict[str, str]:
+    """Return the interface name of each address of this host (blocking)."""
+    return {
+        # ifaddr returns IPv6 addresses as (address, flowinfo, scope_id) tuples
+        ip.ip[0] if isinstance(ip.ip, tuple) else ip.ip: adapter.nice_name
+        for adapter in ifaddr.get_adapters()
+        for ip in adapter.ips
+    }
 
 
 def _get_source_ip(target_ip: str) -> str:

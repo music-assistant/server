@@ -41,6 +41,10 @@ from music_assistant.controllers.player_queues.helpers import (
     build_queue_item,
     media_item_with_image,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.playlists import (
     PlaylistItem,
     generate_m3u,
@@ -48,6 +52,7 @@ from music_assistant.helpers.playlists import (
     parse_m3u,
 )
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.builtin import BuiltinProvider
 from tests.common import set_music_source_access
 
@@ -65,6 +70,7 @@ SERVICE = "spotify_1"
 SOURCE_PLAYLIST = f"{SERVICE}://playlist/source"
 SOURCE_ALBUM = f"{SERVICE}://album/source"
 MEMBER = User(user_id="user-member", username="member", role=UserRole.USER)
+OTHER_MEMBER = User(user_id="user-other", username="other", role=UserRole.USER)
 
 
 class _Service(MusicProvider):
@@ -131,6 +137,49 @@ class _Service(MusicProvider):
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Return all tracks."""
+        return list(self.tracks)
+
+
+class _Plugin(PluginProvider):
+    """Plugin that composes a playlist of a service's tracks."""
+
+    def __init__(self, mass: MusicAssistant, tracks: list[Track]) -> None:
+        """
+        Initialize the stub plugin.
+
+        :param mass: The MusicAssistant instance.
+        :param tracks: The tracks the playlist lists, in order.
+        """
+        super().__init__(
+            mass,
+            MagicMock(domain="plugin", type=ProviderType.PLUGIN),
+            MagicMock(instance_id="plugin", get_value=MagicMock(return_value="GLOBAL")),
+            set(),
+        )
+        self.available = True
+        self.initialized.set()
+        self.tracks = tracks
+        # the users the playlist was composed for, one per time
+        self.composed_for: list[User | None] = []
+
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Return the playlist."""
+        return Playlist(
+            item_id=prov_playlist_id,
+            provider="plugin",
+            name="Composed",
+            provider_mappings={
+                ProviderMapping(
+                    item_id=prov_playlist_id, provider_domain="plugin", provider_instance="plugin"
+                )
+            },
+        )
+
+    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
+        """Return all tracks as the first page."""
+        if page:
+            return []
+        self.composed_for.append(get_current_user())
         return list(self.tracks)
 
 
@@ -335,6 +384,36 @@ async def test_a_selection_from_an_opened_playlist_does_not_list_it_again(
     )
 
     assert service.listed_pages == []
+    assert service.lookups == []
+    assert await _names(builtin, playlist_id) == ["Song t3", "Song t1"]
+
+
+@pytest.mark.parametrize(
+    ("opened_by", "composed_for"),
+    [(MEMBER, [MEMBER]), (OTHER_MEMBER, [OTHER_MEMBER, MEMBER])],
+    ids=["same user", "another user"],
+)
+async def test_a_selection_from_an_opened_playlist_of_a_plugin(
+    mass: MusicAssistant,
+    builtin: BuiltinProvider,
+    opened_by: User,
+    composed_for: list[User],
+) -> None:
+    """A plugin composes the playlist again only for a user that did not open it."""
+    service = _service(mass, "t1", "t2", "t3")
+    plugin = mass._providers["plugin"] = _Plugin(mass, service.tracks)
+    with user_auth_context(opened_by):
+        await mass.music.playlists.tracks("source", "plugin")
+    db_id, playlist_id = await _target(mass, builtin)
+
+    with patch.object(mass.webserver.auth, "get_user", AsyncMock(return_value=MEMBER)):
+        await asyncio.create_task(
+            mass.music.playlists._handle_add_playlist_tracks(
+                db_id, _uris("t3", "t1"), MEMBER.user_id, "plugin://playlist/source"
+            )
+        )
+
+    assert plugin.composed_for == composed_for
     assert service.lookups == []
     assert await _names(builtin, playlist_id) == ["Song t3", "Song t1"]
 
