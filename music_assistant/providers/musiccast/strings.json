@@ -12,10 +12,23 @@
       "label": "Source to switch to",
       "description": "The input this zone switches to when it has to give up the network source. Only inputs that don't use the network are listed."
     },
+    "reboot": {
+      "label": "Restart the device",
+      "description": "Restarts the whole device. Playback stops in all its zones.",
+      "action_label": "Restart"
+    },
+    "reboot_network_module": {
+      "label": "Restart the network module",
+      "description": "Restarts only the network part of the device. This can help when the device no longer plays from the network, and it affects all its zones.",
+      "action_label": "Restart network"
+    },
     "turn_off_on_leave": {
       "label": "Turn off this zone after switching its source",
       "description": "Also turn this zone off when Music Assistant switches its source, for example when it leaves a group."
     }
+  },
+  "errors": {
+    "restart_not_confirmed": "{0} did not confirm the restart. It may already be restarting. If nothing happens, try again."
   },
   "manifest": {
     "description": "Stream audio to Yamaha MusicCast speakers — supports multiroom playback."

@@ -17,6 +17,7 @@ from aiomusiccast.capabilities import (
     TextSensor,
 )
 from aiomusiccast.exceptions import MusicCastConnectionException
+from aiomusiccast.features import DeviceFeature
 
 from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_HANDLE_SOURCE_DISABLED,
@@ -48,6 +49,7 @@ class FakeMusicCastDevice:
     """State-keeping stand-in for aiomusiccast's MusicCastDevice and its AsyncDevice."""
 
     fail_fetch = False
+    fail_restart = False
 
     def __init__(self, ip: str, device_id: str, upnp_description: str = "") -> None:
         """Init a powered device with zones main, zone2 and zone3 on audio1, audio2 and audio3."""
@@ -59,6 +61,7 @@ class FakeMusicCastDevice:
         self.commands: list[str] = []
         self.group_reduce_by_source = False
         self.media_image_url = None
+        self.features = DeviceFeature.NONE
         self.device = self
         self.build_capabilities = MagicMock()
         self.register_callback = MagicMock()
@@ -158,6 +161,18 @@ class FakeMusicCastDevice:
     async def tuner_previous_station(self) -> None:
         """Tune to the previous station."""
         self.commands.append("tuner_previous_station")
+
+    async def reboot(self) -> None:
+        """Restart the device."""
+        if self.fail_restart:
+            raise MusicCastConnectionException
+        self.commands.append("reboot")
+
+    async def reboot_network_module(self) -> None:
+        """Restart the network module."""
+        if self.fail_restart:
+            raise MusicCastConnectionException
+        self.commands.append("reboot_network_module")
 
     async def zone_join(self, zone: str) -> None:
         """Join the zone to the group the device is a client of."""

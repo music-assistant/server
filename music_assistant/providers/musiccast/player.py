@@ -15,10 +15,15 @@ from aiomusiccast.capabilities import NumberSetter as MCNumberSetter
 from aiomusiccast.capabilities import OptionSetter as MCOptionSetter
 from aiomusiccast.capabilities import TextSensor as MCTextSensor
 from aiomusiccast.exceptions import MusicCastGroupException
+from aiomusiccast.features import DeviceFeature
 from aiomusiccast.pyamaha import MusicCastConnectionException
 from aiomusiccast.pyamaha import System as MCSystem
 from mashumaro import DataClassDictMixin
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.config_entries import (
+    ConfigActionResult,
+    ConfigEntry,
+    ConfigValueOption,
+)
 from music_assistant_models.enums import (
     ConfigEntryType,
     IdentifierType,
@@ -48,12 +53,15 @@ from music_assistant.helpers.upnp import AVTransport, search_xml
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 from music_assistant.providers.musiccast.constants import (
+    CONF_ACTION_REBOOT,
+    CONF_ACTION_REBOOT_NETWORK_MODULE,
     CONF_PLAYER_AUTO_ADVANCE,
     CONF_PLAYER_HANDLE_SOURCE_DISABLED,
     CONF_PLAYER_SWITCH_SOURCE_NON_NET,
     CONF_PLAYER_TURN_OFF_ON_LEAVE,
     MC_CAPABILITY_IDS_NOT_AS_OPTION,
     MC_CONTROL_SOURCE_IDS,
+    MC_DEFAULT_ZONE,
     MC_DEVICE_UPNP_CTRL_ENDPOINT,
     MC_DEVICE_UPNP_PORT,
     MC_DEVICE_UPNP_USER_AGENT,
@@ -985,7 +993,45 @@ class MusicCastPlayer(PlayerProtocol):
             depends_on_value=PlaybackMethod.PLAYER_QUEUE,
         )
 
-        return base_entries + zone_entries + [auto_advance_entry] + PLAYER_CONFIG_ENTRIES
+        # a restart affects every zone, so only the main zone offers it
+        restart_entries = [
+            ConfigEntry(key=action, type=ConfigEntryType.ACTION, action=action, advanced=True)
+            for action, feature in (
+                (CONF_ACTION_REBOOT, DeviceFeature.SYSTEM_REBOOT),
+                (CONF_ACTION_REBOOT_NETWORK_MODULE, DeviceFeature.NETWORK_REBOOT),
+            )
+            if self.zone_device.zone_name == MC_DEFAULT_ZONE
+            and feature in self.physical_device.device.features
+        ]
+
+        return [
+            *base_entries,
+            *zone_entries,
+            auto_advance_entry,
+            *PLAYER_CONFIG_ENTRIES,
+            *restart_entries,
+        ]
+
+    async def handle_config_action(
+        self, action: str
+    ) -> list[ConfigEntry] | ConfigActionResult | None:
+        """Restart the device or its network module."""
+        device = self.physical_device.device
+        try:
+            if action == CONF_ACTION_REBOOT:
+                await device.reboot()
+            elif action == CONF_ACTION_REBOOT_NETWORK_MODULE:
+                await device.reboot_network_module()
+            else:
+                return await super().handle_config_action(action)
+        except MusicCastConnectionException as err:
+            raise PlayerCommandFailed(
+                f"{self.display_name} did not confirm the restart",
+                translation_key="restart_not_confirmed",
+                translation_owner=self.translation_owner,
+                translation_args=[self.display_name],
+            ) from err
+        return None
 
     def _maybe_advance_on_track_end(self) -> None:
         """Schedule a queue advance if the device went idle at end of track."""
