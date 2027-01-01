@@ -274,10 +274,7 @@ async def test_ssdp_discovery_sets_up_device_with_announced_description(
     )
 
     player = network.registry["C___main"]
-    assert (
-        player.physical_device.avt_control_url
-        == "http://192.168.1.30:16500/AVTransport/b5a8/control.xml"
-    )
+    assert player.avt.ctrl_url == "http://192.168.1.30:16500/AVTransport/b5a8/control.xml"
 
 
 @pytest.mark.parametrize(
