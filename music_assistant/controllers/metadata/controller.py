@@ -33,6 +33,7 @@ from music_assistant_models.media_items import (
     Album,
     Artist,
     BrowseFolder,
+    MediaItemLyrics,
     MediaItemMetadata,
     Track,
 )
@@ -60,11 +61,7 @@ from music_assistant.controllers.tasks.context import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.images import cleanup_thumb_cache
-from music_assistant.helpers.lyrics import (
-    TrackLyrics,
-    extract_lrc_lyrics,
-    normalize_lrc_lyrics,
-)
+from music_assistant.helpers.lyrics import TrackLyrics, extract_lrc_lyrics, normalize_lrc_lyrics
 from music_assistant.helpers.util import try_parse_int
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.music_provider import MusicProvider
@@ -528,20 +525,32 @@ class MetaDataController(
     async def get_track_lyrics(
         self,
         track: Track,
-    ) -> TrackLyrics:
+    ) -> tuple[str | None, str | None]:
         """
         Get lyrics for given track from metadata providers.
 
-        Returns the plain, line-synced and word-level lyrics that were found.
+        Returns a tuple of (lyrics, lrc_lyrics) if found.
         """
         lyrics = await self._get_track_lyrics(track)
         # on-demand lookups are not stored in the library db, so normalize on the way out
         # promoting LRC formatted text stored in the plain lyrics tag
-        return TrackLyrics(
-            plain=lyrics.plain,
-            lrc=normalize_lrc_lyrics(lyrics.lrc or extract_lrc_lyrics(lyrics.plain)),
-            word=lyrics.word,
-        )
+        return lyrics.plain, normalize_lrc_lyrics(lyrics.lrc or extract_lrc_lyrics(lyrics.plain))
+
+    @api_command(
+        "metadata/get_track_word_lyrics",
+        required_scope=Scope.LIBRARY_READ,
+        allow_impersonation=True,
+    )
+    async def get_track_word_lyrics(self, track: Track) -> list[MediaItemLyrics] | None:
+        """
+        Get word-level lyrics for given track from metadata providers.
+
+        Returns one entry per kind of lyrics (such as the main lyrics or a translation),
+        or None if no word-level lyrics were found.
+
+        :param track: The track to get the word-level lyrics for.
+        """
+        return (await self._get_track_lyrics(track)).word
 
     async def get_diagnostics(self) -> dict[str, SerializableType] | None:
         """Return diagnostics info for this controller to include in diagnostics reports."""

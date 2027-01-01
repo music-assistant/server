@@ -24,7 +24,6 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     impersonated_user,
 )
-from music_assistant.helpers.lyrics import TrackLyrics
 from music_assistant.models.music_provider import MusicProvider
 from tests.common import set_music_source_access
 from tests.controllers.music.helpers import create_track
@@ -224,11 +223,7 @@ async def test_lyrics_of_a_library_track_refresh_the_stored_item(
                     await metadata_controller.get_track_lyrics(crafted)
                 refresh.assert_not_awaited()
             else:
-                assert await metadata_controller.get_track_lyrics(crafted) == (
-                    None,
-                    None,
-                    None,
-                )
+                assert await metadata_controller.get_track_lyrics(crafted) == (None, None)
         finally:
             current_user.reset(user_token)
     assert refresh.await_args is not None
@@ -265,7 +260,7 @@ async def test_track_lyrics_prefers_lrc_from_later_provider(
     with patch.object(mass_minimal, "get_providers", return_value=[first, second]):
         result = await metadata_controller.get_track_lyrics(track)
 
-    assert result == ("first plain", "[00:01.00]sync", None)
+    assert result == ("first plain", "[00:01.00]sync")
     first.get_track_metadata.assert_awaited_once()
     second.get_track_metadata.assert_awaited_once()
     first_lookup = first.get_track_metadata.await_args.args[0]
@@ -316,7 +311,7 @@ async def test_track_lyrics_passes_full_track_to_metadata_providers(
     finally:
         current_user.reset(user_token)
 
-    assert result == ("own provider plain", "[00:01.00]sync", None)
+    assert result == ("own provider plain", "[00:01.00]sync")
     metadata_provider.get_track_metadata.assert_awaited_once()
     lookup_track = metadata_provider.get_track_metadata.await_args.args[0]
     assert lookup_track is not full_track
@@ -344,7 +339,7 @@ async def test_track_lyrics_returns_first_plain_result_after_searching_providers
     with patch.object(mass_minimal, "get_providers", return_value=[first, second]):
         result = await metadata_controller.get_track_lyrics(track)
 
-    assert result == ("track plain", None, None)
+    assert result == ("track plain", None)
     first.get_track_metadata.assert_awaited_once()
     second.get_track_metadata.assert_awaited_once()
 
@@ -362,26 +357,46 @@ async def test_track_lyrics_returns_lrc_in_plain_field_immediately(
     with patch.object(mass_minimal, "get_providers", return_value=[first, second]):
         result = await metadata_controller.get_track_lyrics(track)
 
-    assert result == ("[00:01.00]sync", "[00:01.00]sync", None)
+    assert result == ("[00:01.00]sync", "[00:01.00]sync")
     first.get_track_metadata.assert_awaited_once()
     second.get_track_metadata.assert_not_awaited()
 
 
-async def test_track_lyrics_returns_word_lyrics(
+async def test_track_lyrics_answers_two_items_when_word_lyrics_exist(
+    metadata_controller: MetaDataController,
+    mass_minimal: MusicAssistant,
+) -> None:
+    """The answer stays a (lyrics, lrc_lyrics) pair for a track that has word-level lyrics."""
+    mass_minimal.music = MusicController(mass_minimal)
+    document = MediaItemLyrics(lines=[MediaItemLyricsLine(text="line", start=1.0)])
+    provider = _lyrics_provider(
+        MediaItemMetadata(lyrics="line", lrc_lyrics="[00:01.00]line", word_lyrics=[document])
+    )
+    track = create_track("spotify", "t1")
+
+    with patch.object(mass_minimal, "get_providers", return_value=[provider]):
+        result = await metadata_controller.get_track_lyrics(track)
+
+    assert result == ("line", "[00:01.00]line")
+
+
+async def test_track_word_lyrics_returns_the_word_lyrics_of_a_provider(
     metadata_controller: MetaDataController,
     mass_minimal: MusicAssistant,
 ) -> None:
     """Word-level lyrics from a provider end the lookup and are returned as-is."""
     mass_minimal.music = MusicController(mass_minimal)
     document = MediaItemLyrics(lines=[MediaItemLyricsLine(text="line", start=1.0)])
-    provider = _lyrics_provider(MediaItemMetadata(word_lyrics=[document]))
+    first = _lyrics_provider(MediaItemMetadata(word_lyrics=[document]))
+    second = _lyrics_provider(MediaItemMetadata(lrc_lyrics="[00:01.00]line"))
     track = create_track("spotify", "t1")
 
-    with patch.object(mass_minimal, "get_providers", return_value=[provider]):
-        result = await metadata_controller.get_track_lyrics(track)
+    with patch.object(mass_minimal, "get_providers", return_value=[first, second]):
+        result = await metadata_controller.get_track_word_lyrics(track)
 
-    assert result == (None, None, [document])
-    provider.get_track_metadata.assert_awaited_once()
+    assert result == [document]
+    first.get_track_metadata.assert_awaited_once()
+    second.get_track_metadata.assert_not_awaited()
 
 
 async def test_track_lyrics_continues_after_provider_error(
@@ -397,7 +412,7 @@ async def test_track_lyrics_continues_after_provider_error(
     with patch.object(mass_minimal, "get_providers", return_value=[failed, plain]):
         result = await metadata_controller.get_track_lyrics(track)
 
-    assert result == ("plain fallback", None, None)
+    assert result == ("plain fallback", None)
     failed.get_track_metadata.assert_awaited_once()
     plain.get_track_metadata.assert_awaited_once()
 
@@ -414,7 +429,7 @@ async def test_track_lyrics_returns_none_when_no_provider_finds_lyrics(
     with patch.object(mass_minimal, "get_providers", return_value=[empty]):
         result = await metadata_controller.get_track_lyrics(track)
 
-    assert result == (None, None, None)
+    assert result == (None, None)
     empty.get_track_metadata.assert_awaited_once()
 
 
@@ -441,7 +456,7 @@ async def test_track_lyrics_continues_after_plain_lyrics_from_own_provider(
     ):
         result = await metadata_controller.get_track_lyrics(track)
 
-    assert result == ("own plain", "[00:01.00]sync", None)
+    assert result == ("own plain", "[00:01.00]sync")
     lyrics_provider.get_track_metadata.assert_awaited_once()
 
 
@@ -471,7 +486,7 @@ async def test_track_lyrics_keeps_plain_lyrics_from_fetched_local_track(
     ):
         result = await metadata_controller.get_track_lyrics(track)
 
-    assert result == ("local plain", None, None)
+    assert result == ("local plain", None)
     provider_item_lookup.assert_awaited_once_with(track.item_id, track.provider)
     lyrics_provider.get_track_metadata.assert_not_awaited()
 
@@ -479,15 +494,15 @@ async def test_track_lyrics_keeps_plain_lyrics_from_fetched_local_track(
 @pytest.mark.parametrize(
     ("local_lyrics", "expected", "lookup_expected"),
     [
-        ("embedded plain", ("embedded plain", None, None), False),
-        (None, (None, "[00:01.00]sync", None), True),
+        ("embedded plain", ("embedded plain", None), False),
+        (None, (None, "[00:01.00]sync"), True),
     ],
 )
 async def test_track_lyrics_skips_metadata_lookup_for_local_lyrics(
     metadata_controller: MetaDataController,
     mass_minimal: MusicAssistant,
     local_lyrics: str | None,
-    expected: TrackLyrics,
+    expected: tuple[str | None, str | None],
     lookup_expected: bool,
 ) -> None:
     """Embedded local lyrics are authoritative, while an empty local source falls back online."""
@@ -522,14 +537,10 @@ async def test_track_lyrics_skips_metadata_lookup_for_local_lyrics(
 @pytest.mark.parametrize(
     ("refreshed_lyrics", "refreshed_lrc", "expected"),
     [
-        ("refreshed plain", None, ("refreshed plain", None, None)),
-        (
-            "refreshed plain",
-            "[00:02.00]sync",
-            ("refreshed plain", "[00:02.00]sync", None),
-        ),
-        ("[00:03.00]sync", None, ("[00:03.00]sync", "[00:03.00]sync", None)),
-        (None, None, (None, None, None)),
+        ("refreshed plain", None, ("refreshed plain", None)),
+        ("refreshed plain", "[00:02.00]sync", ("refreshed plain", "[00:02.00]sync")),
+        ("[00:03.00]sync", None, ("[00:03.00]sync", "[00:03.00]sync")),
+        (None, None, (None, None)),
     ],
 )
 async def test_track_lyrics_returns_library_lyrics_after_refresh(
@@ -537,7 +548,7 @@ async def test_track_lyrics_returns_library_lyrics_after_refresh(
     mass_minimal: MusicAssistant,
     refreshed_lyrics: str | None,
     refreshed_lrc: str | None,
-    expected: TrackLyrics,
+    expected: tuple[str | None, str | None],
 ) -> None:
     """A library track returns lyrics updated by refresh without an additional lookup."""
     mass_minimal.music = MusicController(mass_minimal)
@@ -573,10 +584,10 @@ async def test_track_lyrics_returns_library_lyrics_after_refresh(
 @pytest.mark.parametrize(
     ("provider_available", "is_streaming", "stored_lyrics", "expected", "refresh_expected"),
     [
-        (True, False, "local plain", ("local plain", None, None), False),
-        (True, False, None, ("refreshed plain", None, None), True),
-        (True, True, "streaming plain", ("refreshed plain", None, None), True),
-        (False, False, "stored plain", ("refreshed plain", None, None), True),
+        (True, False, "local plain", ("local plain", None), False),
+        (True, False, None, ("refreshed plain", None), True),
+        (True, True, "streaming plain", ("refreshed plain", None), True),
+        (False, False, "stored plain", ("refreshed plain", None), True),
     ],
 )
 async def test_track_lyrics_only_skips_library_refresh_for_local_lyrics(
@@ -585,7 +596,7 @@ async def test_track_lyrics_only_skips_library_refresh_for_local_lyrics(
     provider_available: bool,
     is_streaming: bool,
     stored_lyrics: str | None,
-    expected: TrackLyrics,
+    expected: tuple[str | None, str | None],
     refresh_expected: bool,
 ) -> None:
     """Only lyrics from an available local source make a library refresh unnecessary."""
