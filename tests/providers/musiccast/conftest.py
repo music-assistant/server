@@ -18,7 +18,7 @@ from aiomusiccast.capabilities import (
     OptionSetter,
     TextSensor,
 )
-from aiomusiccast.exceptions import MusicCastConnectionException
+from aiomusiccast.exceptions import MusicCastConnectionException, MusicCastUnsupportedException
 
 from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_HANDLE_SOURCE_DISABLED,
@@ -113,6 +113,7 @@ class FakeMusicCastDevice:
         self.commands: list[str] = []
         self.group_reduce_by_source = False
         self.media_image_url = None
+        self.netusb_seekable = False
         self.device = self
         self.build_capabilities = MagicMock()
         self.register_callback = MagicMock()
@@ -134,6 +135,14 @@ class FakeMusicCastDevice:
             netusb_album=None,
             netusb_play_time=None,
             netusb_play_time_updated=None,
+            netusb_total_time=None,
+            cd_playback="stop",
+            cd_track=None,
+            cd_artist=None,
+            cd_album=None,
+            cd_play_time=None,
+            cd_play_time_updated=None,
+            cd_total_time=None,
             group_role="none",
             group_id=MC_NULL_GROUP,
             group_client_list=[],
@@ -204,6 +213,32 @@ class FakeMusicCastDevice:
     async def netusb_previous_track(self) -> None:
         """Skip to the previous track of the net source."""
         self.commands.append("netusb_previous_track")
+
+    async def netusb_seek(self, position: float) -> None:
+        """Seek in the track of the net source."""
+        if not self.netusb_seekable:
+            raise MusicCastUnsupportedException
+        self.data.netusb_play_time = int(position)
+
+    async def cd_play(self) -> None:
+        """Play the CD."""
+        self.commands.append("cd_play")
+
+    async def cd_pause(self) -> None:
+        """Pause the CD."""
+        self.commands.append("cd_pause")
+
+    async def cd_stop(self) -> None:
+        """Stop the CD."""
+        self.commands.append("cd_stop")
+
+    async def cd_next_track(self) -> None:
+        """Skip to the next track of the CD."""
+        self.commands.append("cd_next_track")
+
+    async def cd_previous_track(self) -> None:
+        """Skip to the previous track of the CD."""
+        self.commands.append("cd_previous_track")
 
     async def tuner_next_station(self) -> None:
         """Tune to the next station."""

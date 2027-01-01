@@ -1,7 +1,7 @@
 """Tests for the translation of player commands into MusicCast and UPnP requests."""
 
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.player import PlayerMedia
@@ -33,6 +33,11 @@ from .conftest import FakeAVTransport, MusicCastNetwork, add_capabilities
             "previous_track", "tuner", [], ["tuner_previous_station"], id="previous-tuner"
         ),
         pytest.param("pause", "tuner", [], [], id="pause-tuner"),
+        pytest.param("play", "cd", [], ["cd_play"], id="play-cd"),
+        pytest.param("pause", "cd", [], ["cd_pause"], id="pause-cd"),
+        pytest.param("stop", "cd", [], ["cd_stop"], id="stop-cd"),
+        pytest.param("next_track", "cd", [], ["cd_next_track"], id="next-cd"),
+        pytest.param("previous_track", "cd", [], ["cd_previous_track"], id="previous-cd"),
         pytest.param("play", "audio1", [], [], id="play-input"),
         pytest.param("next_track", "audio1", [], [], id="next-input"),
     ],
@@ -45,7 +50,7 @@ async def test_transport_command_goes_to_what_plays(
     expected_upnp: list[str],
     expected_device: list[str],
 ) -> None:
-    """A stream of MA is controlled over UPnP, a net source or tuner over the device API."""
+    """A stream of MA is controlled over UPnP, a net source, tuner or CD over the device API."""
     player = network.player("A___main")
     data = player.physical_device.device.data
     data.netusb_input = "spotify"
@@ -60,6 +65,51 @@ async def test_transport_command_goes_to_what_plays(
 
     assert avt.requests == expected_upnp
     assert player.physical_device.device.commands == expected_device
+
+
+@pytest.mark.parametrize(
+    ("zone_input", "netusb_seekable", "expected_seekable_sources"),
+    [
+        pytest.param("spotify", True, {"spotify"}, id="net-track-allows-seeking"),
+        pytest.param("spotify", False, set(), id="net-track-without-seeking"),
+        pytest.param("audio1", True, set(), id="input"),
+    ],
+)
+async def test_only_a_net_track_that_allows_seeking_is_seekable(
+    network: MusicCastNetwork,
+    monkeypatch: pytest.MonkeyPatch,
+    zone_input: str,
+    netusb_seekable: bool,
+    expected_seekable_sources: set[str],
+) -> None:
+    """The zone offers seeking only on a net source whose track allows it."""
+    player = network.player("A___zone2")
+    device = player.physical_device.device
+    device.data.netusb_input = "spotify"
+    device.data.zones["zone2"].input = zone_input
+    device.netusb_seekable = netusb_seekable
+    player.upnp_update_helper = UpnpUpdateHelper(
+        last_poll=time.time(), controlled_by_mass=False, current_uri=None
+    )
+    monkeypatch.setattr(player, "update_state", MagicMock())
+    await player.set_static_attributes()
+
+    await player.set_dynamic_attributes()
+
+    assert {x.id for x in player._attr_source_list if x.can_seek} == expected_seekable_sources
+
+
+async def test_a_seek_moves_the_net_track(network: MusicCastNetwork) -> None:
+    """A seek moves the position in the track of the net source."""
+    player = network.player("A___main")
+    device = player.physical_device.device
+    device.data.netusb_input = "spotify"
+    device.data.zones["main"].input = "spotify"
+    device.netusb_seekable = True
+
+    await player.seek(30)
+
+    assert player.zone_device.media_position == 30
 
 
 @pytest.mark.parametrize(

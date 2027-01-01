@@ -66,16 +66,17 @@ def test_an_unlisted_source_does_not_take_over_from_the_ma_queue() -> None:
     assert player.active_source == PLAYER_ID
 
 
-def test_a_known_external_source_takes_over_from_the_ma_queue() -> None:
+@pytest.mark.parametrize("source", ["qobuz", "cd"])
+def test_a_known_external_source_takes_over_from_the_ma_queue(source: str) -> None:
     """Test a source from the explicit list takes the player over."""
     player, protocol = _create_player()
     protocol._attr_source_list = []
-    protocol._attr_active_source = "qobuz"
+    protocol._attr_active_source = source
     protocol._attr_playback_state = PlaybackState.PLAYING
 
     player.update_state(signal_event=False)
 
-    assert player.active_source == "qobuz"
+    assert player.active_source == source
 
 
 @pytest.mark.parametrize(

@@ -1253,6 +1253,7 @@ EXTERNAL_SOURCES: Final[set[str]] = {
     "hdmi arc",
     # local/usb playback on device (musiccast)
     "usb",
+    "cd",
     # external, used by hass_players
     "external",
 }
