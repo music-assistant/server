@@ -12,7 +12,7 @@ from __future__ import annotations
 import random
 import time
 from contextlib import ExitStack, nullcontext, suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.enums import (
     ArtistType,
@@ -39,6 +39,7 @@ from music_assistant_models.media_items import (
     Audiobook,
     BrowseFolder,
     ItemMapping,
+    MediaCollection,
     MediaItemType,
     PlayableMediaItemType,
     Playlist,
@@ -93,6 +94,10 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     user_auth_context,
 )
 from music_assistant.helpers.audio import get_probed_duration, store_probed_duration
+from music_assistant.helpers.collections import (
+    flatten_collection,
+    get_collection_item_media_type_from_item_id,
+)
 from music_assistant.helpers.provider_access import (
     playback_sources,
     playback_sources_for,
@@ -1095,8 +1100,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # reported to the caller when none of the requested items made it through
         last_item_error: MusicAssistantError | None = None
         # resolve all media items
+        entries: list[MediaItemType | ItemMapping | str | dict[str, Any]] = [*media_list]
         async with play_request_deadline(self.translation_owner):
-            for item in media_list:
+            while entries:
+                item = entries.pop(0)
                 try:
                     requested = item
                     if isinstance(requested, dict):
@@ -1104,9 +1111,17 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         # converting them to MediaItem objects. The parse_value function in api.py
                         # should handle dict-to-object conversion, but dicts are slipping through
                         # in some cases. This is defensive handling for that parser bug.
-                        requested = media_from_dict(requested)  # type: ignore[unreachable]
+                        requested = media_from_dict(requested)
                         self.logger.debug("Converted to: %s", type(requested))
                     media_item = await self._resolve_play_media_entry(requested, playback_user)
+                    if (
+                        isinstance(media_item, MediaCollection)
+                        and get_collection_item_media_type_from_item_id(media_item.item_id)
+                        == MediaType.PLAYLIST
+                    ):
+                        # a folder plays as if each of its playlists was requested
+                        entries[:0] = dict.fromkeys(flatten_collection(media_item.items))
+                        continue
 
                     # an audiobook keeps the account it was started from, which the library item
                     # that can take its place no longer names
@@ -1166,7 +1181,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         # source of it is held by realtime playback on another player. Anything else,
                         # such as a shuffled batch that may start on any of its items, is left to the
                         # check once its first track streams.
-                        shuffled_batch = len(media_list) > 1 and (
+                        shuffled_batch = (len(media_list) > 1 or bool(entries)) and (
                             shuffle or (shuffle is None and queue.shuffle_enabled)
                         )
                         if (

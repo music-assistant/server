@@ -807,9 +807,10 @@ audiobook, audiobook collection, finite radio station, browse folder) resolves i
 list, applying the configured selection rules (e.g. top tracks vs library tracks), resolving
 library-versus-provider variants, and optionally ordering the result. A podcast episode resolves to
 itself with its resume point, an audiobook collection to its first book that is not finished, and
-an author or narrator to their audiobooks. The controller builds the `PlayerMedia` payload handed
-to the player from the queue item (`player_media_from_queue_item`), using the Metadata Controller
-for images.
+an author or narrator to their audiobooks. A playlist folder is not resolved itself: the queue
+loader replaces it with its playlists, so each of them becomes a source of the queue. The
+controller builds the `PlayerMedia` payload handed to the player from the queue item
+(`player_media_from_queue_item`), using the Metadata Controller for images.
 
 A queue item can be hidden (`set_shown_as`), as the Music Quiz does with a song people still have to
 guess. Everything that shows the item then shows the given title and the Music Assistant logo: the

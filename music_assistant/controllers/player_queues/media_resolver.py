@@ -1065,10 +1065,8 @@ class MediaResolver:
             if TYPE_CHECKING:
                 assert isinstance(media_item, MediaCollection)
             collection_items = flatten_collection(media_item.items)
-            if collection_item_media_type == MediaType.PLAYLIST:
-                return await self._get_playlist_folder_items(collection_items, userid, queue_id)
             if collection_item_media_type != MediaType.AUDIOBOOK:
-                self.logger.error("Collections are only available for audiobooks and playlists.")
+                self.logger.error("Collections are only available for audiobooks.")
                 return []
             book: Audiobook | None = None
             for item in collection_items:
@@ -1116,21 +1114,6 @@ class MediaResolver:
             return self._played_from(media_item, radio_tracks, pin=False)
         # all other: a single track, or a live/dynamic radio item played as itself
         return [ResolvedItem(cast("MediaItemType", media_item))]
-
-    async def _get_playlist_folder_items(
-        self, playlists: list[Playlist], userid: str | None, queue_id: str | None
-    ) -> list[ResolvedItem]:
-        """Return the items of all playlists of a folder, each played from its playlist."""
-        items: list[ResolvedItem] = []
-        for playlist in playlists:
-            try:
-                items.extend(
-                    await self._resolve_media_items(playlist, userid=userid, queue_id=queue_id)
-                )
-            except MediaNotFoundError:
-                # one empty or removed playlist does not stop the others
-                continue
-        return items
 
     async def _get_folder_items(
         self,
