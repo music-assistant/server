@@ -209,3 +209,36 @@ async def test_marked_items_are_finished_in_one_request(provider: Audiobookshelf
     assert not provider.progress_guard.guard_ok_mass("pod1", "ep1")
     [unplayed] = provider.on_played.await_args_list
     assert unplayed.kwargs["prov_item_id"] == "pod1 ep2"
+
+
+@pytest.mark.parametrize(
+    ("media_type", "media_class", "prov_item_id"),
+    [
+        (MediaType.PODCAST_EPISODE, PodcastEpisode, "pod1 ep1"),
+        (MediaType.AUDIOBOOK, Audiobook, "book1"),
+    ],
+)
+async def test_marking_played_can_be_undone_at_once(
+    provider: Audiobookshelf,
+    media_type: MediaType,
+    media_class: type[PodcastEpisode | Audiobook],
+    prov_item_id: str,
+) -> None:
+    """An undo reaches abs right after the item was marked as played."""
+    _install_session(provider)
+    provider.sessions.clear()
+    provider.progress_guard = ProgressGuard()
+    provider._client.get_my_media_progress = AsyncMock(return_value=Mock(id_="progress1"))  # type: ignore[method-assign]
+    remove_my_media_progress = AsyncMock()
+    provider._client.remove_my_media_progress = remove_my_media_progress  # type: ignore[method-assign]
+    media_item = Mock(spec=media_class, duration=600)
+    media_item.name = "Item"
+
+    for fully_played, position in ((True, 600), (False, 0)):
+        await provider.on_played(media_type, prov_item_id, fully_played, position, media_item)
+
+    cast("AsyncMock", provider._client.update_my_media_progress).assert_awaited_once()
+    remove_my_media_progress.assert_awaited_once_with(media_progress_id="progress1")
+    # the echo of the undo is not taken for progress made in another client
+    item_id, _, episode_id = prov_item_id.partition(" ")
+    assert not provider.progress_guard.guard_ok_mass(item_id, episode_id or None)
