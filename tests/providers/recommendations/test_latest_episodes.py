@@ -197,6 +197,31 @@ async def test_refresh_keeps_last_known_episode(provider: LibraryRecommendations
     assert {x[1].item_id for x in provider._latest_episodes} == {"old_broken", "old_offline"}
 
 
+async def test_refresh_lets_other_tasks_run_between_podcasts(
+    provider: LibraryRecommendationsProvider,
+) -> None:
+    """Other tasks get a turn after every podcast, also when its provider is down."""
+    _set_library(provider, {"pod_1": [], "pod_2": [], "pod_3": []})
+    turns = 0
+    turns_at_lookup: set[int] = set()
+
+    async def other_task() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    def get_provider(*_args: object, **_kwargs: object) -> None:
+        turns_at_lookup.add(turns)
+
+    _mass(provider).get_provider.side_effect = get_provider
+    task = asyncio.create_task(other_task())
+    await provider._refresh_latest_episodes()
+    task.cancel()
+
+    assert len(turns_at_lookup) == 3
+
+
 async def test_event_only_when_a_latest_episode_changed(
     provider: LibraryRecommendationsProvider,
 ) -> None:

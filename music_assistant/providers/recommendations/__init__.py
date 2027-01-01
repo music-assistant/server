@@ -429,6 +429,7 @@ class LibraryRecommendationsProvider(PluginProvider):
             for index, podcast in enumerate(podcasts):
                 update_current_task_progress_from_index(index, len(podcasts), podcast.name)
                 latest_episodes.extend(await self._get_latest_episodes_of_podcast(podcast))
+                await asyncio.sleep(0)  # yield to eventloop
             await self._store_latest_episodes(latest_episodes)
 
     def _on_music_sync_completed(self, _event: MassEvent) -> None:
