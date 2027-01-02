@@ -38,7 +38,7 @@ LOUDNESS_SMOOTHING: Final[float] = 0.7
 SPECTRUM_SMOOTHING: Final[float] = 0.4
 
 # Onset strength (0-255) below this is not reported as a WLED samplePeak hit.
-PEAK_MIN_STRENGTH: Final[int] = 100
+PEAK_MIN_STRENGTH: Final[int] = 64
 
 SEND_RATE_HZ: Final[int] = 40
 

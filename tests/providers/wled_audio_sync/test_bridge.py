@@ -228,3 +228,13 @@ def test_update_settings() -> None:
     assert bridge._latency_us == 250_000
     assert bridge._gain_db == 3.0
     assert bridge._scaling_mode is ScalingMode.LOGARITHMIC
+
+
+@pytest.mark.parametrize(("strength", "is_peak"), [(63, False), (64, True)])
+def test_only_strong_onsets_are_reported_as_peak(strength: int, is_peak: bool) -> None:
+    """An onset counts as a WLED peak only when it is strong enough."""
+    bridge, _, _ = _make_bridge()
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(0, peak=strength))
+    bridge._drain_pending(0)
+    assert bridge._peak_pending is is_peak
