@@ -1353,7 +1353,8 @@ example.
    busy during an announcement on the other player: let the error through, so the queue goes on.
    Make both calls inside `system_auth_context()` (see the webserver README), as the user of the
    protocol's own player may have no access to the other player.
-12. A protocol that plays a queue as one continuous stream gets an item that shows as "Music
+12. A protocol that fetches a queue over HTTP as one continuous stream (`uses_http_streaming`, and
+   not the protocol of a group, which gets the real track) gets an item that shows as "Music
    Assistant", without artist, album, cover or length, in `play_media`: what a device is told at the
    start of that stream stays on its display for every track. One that can change what its device
    shows while it plays sends the track (`self.player.current_media`) once the stream plays and
