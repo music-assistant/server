@@ -374,6 +374,7 @@ class ChromecastPlayer(PlayerProtocol):
         # send queue info to the CC
         media_controller = self.cc.media_controller
         await asyncio.to_thread(media_controller.send_message, data=queuedata, inc_session_id=True)
+        self.flow_meta_checksum = None
         # a queue that plays as one stream carries a queue item, and is no stream of a group
         if (
             media.media_type == MediaType.FLOW_STREAM
@@ -902,6 +903,9 @@ class ChromecastPlayer(PlayerProtocol):
         self._update_current_media(status, status.player_is_idle)
         self._update_multichannel_group_members()
         self.update_state()
+        if self._playing_own_session and self.flow_meta_checksum is None:
+            # the receiver has yet to be told which track the stream it loaded plays
+            self.on_player_media_updated()
 
     def _in_app_track_change(self, status: MediaStatus) -> bool:
         """

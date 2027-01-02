@@ -198,8 +198,13 @@ class SqueezelitePlayerProvider(PlayerProvider):
             queue_item_id = media.metadata.get("queue_item_id")
             # a live source has no queue item, its source id is the id of the player
             queue = self.mass.player_queues.get(cast("str", source_id)) if queue_item_id else None
-            # the end of the previous track can still play while the queue is on the next one
-            if queue and queue.current_item and queue.current_item.queue_item_id == queue_item_id:
+            # the end of the previous track can still play while the queue is on the next one; a
+            # continuous stream carries every track under the queue item it started at
+            if (
+                queue
+                and queue.current_item
+                and (queue.current_item.queue_item_id == queue_item_id or "/flow/" in media.url)
+            ):
                 return queue.corrected_elapsed_time
             # a live source reports the position in its track, its stream plays on across them
             player = self.mass.players.get_player_by_protocol(player_id)

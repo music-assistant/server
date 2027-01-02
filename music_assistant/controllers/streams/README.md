@@ -384,6 +384,8 @@ A player can close a stream that does not end by itself: the flow stream before 
 
 ### Titles in the Stream
 
+The player is told to play the flow stream as "Music Assistant", not as its first track (`without_track_info()`), as most players keep showing what they were told at the start.
+
 A stream without an end plays more than one title, so it can carry the title of what it plays now as ICY metadata, framed into its audio (`_IcyFraming`). It does when the player asks for it (`Icy-MetaData: 1`) and the ICY metadata setting of its protocol (`PlayerProtocol.icy_metadata`) is on: basic for the title, full for the image too. That one setting counts for each of these streams:
 
 - The flow stream, with the title shown for the item the stream plays now, not for the item that is being buffered.

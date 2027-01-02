@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from music_assistant_models.enums import PlaybackState, PlayerFeature, ProviderType
 
-from music_assistant.constants import MASS_LOGO_ONLINE
+from music_assistant.constants import CONF_PLAYBACK_METHOD, MASS_LOGO_ONLINE, PlaybackMethod
 from music_assistant.providers.music_quiz import MusicQuizPlugin
 from music_assistant.providers.music_quiz.models import MusicQuizGame
 from music_assistant.providers.music_quiz.quiz_types.trivia import (
@@ -40,6 +40,24 @@ def _shown(media: PlayerMedia | None) -> tuple[str | None, str | None, str | Non
 def _handed_over(speaker: FakeProtocol, command: str) -> list[PlayerMedia]:
     """Return the media a speaker got with a command."""
     return [args[0] for name, *args in speaker.commands if name == command]
+
+
+async def _kitchen(
+    scenario: Scenario, method: PlaybackMethod = PlaybackMethod.TRACK_BY_TRACK
+) -> FakeProtocol:
+    """
+    Return a speaker that gets a stream per song, and so is told which song it plays.
+
+    :param scenario: The running scenario.
+    :param method: How it plays a queue: track by track or with the player queue.
+    """
+    _, (kitchen,) = await _speakers(scenario, "Kitchen")
+    if method == PlaybackMethod.PLAYER_QUEUE:
+        await scenario.report(
+            kitchen, supported_features={*kitchen.supported_features, PlayerFeature.ENQUEUE}
+        )
+    scenario.mass.config.set_protocol_value(kitchen.protocol_id, CONF_PLAYBACK_METHOD, method.value)
+    return kitchen
 
 
 async def _quiz(
@@ -89,10 +107,7 @@ async def test_a_song_is_hidden_from_the_speaker_until_it_is_shown(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A speaker starts a song hidden, is told what it is at the reveal and gets the next hidden."""
-    _, (kitchen,) = await _speakers(scenario, "Kitchen")
-    await scenario.report(
-        kitchen, supported_features={*kitchen.supported_features, PlayerFeature.ENQUEUE}
-    )
+    kitchen = await _kitchen(scenario, PlaybackMethod.PLAYER_QUEUE)
     player_id = _player_id(scenario, kitchen)
     quiz = await _quiz(scenario, player_id, monkeypatch)
     queues = scenario.mass.player_queues
@@ -136,7 +151,7 @@ async def test_the_song_of_a_trivia_reveal_is_shown(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A song that plays as part of the answer starts under its own title."""
-    _, (kitchen,) = await _speakers(scenario, "Kitchen")
+    kitchen = await _kitchen(scenario)
     quiz = await _quiz(scenario, _player_id(scenario, kitchen), monkeypatch)
 
     await (await scenario.command(quiz._play_track(TEST_TRACK_URI, hidden=False)))
@@ -150,7 +165,7 @@ async def test_the_music_of_a_trivia_game_plays_on_under_the_questions(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A random song opens the game, an answer's song plays until the next, the end is silent."""
-    _, (kitchen,) = await _speakers(scenario, "Kitchen")
+    kitchen = await _kitchen(scenario)
     player_id = _player_id(scenario, kitchen)
     queues = scenario.mass.player_queues
     await scenario.play(player_id, OWN_TRACK_URI)
@@ -197,7 +212,7 @@ async def test_a_trivia_song_that_starts_late_plays_under_the_next_question(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A slow speaker holds up no question, and only plays the song of the last reveal."""
-    _, (kitchen,) = await _speakers(scenario, "Kitchen")
+    kitchen = await _kitchen(scenario)
     player_id = _player_id(scenario, kitchen)
     quiz, game = await _trivia_game(scenario, player_id, monkeypatch)
     asked_for: list[str | None] = []

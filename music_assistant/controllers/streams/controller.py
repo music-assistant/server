@@ -198,7 +198,7 @@ from music_assistant.helpers.ffmpeg import (
     get_layout_stream_channels,
 )
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
-from music_assistant.helpers.player import get_shown_as
+from music_assistant.helpers.player import get_shown_as, plays_as_flow
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -4673,24 +4673,6 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending:
         return crossfade_mode
     return None
-
-
-def plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
-    """
-    Return whether a queue plays as one continuous (flow) stream rather than one per item.
-
-    The playback method setting of the protocol decides; a radio station or a live source
-    never plays in flow mode.
-
-    :param protocol_player: The protocol that plays the queue, None when none is known.
-    :param media_type: The media type of what starts to play.
-    """
-    return (
-        protocol_player is not None
-        and protocol_player.flow_mode
-        # flow_mode for live/infinite streams is pointless
-        and media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
-    )
 
 
 def _resolve_queue_request(

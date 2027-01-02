@@ -67,7 +67,6 @@ from music_assistant_models.player import PlayerMedia, PlayerOptionValueType
 
 from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
-    MASS_LOGO_ONLINE,
     OUTPUT_PROTOCOL_NATIVE,
     VERBOSE_LOG_LEVEL,
     IcyMetadata,
@@ -86,7 +85,7 @@ from music_assistant.controllers.streams.hls_stream import (
     stream_url_codec,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
-from music_assistant.helpers.player import StreamPositionCounter
+from music_assistant.helpers.player import StreamPositionCounter, without_track_info
 from music_assistant.helpers.upnp import get_sonos_zone
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
@@ -3131,16 +3130,10 @@ class SonosPlayer(PlayerProtocol):
     async def _flow_item_media(self, media: PlayerMedia) -> PlayerMedia:
         """Return the one cloud queue item a queue in flow mode plays as, from its first item."""
         return replace(
-            media,
+            # the stream runs on past its first item, so it shows no track and has no end
+            without_track_info(media),
             uri=await self.mass.streams.resolve_stream_url(self._renderer_id_for(media), media),
             queue_item_id=FLOW_ITEM_ID,
-            # the stream runs on past its first item, so it shows no track and has no end
-            title="Music Assistant",
-            artist=None,
-            album=None,
-            image_url=MASS_LOGO_ONLINE,
-            duration=None,
-            stream_duration=None,
         )
 
     async def _stream_item_media(self, media: PlayerMedia) -> PlayerMedia:
