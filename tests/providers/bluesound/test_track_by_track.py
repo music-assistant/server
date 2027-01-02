@@ -12,10 +12,17 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import ContentType, MediaType, PlaybackState, StreamType
+from music_assistant_models.enums import (
+    ContentType,
+    MediaType,
+    PlaybackState,
+    QueueOption,
+    StreamType,
+)
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
+from pyblu import Status
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, CONF_PLAYBACK_QUALITY, PlaybackMethod
 from music_assistant.constants import PlaybackQuality as Quality
@@ -52,6 +59,66 @@ DISCOVERY_INFO: BluesoundDiscoveryInfo = {
     "mac": PROTOCOL_ID,
     "model": "NODE",
 }
+
+
+class _BluosDevice:
+    """A BluOS player that reports position 0 while it plays the last second of a track."""
+
+    track_length = 60
+
+    def __init__(self, scenario: Scenario) -> None:
+        """
+        Initialize the device.
+
+        :param scenario: The scenario whose clock the device plays by.
+        """
+        self.base_url = "http://192.168.1.61:11000"
+        self.played_urls: list[str] = []
+        self.sync_status = AsyncMock(
+            return_value=MagicMock(leader=None, followers=None, volume=20, mute=False)
+        )
+        self.sync_status.return_value.name = "Speaker A"
+        self.presets = AsyncMock(return_value=[])
+        self.inputs = AsyncMock(return_value=[])
+        self.stop = AsyncMock(return_value="stop")
+        self.close = AsyncMock()
+        self._scenario = scenario
+        self._started_at = 0.0
+
+    async def play_url(self, url: str, timeout: float | None = None) -> str:
+        """Play a track from its start."""
+        self.played_urls.append(url)
+        self._started_at = self._scenario.wall_time()
+        return "stream"
+
+    async def status(self) -> Status:
+        """Return what the device reports now."""
+        played = self._scenario.wall_time() - self._started_at
+        playing = bool(self.played_urls) and played < self.track_length
+        return Status(
+            etag="",
+            input_id=None,
+            service="http" if playing else None,
+            state="stream" if playing else "stop",
+            shuffle=False,
+            album=None,
+            artist=None,
+            name="Song" if playing else None,
+            image=None,
+            volume=20,
+            volume_db=-40.0,
+            mute=False,
+            mute_volume=None,
+            mute_volume_db=None,
+            seconds=float(int(played)) if playing and played < self.track_length - 1 else 0.0,
+            total_seconds=self.track_length if playing else None,
+            can_seek=False,
+            sleep=0,
+            group_name=None,
+            group_volume=None,
+            indexing=False,
+            stream_url=self.played_urls[-1] if playing else None,
+        )
 
 
 @pytest.fixture
@@ -109,13 +176,13 @@ def _player() -> BluesoundPlayer:
     return player
 
 
-async def _play(player: BluesoundPlayer, url: str) -> None:
+async def _play(player: BluesoundPlayer, url: str, duration: int = TRACK_LENGTH) -> None:
     """Hand the player a track of the queue, which resolves to the given url."""
     cast("Any", player.mass.streams).resolve_stream_url = AsyncMock(return_value=url)
     media = PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
-        duration=TRACK_LENGTH,
+        duration=duration,
         queue_item_id="q1",
     )
     with patch.object(BluesoundPlayer, "update_state"):
@@ -302,6 +369,121 @@ async def test_a_track_is_polled_every_second_near_its_end() -> None:
     assert player.poll_interval == PLAYBACK_POLL_INTERVAL
     await _poll(player, "stream", TRACK_LENGTH - PLAYBACK_POLL_INTERVAL + 1, TRACK_URL)
     assert player.poll_interval == END_OF_TRACK_POLL_INTERVAL
+
+
+@pytest.mark.parametrize(
+    ("last_position", "seconds_to_next_poll"),
+    [
+        (TRACK_LENGTH - 1, END_OF_TRACK_POLL_INTERVAL),
+        (TRACK_LENGTH - PLAYBACK_POLL_INTERVAL - 1, PLAYBACK_POLL_INTERVAL),
+    ],
+)
+async def test_a_position_dropped_at_the_end_of_a_track_runs_on(
+    last_position: int, seconds_to_next_poll: int
+) -> None:
+    """A player that reports position 0 before its stop stays at the end of the track until then."""
+    player = _player()
+    await _play(player, FLAC_TRACK_URL)
+
+    with patch("music_assistant.providers.bluesound.player.time.time") as clock:
+        clock.return_value = 1000.0
+        await _poll(player, "stream", last_position, FLAC_TRACK_URL)
+        assert player.poll_interval == seconds_to_next_poll
+        clock.return_value += seconds_to_next_poll
+
+        assert await _poll(player, "stream", 0.0, FLAC_TRACK_URL) == PlaybackState.PLAYING
+        assert player.corrected_elapsed_time == last_position + seconds_to_next_poll
+        assert player.poll_interval == END_OF_TRACK_POLL_INTERVAL
+
+        assert await _poll(player, "stop", 0.0, FLAC_TRACK_URL) == PlaybackState.IDLE
+        assert player.corrected_elapsed_time == 0.0
+
+
+async def test_a_track_restarted_on_the_device_shows_its_new_position() -> None:
+    """A track that plays on after it reported position 0 shows the position it is at."""
+    player = _player()
+    await _play(player, FLAC_TRACK_URL)
+    await _poll(player, "stream", TRACK_LENGTH - 2, FLAC_TRACK_URL)
+
+    await _poll(player, "stream", 0.0, FLAC_TRACK_URL)
+    assert player.elapsed_time == TRACK_LENGTH - 2
+    await _poll(player, "stream", 1.0, FLAC_TRACK_URL)
+
+    assert player.elapsed_time == 1.0
+    assert player.poll_interval == PLAYBACK_POLL_INTERVAL
+
+
+async def test_a_position_of_0_halfway_a_track_is_shown() -> None:
+    """A track that is taken back to its start before its end shows so at once."""
+    player = _player()
+    await _play(player, FLAC_TRACK_URL)
+    await _poll(player, "stream", TRACK_LENGTH / 2, FLAC_TRACK_URL)
+
+    await _poll(player, "stream", 0.0, FLAC_TRACK_URL)
+
+    assert player.elapsed_time == 0.0
+
+
+async def test_a_short_track_stays_at_0_until_it_plays() -> None:
+    """A track shorter than a playback poll shows position 0 while the player fills its buffer."""
+    player = _player()
+    await _play(player, FLAC_TRACK_URL, duration=PLAYBACK_POLL_INTERVAL - 1)
+
+    with patch("music_assistant.providers.bluesound.player.time.time") as clock:
+        clock.return_value = 1000.0
+        await _poll(player, "stream", 0.0, FLAC_TRACK_URL)
+        clock.return_value += END_OF_TRACK_POLL_INTERVAL
+        await _poll(player, "stream", 0.0, FLAC_TRACK_URL)
+
+        assert player.corrected_elapsed_time == 0.0
+
+
+async def test_a_track_handed_over_near_the_end_of_another_starts_at_0() -> None:
+    """A poll while the player starts another track shows the position of that one."""
+    player = _player()
+    await _play(player, TRACK_URL)
+    await _poll(player, "stream", TRACK_LENGTH - 2, TRACK_URL)
+    positions = []
+
+    async def _poll_while_starting(url: str, **_kwargs: Any) -> str:
+        await _poll(player, "stream", 0.0, url)
+        positions.append(player.elapsed_time)
+        return "stream"
+
+    cast("Any", player.client).play_url = _poll_while_starting
+    await _play(player, FLAC_TRACK_URL)
+
+    assert positions == [0.0]
+
+
+async def test_the_next_track_starts_after_a_position_dropped_at_the_end(
+    scenario: Scenario,
+) -> None:
+    """The queue goes on when the player reports position 0 before it stops at the end."""
+    protocol = await _register(scenario)
+    assert protocol.player is not None
+    player_id = protocol.player.player_id
+    await _save(scenario, {CONF_PLAYBACK_METHOD: PlaybackMethod.TRACK_BY_TRACK.value})
+    device = _BluosDevice(scenario)
+    cast("Any", protocol).client = device
+    protocol._attr_needs_poll = True
+    await scenario.play(player_id, "test://track/0_0_0")
+    add_next = scenario.mass.player_queues.play_media(
+        player_id, "test://track/0_0_1", QueueOption.ADD
+    )
+    await (await scenario.command(add_next))
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    assert queue.current_index == 0
+    assert len(device.played_urls) == 1
+
+    # no audio is served in a scenario
+    with patch.object(scenario.mass.streams, "served_to_end", return_value=True):
+        await scenario.advance(device.track_length + 5)
+
+    assert len(device.played_urls) == 2
+    assert queue.current_index == 1
+    assert queue.state == PlaybackState.PLAYING
 
 
 async def test_a_faster_track_is_polled_every_second_near_the_end_of_its_stream() -> None:

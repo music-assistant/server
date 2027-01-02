@@ -343,6 +343,7 @@ class BluesoundPlayer(PlayerProtocol):
             self.poll_state = POLL_STATE_STATIC
 
         self._attr_playback_state = self._resolve_playback_state()
+        self._update_position()
 
         # Update polling interval
         if self.poll_state != POLL_STATE_DYNAMIC:
@@ -361,10 +362,6 @@ class BluesoundPlayer(PlayerProtocol):
         self._attr_source_list = await self._get_bluesound_sources()
 
         self._attr_name = self.sync_status.name
-
-        # Update timing
-        self._attr_elapsed_time = self.status.seconds
-        self._attr_elapsed_time_last_updated = time.time()
 
         # Only allow volume reports when playing Bluesound as native input
         # E.g. Airplay reports are on a different scale, causing volume jumps
@@ -529,6 +526,24 @@ class BluesoundPlayer(PlayerProtocol):
             self._connecting_since = None
         return PLAYBACK_STATE_MAP[self.status.state]
 
+    def _update_position(self) -> None:
+        """Update the position in the stream from the one BluOS reports."""
+        # BluOS can report position 0 just before it stops at the end of a track. The queue only
+        # starts the next item after a stop near the end of the current one, so the last
+        # position runs on until BluOS reports another position or a stop.
+        if (
+            self._attr_playback_state == PlaybackState.PLAYING
+            and not self.status.seconds
+            and self._attr_elapsed_time
+            # the last position is one in the stream that plays now
+            and self._attr_current_media is not None
+            and self._attr_current_media.uri == self.status.stream_url
+            and self._nears_track_end()
+        ):
+            return
+        self._attr_elapsed_time = self.status.seconds
+        self._attr_elapsed_time_last_updated = time.time()
+
     async def _get_bluesound_sources(self, timeout: float | None = None) -> list[PlayerSource]:
         """
         Resolve Bluesound presets and inputs to MA PlayerSource.
@@ -605,7 +620,7 @@ class BluesoundPlayer(PlayerProtocol):
         """Return whether the track of its own the player plays ends within a playback poll."""
         return (
             self._plays_own_track()
-            and cast("float", self._track_length) - (self.status.seconds or 0)
+            and cast("float", self._track_length) - (self.corrected_elapsed_time or 0)
             <= PLAYBACK_POLL_INTERVAL
         )
 
