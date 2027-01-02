@@ -1660,6 +1660,8 @@
   "provider.audiobookshelf.config_entries.auth_method.options.password": "Username and password",
   "provider.audiobookshelf.config_entries.hide_empty_podcasts.description": "This will skip podcasts with no episodes associated.",
   "provider.audiobookshelf.config_entries.hide_empty_podcasts.label": "Hide empty podcasts.",
+  "provider.audiobookshelf.config_entries.nest_series.description": "Show a series inside a larger one, when the larger one has all of its audiobooks. Such series are no longer merged with those of other providers. Takes effect with the next library sync. If you added several accounts of the same server, set this the same for all of them, or each sync replaces the series of the other accounts.",
+  "provider.audiobookshelf.config_entries.nest_series.label": "Nest series.",
   "provider.audiobookshelf.config_entries.url.description": "For example `http://192.168.1.4:13378` or `https://abs.example.com`.",
   "provider.audiobookshelf.config_entries.url.label": "Server",
   "provider.audiobookshelf.errors.login_failed": "Login to the Audiobookshelf server at {0} failed.",

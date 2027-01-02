@@ -29,6 +29,8 @@ CONF_OLD_TOKEN = "token"  # noqa: S105 - config key
 CONF_API_TOKEN = "api_token"  # with jwt api token (>= v2.26)  # noqa: S105 - config key
 # optionally hide podcasts with no episodes
 CONF_HIDE_EMPTY_PODCASTS = "hide_empty_podcasts"
+# optionally show a series within the larger one that has all its books
+CONF_NEST_SERIES = "nest_series"
 
 # CACHE
 CACHE_CATEGORY_LIBRARIES = 0
