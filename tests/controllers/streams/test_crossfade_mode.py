@@ -158,11 +158,13 @@ async def test_radio_style_plans_no_smart_fades(
         )
 
     assert streams_controller.plans_smart_fades(QUEUE_ID) is planned
+    assert streams_controller.plays_radio_style(QUEUE_ID) is not planned
     assert streams_controller.get_crossfade_mode(queue) == SMART
 
-    # nothing is planned without the analysis, whatever was chosen before
+    # nothing is planned without the analysis, and the style stays as it is
     monkeypatch.setattr(AudioAnalysisController, "smart_fades_provider_available", False)
     assert streams_controller.plans_smart_fades(QUEUE_ID) is False
+    assert streams_controller.plays_radio_style(QUEUE_ID) is not planned
 
 
 @pytest.mark.parametrize(("planned", "held_back"), [(True, 45), (False, 25)])
@@ -170,7 +172,7 @@ async def test_radio_style_plans_no_smart_fades(
 async def test_a_smart_fade_that_is_not_planned_holds_back_less_of_a_track(
     monkeypatch: pytest.MonkeyPatch, flow: bool, planned: bool, held_back: int
 ) -> None:
-    """Following the ending of a track takes less of its tail than planning a transition."""
+    """Listening to the ending of a track takes less of its tail than planning a transition."""
     first, second = (
         flow_queue_item("item-1", "First", 120),
         flow_queue_item("item-2", "Second", 120),

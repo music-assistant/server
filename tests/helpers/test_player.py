@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
-from music_assistant_models.enums import EventType, PlayerType
+from music_assistant_models.enums import EventType, MediaType, PlayerType
 from music_assistant_models.event import MassEvent
 from music_assistant_models.player import PlayerMedia, PlayerSource
 
+from music_assistant.constants import MASS_LOGO_ONLINE
 from music_assistant.controllers.players import PlayerController
 from music_assistant.helpers.player import (
     PlayerAvailabilityTracker,
@@ -21,6 +22,7 @@ from music_assistant.helpers.player import (
     get_available_player,
     get_source_list_entry,
     served_duration,
+    without_track_info,
 )
 from tests.common import use_queue_id_binding
 
@@ -291,6 +293,33 @@ def test_the_seconds_left_after_a_seek_are_told_whole(url: str, served: int) -> 
 
     assert served_duration(media, url) == served
     assert type(served_duration(media, url)) is int
+
+
+def test_media_without_track_info_still_names_its_queue_item() -> None:
+    """The media shows as Music Assistant, and still resolves to the stream of its queue."""
+    media = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        title="Buena",
+        artist="Morphine",
+        album="Cure for Pain",
+        image_url="http://cover",
+        duration=198,
+        stream_duration=4,
+        source_id="queue1",
+        queue_item_id="q2",
+        queue_session_id="session1",
+    )
+
+    assert without_track_info(media) == PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        title="Music Assistant",
+        image_url=MASS_LOGO_ONLINE,
+        source_id="queue1",
+        queue_item_id="q2",
+        queue_session_id="session1",
+    )
 
 
 def _make_players(*players: SimpleNamespace, queues: dict[str, Any] | None = None) -> Any:

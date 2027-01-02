@@ -447,6 +447,20 @@ async def test_refreshing_a_podcast_lists_its_episodes_past_every_cache(
     assert provider.bypassed == [False, True]
 
 
+async def test_refreshing_a_podcast_keeps_its_other_sources(mass: MusicAssistant) -> None:
+    """A refresh of a podcast from one source keeps its link to another one."""
+    podcast = await mass.music.podcasts.add_item_to_library(_podcast())
+    other = ProviderMapping(item_id="other", provider_domain="abs", provider_instance="abs_1")
+    await mass.music.podcasts.add_provider_mapping(podcast.item_id, other)
+    with (
+        _with_provider(mass, _StubPodcastProvider(_episodes(2))),
+        patch.object(mass.metadata, "update_metadata", AsyncMock()),
+    ):
+        await mass.music.refresh_item(podcast)
+    podcast = await mass.music.podcasts.get_library_item(podcast.item_id)
+    assert {x.provider_instance for x in podcast.provider_mappings} == {INSTANCE, "abs_1"}
+
+
 async def test_refreshing_a_podcast_whose_episodes_fail_to_list(mass: MusicAssistant) -> None:
     """A refresh of a podcast whose provider fails to list the episodes still succeeds."""
     provider = _StubPodcastProvider(_episodes(2))
