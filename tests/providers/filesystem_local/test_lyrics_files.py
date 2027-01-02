@@ -27,6 +27,9 @@ WALK_TARGET = "music_assistant.providers.filesystem_local.recursive_iter"
 TRACK_PATH = "The Band/First Album/First Song.mp3"
 LYRICS = "[00:01.00]This is the first line of our song\n[00:05.00]This is the second line"
 OTHER_LYRICS = "[00:02.00]This is the new first line\n[00:06.00]This is the new second line"
+ENHANCED_LYRICS = (
+    "[00:01.00]<00:01.00>First <00:01.50>line\n[00:03.00]<00:03.00>Second <00:03.50>line"
+)
 # synced lyrics as the tags of a file hold them: text and milliseconds
 TAG_LYRICS = [("From the tags", 3000)]
 
@@ -185,6 +188,36 @@ async def test_a_lyrics_file_added_after_a_sync_is_read_on_the_next_sync(
     assert await _stored_lyrics(mass) == LYRICS
     # read once: the next sync finds nothing new
     assert await _sync(provider) == 0
+
+
+async def test_an_enhanced_lyrics_file_provides_word_timings(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """Enhanced LRC word timings from a sidecar reach the stored track metadata."""
+    music = tmp_path / "music"
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    _write(
+        music / TRACK_PATH.replace(".mp3", ".lrc"),
+        ENHANCED_LYRICS.encode(),
+        1_900_000_000,
+    )
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+
+    track = await mass.music.tracks.get_library_item_by_prov_id(TRACK_PATH, INSTANCE_ID)
+    assert track is not None
+    assert track.metadata.lrc_lyrics == "[00:01.00]First line\n[00:03.00]Second line"
+    documents = track.metadata.word_lyrics
+    assert documents is not None
+    assert len(documents) == 1
+    lines = documents[0].lines
+    assert [line.text for line in lines] == ["First line", "Second line"]
+    assert [line.start for line in lines] == [1.0, 3.0]
+    assert lines[0].words is not None
+    assert [(word.text, word.start) for word in lines[0].words] == [
+        ("First ", 1.0),
+        ("line", 1.5),
+    ]
 
 
 async def test_a_changed_lyrics_file_is_read_on_the_next_sync(

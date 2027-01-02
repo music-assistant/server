@@ -409,8 +409,13 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
         ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE),
         ConfigValueOption(CrossfadeMode.SMART_CROSSFADE),
     ]
+    style_options = [
+        ConfigValueOption(SmartCrossfadeStyle.AUTOMATIC),
+        ConfigValueOption(SmartCrossfadeStyle.RADIO),
+    ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
+        style_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
     global_default = (
         CrossfadeMode.SMART_CROSSFADE.value
         if mass.streams.smart_fades_use_analysis
@@ -437,27 +442,17 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
             # per-queue override restarts just that queue; a global change applies on the next track
             requires_reload=per_queue,
         ),
+        ConfigEntry(
+            key=CONF_SMART_CROSSFADE_STYLE,
+            type=ConfigEntryType.STRING,
+            options=style_options,
+            default_value=CONF_VALUE_GLOBAL if per_queue else SmartCrossfadeStyle.AUTOMATIC,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            # a queue that follows the global mode can have a style of its own
+            depends_on_value_not=CrossfadeMode.STANDARD_CROSSFADE,
+        ),
     ]
-    if mass.streams.smart_fades_use_analysis:
-        # without the analysis a smart crossfade has one style only
-        style_options = [
-            ConfigValueOption(SmartCrossfadeStyle.AUTOMATIC),
-            ConfigValueOption(SmartCrossfadeStyle.RADIO),
-        ]
-        if per_queue:
-            style_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
-        entries.append(
-            ConfigEntry(
-                key=CONF_SMART_CROSSFADE_STYLE,
-                type=ConfigEntryType.STRING,
-                options=style_options,
-                default_value=CONF_VALUE_GLOBAL if per_queue else SmartCrossfadeStyle.AUTOMATIC,
-                category=CATEGORY_CROSSFADE,
-                depends_on=CONF_CROSSFADE_MODE,
-                # a queue that follows the global mode can have a style of its own
-                depends_on_value_not=CrossfadeMode.STANDARD_CROSSFADE,
-            )
-        )
     if not per_queue:
         # a numeric range can't carry a "global" option, so the duration is global-only
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)

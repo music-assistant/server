@@ -446,7 +446,7 @@ async def test_search_title_of_short_artist_name(
         (Radio, MediaType.RADIO, {}),
         (Podcast, MediaType.PODCAST, {}),
         (Audiobook, MediaType.AUDIOBOOK, {}),
-        (Genre, MediaType.GENRE, {"translation_key": "test"}),
+        (Genre, MediaType.GENRE, {}),
     ],
 )
 async def test_search_other_media_types(
@@ -458,7 +458,7 @@ async def test_search_other_media_types(
     """Any type of item is found by an approximate name and by its number written differently."""
     controller: Any = music_mass.music.get_controller(media_type)
     for name in ("Zydecoo Ninety Nine", "Ninety Kinds"):
-        await controller.add_item_to_library(
+        item = await controller.add_item_to_library(
             item_cls(
                 item_id="0",
                 provider="library",
@@ -467,6 +467,9 @@ async def test_search_other_media_types(
                 **extra_fields,
             )
         )
+        if media_type == MediaType.GENRE:
+            # only a genre that has media is found
+            await controller.add_media_mapping(item.item_id, MediaType.TRACK, 1)
     for search_query in ("zydecoo 99", "zidecoo ninety nine", "zidecoo 99"):
         found = await controller.search_library_tolerant(search_query)
         assert [item.name for item in found] == ["Zydecoo Ninety Nine"]
@@ -480,6 +483,8 @@ async def test_fuzzy_search_follows_the_genre_listing(music_mass: MusicAssistant
         )
         for name in ("Zydecoo", "Zydecoo Blues")
     ]
+    for genre in genres:
+        await music_mass.music.genres.add_media_mapping(genre.item_id, MediaType.TRACK, 1)
     await music_mass.music.genres.remove_item_from_library(genres[0].item_id)
     found = await music_mass.music.genres.search_library_tolerant("zidecoo", limit=1)
     assert [genre.name for genre in found] == ["Zydecoo Blues"]

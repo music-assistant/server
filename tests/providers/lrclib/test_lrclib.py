@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientError
 from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.media_items import MediaItemLyrics, MediaItemLyricsLine
 
 from music_assistant.controllers.provider_proxy import controller as provider_proxy_controller
 from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
@@ -65,8 +66,10 @@ async def test_get_track_metadata_looks_up_lrc_when_plain_lyrics_exist(
     )
 
 
-async def test_get_track_metadata_skips_when_lrc_lyrics_exist(provider: LrclibProvider) -> None:
-    """Existing synchronized lyrics do not trigger another lookup."""
+async def test_get_track_metadata_skips_when_lrc_lyrics_exist(
+    provider: LrclibProvider,
+) -> None:
+    """Existing line-synced lyrics do not trigger another lookup."""
     track = create_track("spotify", "track")
     track.metadata.lrc_lyrics = "[00:01.00]existing"
     provider._get_data = AsyncMock(  # type: ignore[method-assign]
@@ -75,6 +78,63 @@ async def test_get_track_metadata_skips_when_lrc_lyrics_exist(provider: LrclibPr
 
     assert await provider.get_track_metadata(track) is None
     provider._get_data.assert_not_awaited()
+
+
+async def test_get_track_metadata_skips_when_word_lyrics_exist(
+    provider: LrclibProvider,
+) -> None:
+    """Existing word-level lyrics do not trigger another lookup."""
+    track = create_track("spotify", "track")
+    track.metadata.word_lyrics = [MediaItemLyrics(lines=[MediaItemLyricsLine(text="line")])]
+    provider._get_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={"syncedLyrics": "[00:02.00]later"}
+    )
+
+    assert await provider.get_track_metadata(track) is None
+    provider._get_data.assert_not_awaited()
+
+
+async def test_get_track_metadata_fetches_word_lyrics_without_existing_lyrics(
+    provider: LrclibProvider,
+) -> None:
+    """A track without synchronized lyrics gets both LRCLIB forms in one lookup."""
+    track = create_track("spotify", "track")
+    provider._get_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "syncedLyrics": "[00:02.00]later",
+            "hasWordSync": True,
+            "lyricsfile": "lines:\n- text: line\n  start_ms: 1000\n",
+        }
+    )
+
+    metadata = await provider.get_track_metadata(track)
+
+    assert metadata is not None
+    assert metadata.lrc_lyrics == "[00:02.00]later"
+    assert metadata.word_lyrics is not None
+    assert metadata.word_lyrics[0].lines[0].start == 1.0
+
+
+async def test_get_track_metadata_logs_broken_lyricsfile(
+    provider: LrclibProvider, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A broken LRCLIB Lyricsfile logs why word timings were skipped."""
+    track = create_track("spotify", "track")
+    provider._get_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "syncedLyrics": "[00:01.00]sync",
+            "hasWordSync": True,
+            "lyricsfile": "not: [valid",
+        }
+    )
+
+    with caplog.at_level(logging.WARNING):
+        metadata = await provider.get_track_metadata(track)
+
+    assert metadata is not None
+    assert metadata.lrc_lyrics == "[00:01.00]sync"
+    assert metadata.word_lyrics is None
+    assert "Failed to parse LRCLIB Lyricsfile" in caplog.text
 
 
 async def test_get_track_metadata_returns_plain_lyrics_without_lrc(

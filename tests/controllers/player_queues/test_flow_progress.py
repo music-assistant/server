@@ -1,5 +1,6 @@
 """Tests for Flow Mode queue progress tracking."""
 
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -36,6 +37,7 @@ def _flow_progress(
     tracker._queue_data = {
         QUEUE_ID: SimpleNamespace(flow_mode_stream_log=log),
     }
+    tracker._find_in_flow_stream = partial(PlaybackTrackerMixin._find_in_flow_stream, tracker)
     tracker.index_by_id.side_effect = lambda _queue_id, item_id: next(
         (index for index, item in enumerate(items) if item.queue_item_id == item_id),
         None,

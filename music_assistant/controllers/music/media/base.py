@@ -74,6 +74,7 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     DB_TABLE_TRACK_ARTISTS,
     EXTERNAL_ID_PROVIDER,
     MASS_LOGGER_NAME,
@@ -5319,6 +5320,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
                 values,
             )
+        # OR REPLACE leaves one entry for a user who hid both items
+        await self.mass.music.database.execute_write(
+            f"UPDATE OR REPLACE {DB_TABLE_STATISTICS_HIDDEN_TRACKS} SET item_id = :target_id "
+            "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
+            values,
+        )
         if self.media_type != MediaType.ARTIST:
             return
 

@@ -116,6 +116,14 @@ SUPPORTED_FEATURES = {
 VARIOUS_ARTISTS_ID = "145383"
 # Bump when the shape of parsed artists, albums or tracks changes, so cached items are re-parsed
 PARSED_ITEM_CACHE_CHECKSUM = "instance_id_provider_v2"
+# Bump when only the artist albums listing changes, so the other cached items are kept
+ARTIST_ALBUMS_CACHE_CHECKSUM = f"{PARSED_ITEM_CACHE_CHECKSUM}_release_type_v1"
+
+# A release without a type of its own counts as a single or EP up to this many tracks,
+# as long as it plays for less than the maximum duration (in seconds)
+SINGLE_MAX_TRACKS = 3
+EP_MAX_TRACKS = 6
+SHORT_RELEASE_MAX_DURATION = 30 * 60
 
 CONF_QUALITY = "quality"
 
@@ -469,7 +477,7 @@ class QobuzProvider(MusicProvider):
         return result
 
     @use_cache(
-        3600 * 24 * 14, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True
+        3600 * 24 * 14, cache_checksum=ARTIST_ALBUMS_CACHE_CHECKSUM, allow_expired_cache=True
     )  # Cache for 14 days
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
         """Get a list of albums for the given artist."""
@@ -484,8 +492,8 @@ class QobuzProvider(MusicProvider):
         )
         if not result:
             return []
-        return [
-            await self._parse_album(item)
+        albums = [
+            (item, await self._parse_album(item))
             for item in result["albums"]["items"]
             if (
                 item
@@ -494,6 +502,12 @@ class QobuzProvider(MusicProvider):
                 and str(item["artist"]["id"]) == prov_artist_id
             )
         ]
+        # This listing has no release type. It is derived here and not in _parse_album, as the
+        # library sync would store the estimate in place of the type a release really has.
+        for album_obj, album in albums:
+            if album.album_type == AlbumType.UNKNOWN:
+                album.album_type = _estimate_album_type(album_obj)
+        return [album for _, album in albums]
 
     @use_cache(
         3600 * 24 * 14, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True
@@ -1353,6 +1367,27 @@ def _flatten_album_obj(album_obj: dict[str, Any]) -> dict[str, Any]:
                 datetime.datetime.fromisoformat(release_date).replace(tzinfo=UTC).timestamp()
             )
     return flat_obj
+
+
+def _estimate_album_type(album_obj: dict[str, Any]) -> AlbumType:
+    """
+    Return whether a release without a type of its own is a single or an EP, going by its size.
+
+    Unknown for a release that has a type, is too long or does not state its size.
+
+    :param album_obj: Album object as returned by the Qobuz API.
+    """
+    if album_obj.get("product_type") or album_obj.get("release_type"):
+        return AlbumType.UNKNOWN
+    tracks_count = album_obj.get("tracks_count")
+    duration = album_obj.get("duration")
+    if not tracks_count or not duration or duration >= SHORT_RELEASE_MAX_DURATION:
+        return AlbumType.UNKNOWN
+    if tracks_count <= SINGLE_MAX_TRACKS:
+        return AlbumType.SINGLE
+    if tracks_count <= EP_MAX_TRACKS:
+        return AlbumType.EP
+    return AlbumType.UNKNOWN
 
 
 def _insert_before(length: int, selected: list[int], to_position: int) -> int:

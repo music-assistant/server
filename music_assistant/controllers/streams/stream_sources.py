@@ -167,6 +167,25 @@ def below_upgrade_quality(audio_format: AudioFormat, policy: StreamSourcePolicy)
     )
 
 
+def policy_to_keep_pin(policy: StreamSourcePolicy) -> StreamSourcePolicy:
+    """
+    Return a policy under which the pinned copy of an item always ranks first.
+
+    The other copies are still ranked behind it, for when the pinned one can not be played.
+
+    :param policy: The source selection settings the other copies are ranked under.
+    """
+    return replace(
+        policy,
+        mode=(
+            StreamSourceMode.BEST_QUALITY
+            if policy.mode == StreamSourceMode.BEST_QUALITY_PER_TRACK
+            else policy.mode
+        ),
+        upgrade_below=None,
+    )
+
+
 def listed_as_unplayable(mappings: Collection[ProviderMapping]) -> bool:
     """
     Return whether an item's own sources list it but can play none of its copies.

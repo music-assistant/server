@@ -284,6 +284,24 @@ async def test_a_new_rolling_buffer_goes_on_at_the_gain_the_station_reached(
     assert item_gain.correct(-1.0) is False
 
 
+async def test_the_gain_tells_the_loudness_it_takes_the_item_to_have() -> None:
+    """That is the estimate at first, and what the one correction goes by from then on."""
+    # an estimate can ask for more gain than the item gets
+    assert ItemGain(0.0, TARGET, estimate=8.0).loudness == TARGET - 8.0
+    # a fixed gain follows from no loudness
+    item_gain = ItemGain(-4.0, TARGET)
+    told = [item_gain.loudness]
+    item_gain.follow_rolling_buffer(AudioBuffer(S16, mode=BufferMode.ROLLING))
+    item_gain.correct(-7.0)
+    told.append(item_gain.loudness)
+    # a new buffer plays on at the gain it went to
+    item_gain.mark_served(59)
+    item_gain.follow_rolling_buffer(AudioBuffer(S16, mode=BufferMode.ROLLING))
+    told.append(item_gain.loudness)
+    assert item_gain.correction is None
+    assert told == [None, TARGET + 7.0, TARGET + 7.0]
+
+
 def test_the_stage_loads_numpy_off_the_loop_before_its_first_chunk() -> None:
     """In a server that has not loaded numpy yet, the first chunk of a stage finds it loaded."""
     code = """

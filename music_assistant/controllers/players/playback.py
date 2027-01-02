@@ -22,6 +22,7 @@ from music_assistant_models.enums import (
     PlaybackState,
     PlayerFeature,
     PlayerType,
+    ProtocolRole,
     RepeatMode,
     SourceControl,
 )
@@ -47,7 +48,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
 )
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.player import get_source_list_entry
+from music_assistant.helpers.player import (
+    get_source_list_entry,
+    plays_as_flow,
+    without_track_info,
+)
 from music_assistant.helpers.provider_access import resolve_queue_item_user
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.player import Player, PlayerMedia
@@ -1002,6 +1007,14 @@ class PlaybackMixin(_PlayerControllerBase):
         async with own.prepare_play_media() if own else contextlib.nullcontext():
             # skip auto-play since we're about to start playback
             await self._power_on_for_playback(player, skip_auto_play=True)
+            # a group hands the item on to its leader, which knows how it plays
+            if (
+                media.queue_item_id
+                and target_player.role is not ProtocolRole.VIRTUAL
+                and target_player.uses_http_streaming
+                and plays_as_flow(target_player, media.media_type)
+            ):
+                media = without_track_info(media)
             await target_player.play_media(media)
 
     async def _handle_enqueue_next_media(self, player_id: str, media: PlayerMedia) -> None:

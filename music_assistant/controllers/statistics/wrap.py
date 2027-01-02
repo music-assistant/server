@@ -23,6 +23,7 @@ from music_assistant.constants import DB_TABLE_PLAY_HISTORY, DB_TABLE_TRACKS
 from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LIMIT
 from music_assistant.controllers.statistics.queries import (
+    PLAY_HISTORY_EXCLUDED_CTE,
     PLAY_SECONDS,
     PLAYED_ITEM_KEY_COLUMNS,
     PLAYED_ITEM_MAPPING_JOIN,
@@ -159,7 +160,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
         # tracks and artists count as in their rankings; the history holds no album, so
         # albums only cover plays of library tracks
         query = f"""
-            WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}, {TRACK_ARTISTS_CTE}, played_items AS (
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}, {TRACK_ARTISTS_CTE}, played_items AS (
                 SELECT {PLAYED_ITEM_KEY_COLUMNS}, played_pairs.play_count, played_pairs.duration
                 FROM played_pairs
                 {PLAYED_ITEM_MAPPING_JOIN}
@@ -206,7 +207,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
     ) -> list[Mapping[str, Any]]:
         """Return every artist played in the range with plays and listening time, most first."""
         query = f"""
-            WITH {TRACK_ARTISTS_CTE}
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}
             SELECT
                 track_artists.item_id,
                 track_artists.provider,
@@ -249,7 +250,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             track_keys.append(f"(:track_item_id_{index}, :track_provider_{index})")
         # a track is identified as the track ranking resolves its plays
         query = f"""
-            WITH {TRACK_ARTISTS_CTE}, credits AS (
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}, credits AS (
                 SELECT
                     COALESCE(CAST(track_id AS TEXT), played_item_id) AS track_item_id,
                     CASE
@@ -290,7 +291,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
     ) -> set[tuple[str, str]]:
         """Return the artists first played in the range, as (item_id, provider)."""
         query = f"""
-            WITH {TRACK_ARTISTS_CTE}
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}
             SELECT item_id, provider
             FROM track_artists
             GROUP BY item_id, provider

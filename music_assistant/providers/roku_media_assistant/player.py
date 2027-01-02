@@ -9,6 +9,7 @@ from urllib.parse import urlencode, urlparse
 
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
 
+from music_assistant.constants import PlaybackQuality
 from music_assistant.helpers.player import served_duration
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -76,6 +77,11 @@ class MediaAssistantPlayer(PlayerProtocol):
     def poll_interval(self) -> int:
         """Return the interval in seconds to poll the player for state updates."""
         return 5 if self.powered else 30
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return lossless compressed (FLAC), as not every Roku plays WAV."""
+        return PlaybackQuality.LOSSLESS_COMPRESSED
 
     @property
     def app_ids(self) -> list[str]:

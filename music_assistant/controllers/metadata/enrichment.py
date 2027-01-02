@@ -35,7 +35,6 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import (
     Album,
     Artist,
-    MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
     ProviderMapping,
@@ -51,6 +50,7 @@ from music_assistant.controllers.music.helpers import (
     provider_mappings_from_urls,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.collections import merge_collections
 from music_assistant.helpers.compare import compare_strings, is_explicit_album
 from music_assistant.helpers.external_ids import (
     is_valid_barcode,
@@ -721,11 +721,16 @@ class MetadataEnrichmentMixin:
         source_missing = False
         local_source_has_lyrics = False
 
-        prev_lyrics = (track.metadata.lyrics, track.metadata.lrc_lyrics)
+        prev_lyrics = (
+            track.metadata.lyrics,
+            track.metadata.lrc_lyrics,
+            track.metadata.word_lyrics,
+        )
         if force_refresh:
             # drop the stored lyrics so they are looked up again
             track.metadata.lyrics = None
             track.metadata.lrc_lyrics = None
+            track.metadata.word_lyrics = None
 
         # collect metadata from all [music] providers
         # note that we sort the providers by priority so that we always
@@ -754,7 +759,9 @@ class MetadataEnrichmentMixin:
                 if prov_item.provider != "library":
                     sources.append((_music_source_rank(prov), prov_item.metadata))
                     local_source_has_lyrics |= not prov.is_streaming_provider and bool(
-                        prov_item.metadata.lyrics or prov_item.metadata.lrc_lyrics
+                        prov_item.metadata.lyrics
+                        or prov_item.metadata.lrc_lyrics
+                        or prov_item.metadata.word_lyrics
                     )
                 track.metadata.update(_without_description(prov_item.metadata))
                 # a provider's full track carries the ISRCs its album listing may leave out
@@ -805,7 +812,7 @@ class MetadataEnrichmentMixin:
                     continue
                 if metadata:
                     if local_source_has_lyrics:
-                        metadata = replace(metadata, lyrics=None, lrc_lyrics=None)
+                        metadata = replace(metadata, lyrics=None, lrc_lyrics=None, word_lyrics=None)
                     if prefer_local_genres:
                         metadata = replace(metadata, genres=None)
                     sources.append((_metadata_source_rank(provider), metadata))
@@ -815,14 +822,33 @@ class MetadataEnrichmentMixin:
                         track.name,
                         provider.name,
                     )
-        if force_refresh and not (track.metadata.lyrics or track.metadata.lrc_lyrics):
+        if force_refresh and not (
+            track.metadata.lyrics or track.metadata.lrc_lyrics or track.metadata.word_lyrics
+        ):
             # finding no lyrics says nothing about the stored ones, so they are kept
-            track.metadata.lyrics, track.metadata.lrc_lyrics = prev_lyrics
+            (
+                track.metadata.lyrics,
+                track.metadata.lrc_lyrics,
+                track.metadata.word_lyrics,
+            ) = prev_lyrics
         elif force_refresh:
+            # Keep the stored word document only when the refreshed line/plain
+            # lyrics are unchanged; otherwise they describe different lyrics.
+            if (
+                track.metadata.word_lyrics is None
+                and prev_lyrics[2] is not None
+                and track.metadata.lyrics == prev_lyrics[0]
+                and track.metadata.lrc_lyrics == prev_lyrics[1]
+            ):
+                track.metadata.word_lyrics = prev_lyrics[2]
             # the library keeps stored lyrics on an update, so the refreshed ones are written over
             await self.mass.music.tracks.replace_metadata(
                 track.item_id,
-                {"lyrics": track.metadata.lyrics, "lrc_lyrics": track.metadata.lrc_lyrics},
+                {
+                    "lyrics": track.metadata.lyrics,
+                    "lrc_lyrics": track.metadata.lrc_lyrics,
+                    "word_lyrics": track.metadata.word_lyrics,
+                },
             )
         if replacements := self._apply_fresh_values(
             track.metadata,
@@ -921,7 +947,9 @@ class MetadataEnrichmentMixin:
         # prefer local providers over online providers
         unique_keys: set[str] = set()
         prov_images: UniqueList[MediaItemImage] | None = None
-        prov_collections: UniqueList[MediaItemCollection] | None = None
+        series_source: Audiobook | None = None
+        stored_collections = audiobook.metadata.collections
+        source_missing = False
         for prov_mapping in sorted(
             audiobook.provider_mappings, key=lambda x: x.priority, reverse=True
         ):
@@ -929,6 +957,8 @@ class MetadataEnrichmentMixin:
                 prov_mapping.provider_instance, provider_type=MusicProvider
             )
             if prov is None:
+                # a music source that is set up but unreachable has no say this time
+                source_missing |= self._music_source_unreachable(prov_mapping.provider_instance)
                 continue
             # prefer domain for streaming providers as the catalog is the same across instances
             prov_key = prov.domain if prov.is_streaming_provider else prov.instance_id
@@ -941,8 +971,13 @@ class MetadataEnrichmentMixin:
                 )
                 if prov_images is None and prov_item.metadata.images:
                     prov_images = prov_item.metadata.images
-                if not prov_collections and prov_item.metadata.collections is not None:
-                    prov_collections = prov_item.metadata.collections
+                # a provider miss hands back the stored library item, which is not fresh
+                if (
+                    prov_item.provider != "library"
+                    and not (series_source and series_source.metadata.collections)
+                    and prov_item.metadata.collections is not None
+                ):
+                    series_source = prov_item
                 audiobook.metadata.update(prov_item.metadata)
                 if audiobook.publisher is None and prov_item.publisher:
                     audiobook.publisher = prov_item.publisher
@@ -958,8 +993,13 @@ class MetadataEnrichmentMixin:
         if prov_images is not None:
             audiobook.metadata.images = prov_images
         # replaced as well, or a book moved to another series stays in the old one
-        if prov_collections is not None:
-            audiobook.metadata.collections = prov_collections
+        if series_source is not None and not source_missing:
+            collections = merge_collections(stored_collections, series_source)
+            audiobook.metadata.collections = collections
+            if collections != (stored_collections or []):
+                await self.mass.music.audiobooks.replace_metadata(
+                    audiobook.item_id, {"collections": collections}
+                )
 
         # update final item in library database
         # set timestamp, used to determine when this function was last called
