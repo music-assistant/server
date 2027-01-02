@@ -710,22 +710,41 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             ):
                 continue
 
+            progress = {
+                "item_id": db_id,
+                "provider": "library",
+                "media_type": media_item.media_type.value,
+                "name": media_item.name,
+                "image": serialize_to_json(media_item.image.to_dict())
+                if media_item.image
+                else None,
+                "fully_played": media_item.fully_played,
+                "seconds_played": seconds_played,
+                "timestamp": timestamp,
+                "userid": user_id,
+            }
+            # a started book that was finished in another app is a play, also when the sync
+            # sees it before the provider reports it. Without a time from the provider,
+            # it can be an old finish of a book that was started again. Providers also list
+            # books nobody started, at the beginning.
+            if (
+                provider_point.timestamp is not None
+                and cur_entry
+                and cur_entry["seconds_played"]
+                and await self.mass.music._record_completed_play(
+                    {**progress, "artists": None, "queue_id": None, "user_initiated": False},
+                    int(media_item.duration) or None,
+                    user_is_resolved=user is not None,
+                )
+            ):
+                await self.mass.music.database.execute_write(
+                    f"UPDATE {self.db_table} SET play_count = play_count + 1, "
+                    "last_played = MAX(COALESCE(last_played, 0), :timestamp) "
+                    "WHERE item_id = :item_id",
+                    {"timestamp": timestamp, "item_id": db_id},
+                )
             await self.mass.music.database.insert(
-                DB_TABLE_MEDIA_PROGRESS,
-                {
-                    "item_id": db_id,
-                    "provider": "library",
-                    "media_type": media_item.media_type.value,
-                    "name": media_item.name,
-                    "image": serialize_to_json(media_item.image.to_dict())
-                    if media_item.image
-                    else None,
-                    "fully_played": media_item.fully_played,
-                    "seconds_played": seconds_played,
-                    "timestamp": timestamp,
-                    "userid": user_id,
-                },
-                allow_replace=True,
+                DB_TABLE_MEDIA_PROGRESS, progress, allow_replace=True
             )
 
     async def _authors_narrators(self, column: str) -> UniqueList[str]:
