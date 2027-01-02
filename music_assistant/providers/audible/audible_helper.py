@@ -26,7 +26,13 @@ if TYPE_CHECKING:
     from aiohttp import ClientSession
 
     from music_assistant.models.music_provider import MusicProvider
-from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
+from music_assistant_models.enums import (
+    ArtistType,
+    ContentType,
+    ImageType,
+    MediaType,
+    StreamType,
+)
 from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
@@ -35,6 +41,7 @@ from music_assistant_models.errors import (
     RetriesExhausted,
 )
 from music_assistant_models.media_items import (
+    Artist,
     Audiobook,
     AudioFormat,
     ItemMapping,
@@ -72,6 +79,9 @@ AUDIOBOOK_CONTENT_TYPES = ("SinglePartBook", "MultiPartBook")
 PODCAST_CONTENT_TYPES = ("PodcastParent", "Periodical")
 # legacy series report their episodes as show issues rather than podcast episodes
 SHOW_CONTENT_TYPE = "Show"
+
+# translators and others are listed as authors, like "Jane Doe - translator"
+CONTRIBUTOR_ROLE_SEPARATOR = re.compile(r"\s[-\u2013\u2014]\s")
 
 # Audible publishes no rate limit for its API, so stay at a modest 4 requests per second
 API_RATE_LIMIT = 4
@@ -617,22 +627,47 @@ class AudibleHelper:
 
         return self._parse_podcast_episode(item_data, podcast, 0)
 
-    async def get_authors(self) -> dict[str, str]:
-        """
-        Get all unique authors from the library.
-
-        Returns dict mapping author ASIN to author name.
-        """
-        authors: dict[str, str] = {}
+    async def get_library_artists(self) -> AsyncGenerator[Artist]:
+        """Get all authors and narrators of the audiobooks in the library."""
+        authors: dict[str, str | None] = {}
+        narrators: set[str] = set()
         async for item in self._fetch_library_items(
             "contributors,product_attrs", AUDIOBOOK_CONTENT_TYPES
         ):
-            for author in item.get("authors") or []:
-                asin = author.get("asin")
-                name = author.get("name")
-                if asin and name:
-                    authors[asin] = name
-        return authors
+            for name, asin in _parse_contributors(item.get("authors")).items():
+                # only some books carry the ASIN of an author
+                authors[name] = authors.get(name) or asin
+            narrators.update(_parse_contributors(item.get("narrators")))
+        for name, asin in authors.items():
+            yield self._create_artist(name, ArtistType.AUTHOR, asin)
+        for name in narrators:
+            yield self._create_artist(name, ArtistType.NARRATOR)
+
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """
+        Get an author or narrator by id.
+
+        :param prov_artist_id: The artist id, which is the role and the name.
+        """
+        role, _, name = prov_artist_id.partition(":")
+        if not name or role not in (ArtistType.AUTHOR, ArtistType.NARRATOR):
+            raise MediaNotFoundError(f"Artist {prov_artist_id} not found")
+        stored = await self.mass.music.artists.get_library_item_by_prov_id(
+            prov_artist_id, self.provider_instance
+        )
+        asin = next(
+            (
+                mapping.details
+                for mapping in (stored.provider_mappings if stored else ())
+                if mapping.item_id == prov_artist_id
+                and mapping.provider_instance == self.provider_instance
+            ),
+            None,
+        )
+        artist = self._create_artist(name, ArtistType(role), asin)
+        if asin:
+            await self._add_author_details(artist, asin)
+        return artist
 
     async def get_series(self) -> dict[str, str]:
         """
@@ -651,23 +686,6 @@ class AudibleHelper:
                     series[asin] = title
         return series
 
-    async def get_narrators(self) -> dict[str, str]:
-        """
-        Get all unique narrators from the library.
-
-        Returns dict mapping narrator ASIN to narrator name.
-        """
-        narrators: dict[str, str] = {}
-        async for item in self._fetch_library_items(
-            "contributors,product_attrs", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for narrator in item.get("narrators") or []:
-                asin = narrator.get("asin")
-                name = narrator.get("name")
-                if asin and name:
-                    narrators[asin] = name
-        return narrators
-
     async def get_genres(self) -> set[str]:
         """Get all unique genres from the library."""
         genres: set[str] = set()
@@ -684,34 +702,6 @@ class AudibleHelper:
             if publisher:
                 publishers.add(publisher)
         return publishers
-
-    async def get_audiobooks_by_author(self, author_asin: str) -> list[Audiobook]:
-        """Get all audiobooks by a specific author, sorted by release date."""
-        audiobooks: list[tuple[str, Audiobook]] = []
-        async for item in self._fetch_library_items(
-            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for author in item.get("authors") or []:
-                if author.get("asin") == author_asin:
-                    release_date = item.get("release_date") or "0000-00-00"
-                    audiobooks.append((release_date, self._parse_audiobook(item)))
-                    break
-        audiobooks.sort(key=lambda x: x[0], reverse=True)
-        return [book for _, book in audiobooks]
-
-    async def get_audiobooks_by_narrator(self, narrator_asin: str) -> list[Audiobook]:
-        """Get all audiobooks by a specific narrator, sorted by release date."""
-        audiobooks: list[tuple[str, Audiobook]] = []
-        async for item in self._fetch_library_items(
-            "contributors,media,product_attrs,product_desc,series", AUDIOBOOK_CONTENT_TYPES
-        ):
-            for narrator in item.get("narrators") or []:
-                if narrator.get("asin") == narrator_asin:
-                    release_date = item.get("release_date") or "0000-00-00"
-                    audiobooks.append((release_date, self._parse_audiobook(item)))
-                    break
-        audiobooks.sort(key=lambda x: x[0], reverse=True)
-        return [book for _, book in audiobooks]
 
     async def get_audiobooks_by_genre(self, genre: str) -> list[Audiobook]:
         """Get all audiobooks matching a genre, sorted by release date."""
@@ -995,17 +985,46 @@ class AudibleHelper:
             )
         return response
 
-    def _parse_contributors(
-        self, contributors_list: list[dict[str, Any]] | None, default_name: str
-    ) -> list[str]:
-        """Parse contributors (authors, narrators) from API response."""
-        result: list[str] = []
-        contributors: list[dict[str, Any]] = contributors_list or []
-        if isinstance(contributors, list):
-            for contributor in contributors:
-                if contributor and isinstance(contributor, dict):
-                    result.append(contributor.get("name", default_name))
-        return result
+    async def _add_author_details(self, artist: Artist, asin: str) -> None:
+        """Add the picture and biography Audible has of an author."""
+        response = await self._call_api(
+            f"catalog/contributors/{asin}",
+            use_cache=True,
+            locale=self.mass.metadata.locale.replace("_", "-"),
+        )
+        author = response.get("contributor") or {}
+        if image_url := author.get("profile_image_url"):
+            artist.metadata.add_image(
+                MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=image_url,
+                    provider=self.provider_instance,
+                    remotely_accessible=True,
+                )
+            )
+        if biography := author.get("bio"):
+            artist.metadata.description = _html_to_txt(biography)
+            artist.metadata.description_language = self.mass.metadata.preferred_language
+
+    def _create_artist(self, name: str, artist_type: ArtistType, asin: str | None = None) -> Artist:
+        """Create the artist for an author or narrator."""
+        # Audible has no id for narrators and only for some authors
+        artist_id = f"{artist_type.value}:{name}"
+        return Artist(
+            item_id=artist_id,
+            provider=self.provider_instance,
+            name=name,
+            sort_name=name,
+            artist_type=artist_type,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=artist_id,
+                    provider_domain=self.provider_domain,
+                    provider_instance=self.provider_instance,
+                    details=asin,
+                )
+            },
+        )
 
     def _create_images(self, image_path: str | None) -> list[MediaItemImage]:
         """Create image objects if image path exists."""
@@ -1067,8 +1086,14 @@ class AudibleHelper:
         title = audiobook_data.get("title", "")
 
         # Parse authors and narrators
-        narrators = self._parse_contributors(audiobook_data.get("narrators"), "Unknown Narrator")
-        authors = self._parse_contributors(audiobook_data.get("authors"), "Unknown Author")
+        narrators = [
+            self._create_artist(name, ArtistType.NARRATOR)
+            for name in _parse_contributors(audiobook_data.get("narrators"))
+        ]
+        authors = [
+            self._create_artist(name, ArtistType.AUTHOR, asin)
+            for name, asin in _parse_contributors(audiobook_data.get("authors")).items()
+        ]
 
         # Get duration from runtime_length_min (provided by 'media' response group)
         # Chapters are fetched lazily when streaming, not during library sync
@@ -1301,6 +1326,19 @@ class AudibleHelper:
                 "Audible rate limit",
                 backoff_time=parse_retry_after(err.response.headers.get("Retry-After")),
             ) from err
+
+
+def _parse_contributors(contributors: list[dict[str, Any]] | None) -> dict[str, str | None]:
+    """
+    Return the ASINs of authors or narrators by name, without translators and the like.
+
+    :param contributors: The "authors" or "narrators" entries of an audiobook.
+    """
+    asins = {x["name"]: x.get("asin") for x in contributors or [] if x.get("name")}
+    # a book that only lists such contributors keeps them
+    return {
+        name: asin for name, asin in asins.items() if not CONTRIBUTOR_ROLE_SEPARATOR.search(name)
+    } or asins
 
 
 def _html_to_txt(html_text: str) -> str:
