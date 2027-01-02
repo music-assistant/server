@@ -17,6 +17,7 @@ from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapp
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.music.media.base import AudiobookSyncDetails
+from music_assistant.helpers.datetime import utc_timestamp
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -223,6 +224,8 @@ class Audibleprovider(MusicProvider):
         await self.helper.set_last_position(
             prov_item_id, position, media_type, lookup_acr=lookup_acr
         )
+        if fully_played and media_type == MediaType.AUDIOBOOK:
+            await self.helper.remember_finished(prov_item_id, utc_timestamp())
 
     async def get_resume_position(
         self, item_id: str, media_type: MediaType

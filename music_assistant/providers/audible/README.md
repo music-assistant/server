@@ -15,5 +15,6 @@ batches.
 Audible has no known way to clear the finished state of a book. Music Assistant therefore remembers
 when a book was marked as unplayed, and ignores what Audible recorded before that.
 
-A finished book with a position well before its end counts as a second listen, but only when Music
-Assistant already holds progress for it. Otherwise it was marked as finished in the Audible app.
+Audible may keep the finished state during a second listen, and a book can be marked as finished in
+the app at any position. Music Assistant therefore remembers when a finished book was last heard.
+Only a later position well before the end counts as a second listen.

@@ -73,6 +73,7 @@ CACHE_CATEGORY_CHAPTERS = 2
 CACHE_CATEGORY_PODCAST = 3
 CACHE_CATEGORY_PODCAST_EPISODES = 4
 CACHE_CATEGORY_PROGRESS_RESET = 5
+CACHE_CATEGORY_FINISHED = 6
 
 # Content delivery types
 AUDIOBOOK_CONTENT_TYPES = ("SinglePartBook", "MultiPartBook")
@@ -89,7 +90,7 @@ API_RATE_PERIOD = 1
 # Audible is reported to refuse a position request for more books
 LAST_POSITIONS_BATCH_SIZE = 25
 # kept for good: there is no known way to clear the finished state of a book on Audible
-PROGRESS_RESET_EXPIRATION = 10 * 365 * 24 * 60 * 60
+PROGRESS_STATE_EXPIRATION = 10 * 365 * 24 * 60 * 60
 # the running time of a book is only known in minutes
 END_MARGIN_SECONDS = 60
 # a finished book stopped before this share of its running time is being listened to again
@@ -263,8 +264,11 @@ class AudibleHelper:
             "percent_complete",
         ]
         resets = await self._get_progress_resets()
+        finish_times = await self.mass.cache.get_all(
+            provider=self.provider_instance, category=CACHE_CATEGORY_FINISHED
+        )
         # a book Music Assistant holds progress for may have been reset in the Audible app
-        known_asins = set(resets) | {
+        known_asins = {
             item_id
             for media_type, item_id in await self.mass.music.get_playlog_provider_item_ids(
                 self.provider_instance
@@ -280,21 +284,25 @@ class AudibleHelper:
                 continue
             if item.get("is_finished"):
                 finished_asins.add(book.item_id)
-            elif not item.get("percent_complete") and book.item_id not in known_asins:
-                yield book
-                continue
+            else:
+                if book.item_id in finish_times:
+                    await self.mass.cache.delete(
+                        book.item_id, CACHE_CATEGORY_FINISHED, self.provider_instance
+                    )
+                if not item.get("percent_complete") and book.item_id not in known_asins:
+                    yield book
+                    continue
             heard_books.append(book)
 
         positions = await self._fetch_last_positions([book.item_id for book in heard_books], resets)
         for book in heard_books:
+            await asyncio.sleep(0)
             if last_position := positions.get(book.item_id):
-                self._set_progress(
-                    book,
-                    last_position,
-                    finished=book.item_id in finished_asins,
-                    # only progress that Music Assistant knows can be a second listen
-                    may_be_relisten=book.item_id in known_asins,
-                )
+                finished = book.item_id in finished_asins
+                finish_time = finish_times.get(book.item_id)
+                if finished and finish_time is None and last_position.timestamp:
+                    await self.remember_finished(book.item_id, last_position.timestamp.timestamp())
+                self._set_progress(book, last_position, finished=finished, finish_time=finish_time)
             yield book
 
     async def get_audiobook(self, asin: str, use_cache: bool = True) -> Audiobook:
@@ -528,14 +536,16 @@ class AudibleHelper:
 
         :param asin: The audiobook ASIN that was marked as unplayed.
         """
-        await self.mass.cache.set(
-            key=asin,
-            data=utc_timestamp(),
-            provider=self.provider_instance,
-            category=CACHE_CATEGORY_PROGRESS_RESET,
-            expiration=PROGRESS_RESET_EXPIRATION,
-            persistent=True,
-        )
+        await self._remember_time(asin, CACHE_CATEGORY_PROGRESS_RESET, utc_timestamp())
+
+    async def remember_finished(self, asin: str, timestamp: float) -> None:
+        """
+        Count only what Audible records from now on as listening to a finished audiobook again.
+
+        :param asin: The ASIN of the finished audiobook.
+        :param timestamp: When the audiobook was last heard (epoch seconds).
+        """
+        await self._remember_time(asin, CACHE_CATEGORY_FINISHED, timestamp)
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Fetch podcasts from the user's library with pagination."""
@@ -1071,6 +1081,16 @@ class AudibleHelper:
             positions |= self._parse_last_positions(response, resets)
         return positions
 
+    async def _remember_time(self, asin: str, category: int, timestamp: float) -> None:
+        await self.mass.cache.set(
+            key=asin,
+            data=timestamp,
+            provider=self.provider_instance,
+            category=category,
+            expiration=PROGRESS_STATE_EXPIRATION,
+            persistent=True,
+        )
+
     async def _get_progress_resets(self) -> dict[str, float]:
         """Return when each audiobook was marked as unplayed in Music Assistant."""
         return await self.mass.cache.get_all(
@@ -1103,7 +1123,11 @@ class AudibleHelper:
 
     @staticmethod
     def _set_progress(
-        book: Audiobook, last_position: LastPosition, *, finished: bool, may_be_relisten: bool
+        book: Audiobook,
+        last_position: LastPosition,
+        *,
+        finished: bool,
+        finish_time: float | None,
     ) -> None:
         """
         Set the played state or resume position of an audiobook.
@@ -1111,17 +1135,23 @@ class AudibleHelper:
         :param book: The audiobook to update.
         :param last_position: The last heard position on Audible.
         :param finished: Whether Audible lists the audiobook as finished.
-        :param may_be_relisten: Whether a finished audiobook may be in progress again.
+        :param finish_time: When it was last heard before an earlier sync saw it as finished.
         """
         position = last_position.position_ms / 1000
         if finished:
             # Audible may keep the finished state during a second listen
-            finished = not (may_be_relisten and 0 < position < book.duration * FINISHED_MIN_SHARE)
+            finished = not (
+                finish_time is not None
+                and last_position.timestamp is not None
+                and last_position.timestamp.timestamp() > finish_time
+                and 0 < position < book.duration * FINISHED_MIN_SHARE
+            )
         else:
             finished = 0 < book.duration - END_MARGIN_SECONDS <= position
         if finished:
             book.fully_played = True
         elif position or last_position.timestamp:
+            book.fully_played = False
             book.resume_position_ms = last_position.position_ms
         book.resume_position_timestamp = last_position.timestamp
 
