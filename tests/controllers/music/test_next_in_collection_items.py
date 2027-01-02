@@ -178,7 +178,11 @@ async def test_next_in_collection_reads_collections_from_index(mass: MusicAssist
     )
 
     details = [row["detail"] for row in plan]
-    assert "SCAN a USING COVERING INDEX audiobooks_collections_idx" in details
+    # older SQLite versions do not call an index on an expression covering
+    assert {
+        "SCAN a USING COVERING INDEX audiobooks_collections_idx",
+        "SCAN a USING INDEX audiobooks_collections_idx",
+    } & set(details)
     assert not any(detail in ("SCAN a", "SCAN m", "SCAN p") for detail in details)
 
 
