@@ -647,16 +647,18 @@ class MusicbrainzProvider(MetadataProvider):
         )
 
     async def get_track_metadata(self, track: Track) -> MediaItemMetadata | None:
-        """Surface MusicBrainz genres of a track's recording."""
+        """Surface MusicBrainz genres and first release date of a track's recording."""
         if not track.mbid:
             return None
         try:
             recording = await self.get_recording_details(track.mbid)
         except InvalidDataError:
             return None
-        if not (genres := _genre_names(recording.genres)):
+        genres = _genre_names(recording.genres)
+        release_date = _release_datetime(recording.first_release_date)
+        if not genres and not release_date:
             return None
-        return MediaItemMetadata(genres=genres)
+        return MediaItemMetadata(genres=genres, release_date=release_date)
 
     async def get_recording_details(self, recording_id: str) -> MusicBrainzRecording:
         """Get Recording details by providing a MusicBrainz Recording Id."""
