@@ -29,6 +29,7 @@ from music_assistant.providers.smart_fades.provider import (
     LoadedModels,
     SmartFadesProvider,
 )
+from music_assistant.providers.smart_fades.remote_only import RemoteOnlySmartFadesProvider
 from music_assistant.providers.smart_fades.vocal_activity import (
     FIRERED_MEL_BINS,
     infer_firered_chunk,
@@ -106,6 +107,8 @@ def mass_mock() -> Mock:
     mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
     mass.streams.audio_analysis.set_audio_analysis = AsyncMock()
     mass.streams.audio_analysis.playback_active = Mock(return_value=False)
+    mass.streams.audio_analysis.worker_pool.take = Mock(return_value=None)
+    mass.streams.audio_analysis.worker_pool.workers = []
     mass.config = Mock()
     mass.config.get = Mock(return_value={})
     return mass
@@ -225,7 +228,7 @@ async def test_beat_analysis_pipeline(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await deterministic_provider.process_pcm_chunk(session_id, chunk)
+        await deterministic_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     await deterministic_provider.finalize(session_id)
@@ -292,7 +295,7 @@ async def test_extended_analysis_fields(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await deterministic_provider.process_pcm_chunk(session_id, chunk)
+        await deterministic_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     await deterministic_provider.finalize(session_id)
@@ -384,7 +387,7 @@ async def test_finalize_returns_audio_analysis_data(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await deterministic_provider.process_pcm_chunk(session_id, chunk)
+        await deterministic_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     result = await deterministic_provider._finalize(session_id)
@@ -419,7 +422,7 @@ async def test_finalize_raises_when_not_enough_beats(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await feature_provider.process_pcm_chunk(session_id, chunk)
+        await feature_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     # Patch _infer_beat_timings to return fewer than 2 beats → deterministic skip
@@ -460,7 +463,7 @@ async def test_setup_raises_when_requirements_not_met(
 
     with (
         patch(
-            "music_assistant.providers.smart_fades.verify_system_meets_requirements",
+            "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
             side_effect=SetupFailedError("unsupported system"),
         ),
         pytest.raises(SetupFailedError),
@@ -489,7 +492,6 @@ def test_initialize_models_uses_expected_components(provider: SmartFadesProvider
     """Model initialization wires the expected local and third-party components."""
     beat_model = Mock()
     original_beat_module = beat_model.model
-    quantized_beat_module = Mock()
     beat_post_processor = Mock()
     skey_vqt, skey_chromanet, skey_crop = Mock(), Mock(), Mock()
     spectral_centroid = Mock()
@@ -502,10 +504,6 @@ def test_initialize_models_uses_expected_components(provider: SmartFadesProvider
             "music_assistant.providers.smart_fades.provider.Spect2Frames",
             return_value=beat_model,
         ) as spect2frames,
-        patch(
-            "music_assistant.providers.smart_fades.provider.torch.ao.quantization.quantize_dynamic",
-            return_value=quantized_beat_module,
-        ) as quantize_dynamic,
         patch(
             "music_assistant.providers.smart_fades.provider.DBNDownBeatTracker",
             return_value=beat_post_processor,
@@ -526,12 +524,7 @@ def test_initialize_models_uses_expected_components(provider: SmartFadesProvider
         models = provider._initialize_models()
 
     spect2frames.assert_called_once_with(checkpoint_path="small0", device="cpu")
-    quantize_dynamic.assert_called_once_with(
-        original_beat_module,
-        {torch.nn.Linear},
-        dtype=torch.qint8,
-    )
-    assert beat_model.model is quantized_beat_module
+    assert beat_model.model is original_beat_module
     assert models.beat_this is beat_model
     assert models.beat_this_post_processor is beat_post_processor
     assert models.skey_vqt is skey_vqt
@@ -595,6 +588,36 @@ async def test_cancel_clears_all_session_state(provider: SmartFadesProvider) -> 
     assert data.resampler is None
     assert data.vocal_resampler is None
     assert data.vocal_fbank is None
+
+
+async def test_a_failure_on_the_last_audio_clears_all_session_state(
+    provider: SmartFadesProvider,
+) -> None:
+    """A failure on the audio held back until the end of a 96 kHz stream releases the session."""
+    audio_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, bit_depth=16, sample_rate=96000, channels=2
+    )
+    stream_details = Mock(
+        item_id="last_audio", provider="test", media_type=MediaType.TRACK, duration=120
+    )
+    record_failure = AsyncMock()
+    provider.mass.streams.audio_analysis.record_analysis_failure = record_failure  # type: ignore[method-assign]
+    session_id = "test:test:last_audio"
+    await provider.start_analysis(session_id, stream_details, audio_format)
+    await provider.feed_pcm_chunk(session_id, bytes(96000 * 4))
+    await provider.feed_pcm_chunk(session_id, bytes(96 * 4))
+
+    with patch.object(
+        provider, "_compute_musical_key_features", side_effect=RuntimeError("features failed")
+    ) as compute_features:
+        await provider.finalize(session_id)
+
+    compute_features.assert_called_once()
+    assert provider._data == {}
+    assert provider._sessions == {}
+    record_failure.assert_awaited_once()
+    assert record_failure.await_args is not None
+    assert record_failure.await_args.kwargs["reason"] == "audio processing failed (features failed)"
 
 
 async def test_finalize_error_clears_all_session_state(
@@ -905,7 +928,7 @@ async def test_spectral_centroid_with_unloaded_models_is_retryable(
     session_id = "test:test:test_unloaded_centroid"
     await deterministic_provider.start_analysis(session_id, stream_details, audio_format)
     # Stay under the 10s block size so the buffered PCM is only flushed by _finalize.
-    await deterministic_provider.process_pcm_chunk(
+    await deterministic_provider.feed_pcm_chunk(
         session_id, FIXTURE_PCM.read_bytes()[: 44100 * 2 * 4]
     )
     # The models are freed while the (detached) finalize is still running.
@@ -998,7 +1021,7 @@ async def test_auto_setup_refused_below_recommended_hardware(
     with (
         patch("music_assistant.helpers.util.get_total_system_memory", return_value=3.8),
         patch("music_assistant.helpers.util.os.process_cpu_count", return_value=4),
-        patch("music_assistant.providers.smart_fades.verify_system_meets_requirements"),
+        patch("music_assistant.models.audio_analysis_provider.verify_system_meets_requirements"),
         patch("music_assistant.providers.smart_fades.import_module_in_thread") as import_module,
     ):
         if auto_setup:
@@ -1008,3 +1031,20 @@ async def test_auto_setup_refused_below_recommended_hardware(
         else:
             await smart_fades.setup(mass_mock, manifest_mock, config_mock)
             import_module.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        "analysis_version",
+        "max_analysis_duration",
+        "media_types",
+        "takes_analysis_audio",
+        "analysis_settings",
+    ],
+)
+def test_class_for_a_host_that_can_not_analyse_matches_the_provider(attribute: str) -> None:
+    """A track gets the same sessions, and its result the same version, on either class."""
+    assert getattr(RemoteOnlySmartFadesProvider, attribute) == getattr(
+        SmartFadesProvider, attribute
+    )

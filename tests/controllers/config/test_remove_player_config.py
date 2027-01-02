@@ -15,12 +15,14 @@ import asyncio
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
-from music_assistant_models.enums import PlayerType, ProtocolRole
+from music_assistant_models.dsp import DSPConfig
+from music_assistant_models.enums import EventType, PlayerType, ProtocolRole
 
 from music_assistant.constants import (
     CONF_GROUP_MEMBERS,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
+    CONF_PLAYER_QUEUE_IDS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
     CONF_PROVIDERS,
@@ -97,6 +99,8 @@ async def _attach(
         mass=cast("MagicMock", mass),
     )
     player, protocol = attach_mock(provider, protocol_id, "Player", player_id=PLAYER_ID)
+    # the players controller gives the player its queue id before the queue registers
+    mass.player_queues.ensure_queue_id(PLAYER_ID)
     await mass.player_queues.on_player_register(player)
     return player, protocol
 
@@ -159,6 +163,25 @@ async def test_remove_of_a_disabled_player_wipes_the_configs_of_its_protocols(
     assert await _get_queue_cache(mass, PLAYER_ID) == [None, None]
 
 
+async def test_a_removed_player_is_owed_no_applied_event(mass: MusicAssistant) -> None:
+    """A DSP save that playback still follows tells the clients nothing once its player is gone."""
+    _store_player(mass, enabled=False)
+    heard: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    mass.players.on_player_dsp_change = AsyncMock(return_value=heard)  # type: ignore[method-assign]
+    applied: list[object] = []
+    mass.subscribe(applied.append, EventType.PLAYER_DSP_APPLIED)
+    await mass.config.save_dsp_config(PLAYER_ID, DSPConfig(enabled=True))
+    time_limit = f"dsp_applied_{PLAYER_ID}"
+    assert time_limit in mass._tracked_timers
+
+    await mass.config.remove_player_config(PLAYER_ID)
+
+    assert time_limit not in mass._tracked_timers
+    heard.set_result(mass.loop.time())
+    await asyncio.sleep(0)
+    assert applied == []
+
+
 async def test_remove_leaves_what_belongs_to_another_player_alone(mass: MusicAssistant) -> None:
     """A protocol of another player keeps its config and stays attached to that player."""
     _store_player(mass)
@@ -189,13 +212,15 @@ async def test_remove_of_a_live_player_detaches_its_protocols_and_wipes_its_queu
     _store_player(mass)
     _store_protocol(mass, NATIVE_ID)
     _, protocol = await _attach(mass)
+    queue_id = mass.player_queues.queue_id_for(PLAYER_ID)
     removed: list[str] = []
 
     async def _on_remove() -> None:
         removed.append(protocol.protocol_id)
 
     protocol.on_remove = _on_remove  # type: ignore[method-assign]
-    await _store_queue_cache(mass, PLAYER_ID)
+    await _store_queue_cache(mass, queue_id)
+    assert mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is not None
 
     await mass.config.remove_player_config(PLAYER_ID)
 
@@ -203,10 +228,12 @@ async def test_remove_of_a_live_player_detaches_its_protocols_and_wipes_its_queu
     assert mass.players.get_protocol(NATIVE_ID) is None
     assert protocol.player is None
     assert removed == [NATIVE_ID]
-    assert mass.player_queues.get(PLAYER_ID) is None
+    assert mass.player_queues.get(queue_id) is None
     _assert_player_wiped(mass)
+    assert mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is None
+    assert PLAYER_ID not in mass.config.get(CONF_PLAYER_QUEUE_IDS, {})
     assert _stored_protocols(mass) == []
-    assert await _get_queue_cache(mass, PLAYER_ID) == [None, None]
+    assert await _get_queue_cache(mass, queue_id) == [None, None]
 
 
 async def test_removed_protocol_that_is_not_attached_leaves_the_outputs_of_its_player(

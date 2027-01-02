@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
@@ -35,6 +36,7 @@ from music_assistant.providers.openai_compatible.constants import (
 from music_assistant.testing import full_mass_context
 
 if TYPE_CHECKING:
+    from music_assistant.models.plugin import WebSearchMode
     from music_assistant.models.setup_flow import SetupSession
 
 BASE_URL = "https://api.example.com/v1"
@@ -710,7 +712,7 @@ async def test_get_config_entries_survives_an_endpoint_without_a_listing(
     entries = await provider.get_config_entries()
 
     models_entry = next(entry for entry in entries if entry.key == CONF_MODELS)
-    assert [option.value for option in models_entry.options] == ["typed-by-hand"]
+    assert models_entry.options == []
 
 
 async def test_get_config_entries_reaches_the_endpoint_without_async_init(
@@ -1178,6 +1180,191 @@ async def test_get_config_entries_offers_the_listing_for_image_models(
     assert [option.value for option in image_entry.options] == ["flux"]
 
 
+def _message(text: str, *annotations: dict[str, Any], part_type: str = "output_text") -> Any:
+    """Build the assistant message item of a Responses API reply."""
+    part = {"type": part_type, "text": text, "annotations": list(annotations)}
+    return {"type": "message", "role": "assistant", "content": [part]}
+
+
+def _search(status: str = "completed") -> dict[str, Any]:
+    """Build the record of a web search in a Responses API reply."""
+    return {"type": "web_search_call", "status": status}
+
+
+async def _provider_replying(
+    mass: AsyncMock,
+    status: int = 200,
+    reply: dict[str, Any] | None = None,
+    *,
+    chat_status: int = 200,
+) -> OpenAICompatibleProvider:
+    """Return an initialized provider whose Responses API gives this reply to every request."""
+
+    def request(_method: str, url: str, **_kwargs: Any) -> MagicMock:
+        if url.endswith("/responses"):
+            return _response_cm(response=_json_response(status, reply or {}))
+        return _response_cm(response=_json_response(chat_status, _CHAT_PAYLOAD))
+
+    mass.http_session.request = MagicMock(side_effect=request)
+    provider = _build_provider(mass, {"base_url": BASE_URL})
+    await provider.handle_async_init()
+    return provider
+
+
+def _asked_paths(mass: AsyncMock) -> list[str]:
+    """Return the path of each request sent, relative to the base URL."""
+    return [call.args[1].removeprefix(BASE_URL) for call in mass.http_session.request.mock_calls]
+
+
+@pytest.mark.parametrize(("web_search", "tool_choice"), [("allow", "auto"), ("force", "required")])
+async def test_a_web_search_is_asked_of_the_responses_api(
+    mass: AsyncMock, web_search: WebSearchMode, tool_choice: str
+) -> None:
+    """Only the words of the assistant are returned, not the records of how it got there."""
+    reasoning = {"type": "reasoning", "content": [{"type": "output_text", "text": "Hmm."}]}
+    commentary = {**_message("Let me check. "), "phase": "commentary"}
+    answer = [_message("<think>So.</think>Claims "), {**_message("fell."), "phase": "final_answer"}]
+    announcement = _message("Let me look this up.")
+    output = [reasoning, announcement, _search(), commentary, *answer]
+    reply = {"status": "completed", "output": output}
+    provider = await _provider_replying(mass, reply=reply)
+
+    assert await provider.ai_query_with_web_search("news", "m", web_search=web_search) == (
+        "Claims fell."
+    )
+    assert _asked_paths(mass) == ["/responses"]
+    assert mass.http_session.request.call_args.kwargs["json"] == {
+        "model": "m",
+        "input": "news",
+        "store": False,
+        "tools": [{"type": "web_search"}],
+        "tool_choice": tool_choice,
+    }
+
+
+async def test_a_query_without_a_web_search_is_a_chat_completion(mass: AsyncMock) -> None:
+    """A query that does not ask for a search never touches the Responses API."""
+    provider = await _provider_replying(mass)
+
+    assert await provider.ai_query("hi", "m") == "42"
+    assert await provider.ai_query_with_web_search("hi", "m", web_search="disabled") == "42"
+    assert _asked_paths(mass) == ["/chat/completions"] * 2
+
+
+@pytest.mark.parametrize(
+    ("text", "ranges", "expected"),
+    [
+        (
+            "By default the OpenAI library reads its API key from OPENAI_API_KEY. "
+            "([github.com](https://github.com/openai/openai-python/issues/12?utm_source=openai))"
+            " Bye.",
+            [(69, 152), (69, 152), (0, 999)],
+            "By default the OpenAI library reads its API key from OPENAI_API_KEY. Bye.",
+        ),
+        ("A [x y]B", [(2, 4), (3, 7)], "A B"),
+    ],
+)
+async def test_the_citations_of_a_web_search_are_cut(
+    mass: AsyncMock, text: str, ranges: list[tuple[int, int]], expected: str
+) -> None:
+    """The reply is spoken or shown as plain text, so the links to the sources are left out."""
+    citations = [
+        {"type": "url_citation", "start_index": start, "end_index": end} for start, end in ranges
+    ]
+    reply = {"status": "completed", "output": [_search(), _message(text, *citations)]}
+    provider = await _provider_replying(mass, reply=reply)
+
+    assert await provider.ai_query_with_web_search("key?", "m", web_search="allow") == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "reply"),
+    [
+        (400, {"error": {"message": "Can not search for: news"}}),
+        (404, {}),
+        (401, {}),
+        (200, {"error": "Unexpected endpoint. (POST /v1/responses)"}),
+    ],
+)
+async def test_a_model_refusing_a_web_search_is_asked_without_one_from_then_on(
+    mass: AsyncMock, caplog: pytest.LogCaptureFixture, status: int, reply: dict[str, Any]
+) -> None:
+    """
+    Later queries of a model that can not search go to chat completions directly.
+
+    That includes an API key that may only use chat completions. The log says so once, without
+    the error text of the endpoint, which can quote the prompt.
+    """
+    provider = await _provider_replying(mass, status, reply)
+
+    for model in ("m", "m", "another"):
+        assert await provider.ai_query_with_web_search("news", model, web_search="allow") == "42"
+
+    refused = ["/responses", "/chat/completions"]
+    assert _asked_paths(mass) == [*refused, "/chat/completions", *refused]
+    assert caplog.text.count("answers without a web search") == 2
+    assert "news" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "chat_status", "error", "paths"),
+    [
+        (401, 401, LoginFailed, ["/responses", "/chat/completions"]),
+        (429, 200, RateLimited, ["/responses"]),
+        (500, 200, ProviderUnavailableError, ["/responses"]),
+        (400, 429, RateLimited, ["/responses", "/chat/completions"]),
+    ],
+)
+async def test_a_failure_not_about_the_search_is_raised_and_not_remembered(
+    mass: AsyncMock, status: int, chat_status: int, error: type[Exception], paths: list[str]
+) -> None:
+    """A failure that a query without a search has too leaves the next query to search again."""
+    provider = await _provider_replying(mass, status, chat_status=chat_status)
+
+    for _ in range(2):
+        with pytest.raises(error):
+            await provider.ai_query_with_web_search("news", "m", web_search="allow")
+
+    assert _asked_paths(mass) == paths * 2
+
+
+async def test_a_model_ignoring_a_forced_search_is_asked_without_one_from_then_on(
+    mass: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unsearched answer is used, and only says that a model can not search if it had to."""
+    reply = {"status": "completed", "output": [_message("From memory.")]}
+    provider = await _provider_replying(mass, reply=reply)
+
+    answers = [
+        await provider.ai_query_with_web_search("news", "m", web_search=web_search)
+        for web_search in ("allow", "force", "force")
+    ]
+
+    assert answers == ["From memory.", "From memory.", "42"]
+    assert _asked_paths(mass) == ["/responses", "/responses", "/chat/completions"]
+    assert caplog.text.count("answers without a web search") == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "output", "error"),
+    [
+        ("completed", [_search("failed"), _message("Plausible.")], "required web search"),
+        ("incomplete", [_search(), _message("Cut o")], "status: incomplete"),
+        ("completed", [_search(), _message("", part_type="refusal")], "refused to answer"),
+        ("completed", [_search(), _message("  ")], "empty answer"),
+    ],
+)
+async def test_an_unusable_reply_to_a_forced_search_is_an_error(
+    mass: AsyncMock, status: str, output: list[Any], error: str
+) -> None:
+    """A search or an answer that did not come through is not passed off as an answer."""
+    provider = await _provider_replying(mass, reply={"status": status, "output": output})
+
+    with pytest.raises(InvalidDataError, match=error):
+        await provider.ai_query_with_web_search("news", "m", web_search="force")
+    assert _asked_paths(mass) == ["/responses"]
+
+
 def _response_cm(*, response: MagicMock | None = None, exc: Exception | None = None) -> MagicMock:
     """Build a fake async context manager mimicking aiohttp's session.request()."""
     cm = MagicMock()
@@ -1295,3 +1482,37 @@ class _FakeSession:
         self.finished = dict(values)
         self.finished_options = dict(options or {})
         return {"instance_id": "openai_compatible--new"}
+
+
+async def test_names_typed_next_to_existing_picks_save_without_a_listing(
+    provider: OpenAICompatibleProvider, mass: AsyncMock
+) -> None:
+    """Without a listing both model pickers take typed names, also next to what is picked."""
+    picks = {CONF_MODELS: ["typed-by-hand"], CONF_IMAGE_MODELS: ["image-by-hand"]}
+    provider.config.get_value = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda key, default=None: picks.get(key, default)
+    )
+    mass.http_session.request = MagicMock(
+        return_value=_response_cm(response=_json_response(404, {}))
+    )
+    config = cast(
+        "ProviderConfig",
+        ProviderConfig.parse(
+            list(await provider.get_config_entries()),
+            {
+                "type": "plugin",
+                "domain": "openai_compatible",
+                "instance_id": INSTANCE_ID,
+                "values": picks,
+            },
+        ),
+    )
+
+    changed = config.update(
+        {
+            CONF_MODELS: ["typed-by-hand", "another-model"],
+            CONF_IMAGE_MODELS: ["image-by-hand", "another-image-model"],
+        }
+    )
+
+    assert changed == {f"values/{CONF_MODELS}", f"values/{CONF_IMAGE_MODELS}"}

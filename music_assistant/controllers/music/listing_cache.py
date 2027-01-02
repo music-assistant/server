@@ -35,9 +35,10 @@ if TYPE_CHECKING:
 # the fills in flight, keyed on the entry they fill, so concurrent misses assemble it once;
 # a fill ends with the failure it ran into, or None
 _fills: dict[str, asyncio.Future[Exception | None]] = {}
-# how often the listings of a container were dropped: a fill only keeps what it assembled
-# while that number stood still
+# how often the listings of a container, or of all of them, were dropped: a fill only keeps
+# what it assembled while those numbers stood still
 _generations: dict[str, int] = {}
+_ALL_CONTAINERS = "*"
 # the extensions in flight, keyed on the entry they extend, so concurrent requests fetch the
 # next page once
 _extensions: dict[str, asyncio.Future[None]] = {}
@@ -69,6 +70,7 @@ async def cached_listing[ItemT: MediaItem](
     *,
     item_type: Any,
     narrowed_to: Sequence[str] | None = None,
+    user_id: str | None = None,
     expiration: int = LISTING_CACHE_EXPIRATION,
 ) -> list[ItemT]:
     """
@@ -88,9 +90,10 @@ async def cached_listing[ItemT: MediaItem](
         them from the cache.
     :param narrowed_to: The provider instances the calling user's music sources narrow
         the assembly to, when they do.
+    :param user_id: The user the listing is composed for, when each user has their own.
     :param expiration: How many seconds the assembled listing is served from the cache.
     """
-    key = _key(listing, narrowed_to)
+    key = _key(listing, narrowed_to, user_id)
     entry = f"{uri}|{key}"
     while (items := await _read(mass, uri, key, item_type)) is None:
         if (fill := _fills.get(entry)) is None:
@@ -111,6 +114,29 @@ async def cached_listing[ItemT: MediaItem](
         if error is not None:
             raise error
     return cast("list[ItemT]", items)
+
+
+async def kept_listing[ItemT: MediaItem](
+    mass: MusicAssistant,
+    listing: ListingType,
+    uri: str,
+    *,
+    item_type: Any,
+    narrowed_to: Sequence[str] | None = None,
+    user_id: str | None = None,
+) -> list[ItemT] | None:
+    """
+    Return a container's complete listing while the cache holds it, None when it does not.
+
+    :param mass: The MusicAssistant instance.
+    :param listing: The listing asked for.
+    :param uri: The uri of the container the listing belongs to.
+    :param item_type: The type of the items, to rebuild them from the cache.
+    :param narrowed_to: The provider instances the calling user's music sources narrow
+        the assembly to, when they do.
+    :param user_id: The user the listing is composed for, when each user has their own.
+    """
+    return await _read(mass, uri, _key(listing, narrowed_to, user_id), item_type)
 
 
 async def extend_listing[ItemT: MediaItem](
@@ -145,7 +171,7 @@ async def extend_listing[ItemT: MediaItem](
     while (pending := _extensions.get(entry)) is not None:
         await asyncio.shield(pending)
     done = _extensions[entry] = asyncio.get_running_loop().create_future()
-    generation = _generations.get(uri, 0)
+    generation = _generation(uri)
     try:
         # the request that just assembled the listing may be a refresh: read what it kept
         cached = await mass.cache.get(
@@ -166,11 +192,11 @@ async def extend_listing[ItemT: MediaItem](
             page = await fetch_next(next_page)
             known = {item.uri for item in items}
             items += [item for item in page.items if item.uri not in known]
-            if _generations.get(uri, 0) == generation:
+            if _generation(uri) == generation:
                 await _keep(
                     mass, uri, key, Listing(items, next_page=page.next_page), expiration, paged=True
                 )
-                if _generations.get(uri, 0) != generation:
+                if _generation(uri) != generation:
                     await mass.cache.delete(key, category=CACHE_CATEGORY_LISTINGS, provider=uri)
         return cast("list[ItemT]", await _with_favorites(mass, items))
     finally:
@@ -195,6 +221,19 @@ async def invalidate_listings(mass: MusicAssistant, item: MediaItem | ItemMappin
     for uri in uris:
         _generations[uri] = _generations.get(uri, 0) + 1
         await mass.cache.delete(None, category=CACHE_CATEGORY_LISTINGS, provider=uri)
+
+
+async def invalidate_all_listings(mass: MusicAssistant) -> None:
+    """
+    Drop the cached listings of every container.
+
+    Meant for a provider that lists or names its items differently from now on: a listing of
+    any container, also one of the library or of another provider, can hold its items.
+
+    :param mass: The MusicAssistant instance.
+    """
+    _generations[_ALL_CONTAINERS] = _generations.get(_ALL_CONTAINERS, 0) + 1
+    await mass.cache.delete(None, category=CACHE_CATEGORY_LISTINGS)
 
 
 async def _read(mass: MusicAssistant, uri: str, key: str, item_type: Any) -> list[Any] | None:
@@ -256,11 +295,11 @@ async def _fill(
     paged: bool,
 ) -> Listing[Any]:
     """Assemble a listing and keep it, unless it is incomplete or an invalidation overtook it."""
-    generation = _generations.get(uri, 0)
+    generation = _generation(uri)
     assembled = await assemble()
-    if assembled.complete and _generations.get(uri, 0) == generation:
+    if assembled.complete and _generation(uri) == generation:
         await _keep(mass, uri, key, assembled, expiration, paged=paged)
-        if _generations.get(uri, 0) != generation:
+        if _generation(uri) != generation:
             # an invalidation ran while the entry was being written
             await mass.cache.delete(key, category=CACHE_CATEGORY_LISTINGS, provider=uri)
     return assembled
@@ -299,11 +338,20 @@ async def _keep(
         )
 
 
-def _key(listing: ListingType, narrowed_to: Sequence[str] | None) -> str:
-    """Return the cache key of a listing, per set of provider instances it is narrowed to."""
+def _generation(uri: str) -> int:
+    """Return how often the listings of a container were dropped, on its own or with all others."""
+    return _generations.get(uri, 0) + _generations.get(_ALL_CONTAINERS, 0)
+
+
+def _key(
+    listing: ListingType, narrowed_to: Sequence[str] | None, user_id: str | None = None
+) -> str:
+    """Return the cache key of a listing, per set of provider instances and user it is for."""
     key = listing.value
     if narrowed_to is not None:
         key += f".{','.join(sorted(narrowed_to))}"
+    if user_id is not None:
+        key += f"|user:{user_id}"
     return key
 
 

@@ -305,3 +305,49 @@ async def test_a_track_number_guessed_by_an_earlier_version_is_dropped(
 
     assert (await _tracks(mass))["Mix/50 Cent - In Da Club.mp3"] == ("In Da Club", ["50 Cent"], 0)
     assert await _sync(provider, library) == []
+
+
+async def test_a_moved_folder_of_files_named_by_their_names_leaves_the_library(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """The tracks of a folder with gaps in their tags leave the library when it is moved away."""
+    library.add("Album/01 - Song A.mp3", title="", artist="Queen", album="Album")
+    library.add("Album/02 - Song B.mp3", title="", artist="Queen", album="Album")
+    # without an album tag, so the folder is also checked for the album it gives
+    library.add("Album/03 - Song C.mp3", title="", artist="Queen")
+    # a scan that finds no files at all removes nothing
+    library.add("Other/Song.mp3", title="Song", artist="ABBA", album="Other", albumartist="ABBA")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert set(await _tracks(mass)) == {
+        "Album/01 - Song A.mp3",
+        "Album/02 - Song B.mp3",
+        "Album/03 - Song C.mp3",
+        "Other/Song.mp3",
+    }
+
+    # a leading underscore leaves a folder out of the sync
+    (library.root / "Album").rename(library.root / "_Album")
+
+    await _sync(provider, library)
+    assert set(await _tracks(mass)) == {"Other/Song.mp3"}
+
+
+async def test_a_moved_folder_leaves_the_library_after_an_earlier_removal(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A moved folder leaves the library when its last read still holds a file removed since."""
+    library.add("Album/01.mp3", title="A", artist="Queen", album="Album", albumartist="Queen")
+    # without an album artist tag, so its album is read again when the folder changes
+    library.add("Album/02.mp3", title="B", artist="Queen", album="Album", track="2")
+    library.add("Other/Song.mp3", title="Song", artist="ABBA", album="Other", albumartist="ABBA")
+    provider = await _load_provider(mass, library)
+    # MusicBrainz would read the folder again after the removal
+    with _without_musicbrainz(mass):
+        await _sync(provider, library)
+        library.remove("Album/02.mp3")
+        await _sync(provider, library)
+        (library.root / "Album").rename(library.root / "_Album")
+        await _sync(provider, library)
+
+    assert set(await _tracks(mass)) == {"Other/Song.mp3"}

@@ -7,10 +7,17 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 from aiohttp import web
 from aioslimproto.models import EventType as SlimEventType
+from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
 from aioslimproto.server import SlimServer
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, EventType, ProtocolRole
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    EventType,
+    MediaType,
+    PlaybackState,
+    ProtocolRole,
+)
 from music_assistant_models.errors import MusicAssistantError, SetupFailedError
 
 from music_assistant.constants import CONF_PORT, VERBOSE_LOG_LEVEL
@@ -181,21 +188,37 @@ class SqueezelitePlayerProvider(PlayerProvider):
         return mass_player.name if mass_player else None
 
     def _lookup_elapsed(self, player_id: str) -> float | None:
-        """Return a player's position in the track from its Sendspin bridge or queue, else None."""
+        """Return a player's position in the track from its bridge, queue or source, else None."""
         bridge = self.bridge_manager.get_bridge(player_id)
         if bridge and (position := bridge.position_in_track) is not None:
             return position
         slimclient = self.slimproto.get_player(player_id) if self.slimproto else None
         media = slimclient.current_media if slimclient else None
         if media and (source_id := media.metadata.get("source_id")):
-            queue = self.mass.player_queues.get(cast("str", source_id))
-            # the end of the previous track can still play while the queue is on the next one
+            queue_item_id = media.metadata.get("queue_item_id")
+            # a live source has no queue item, its source id is the id of the player
+            queue = self.mass.player_queues.get(cast("str", source_id)) if queue_item_id else None
+            # the end of the previous track can still play while the queue is on the next one; a
+            # continuous stream carries every track under the queue item it started at
             if (
                 queue
                 and queue.current_item
-                and queue.current_item.queue_item_id == media.metadata.get("queue_item_id")
+                and (queue.current_item.queue_item_id == queue_item_id or "/flow/" in media.url)
             ):
                 return queue.corrected_elapsed_time
+            # a live source reports the position in its track, its stream plays on across them
+            player = self.mass.players.get_player_by_protocol(player_id)
+            if (
+                player
+                and (live := player.current_media)
+                and live.media_type == MediaType.AUDIO_SOURCE
+                and live.uri == media.metadata.get("item_id")
+                and live.source_id == source_id
+            ):
+                # corrected_elapsed_time runs on whatever the playback state is
+                if player.playback_state == PlaybackState.PLAYING:
+                    return live.corrected_elapsed_time
+                return live.elapsed_time
         return None
 
     async def _validate_all_ports(
@@ -291,11 +314,13 @@ class SqueezelitePlayerProvider(PlayerProvider):
 
         A stop from a protocol-only device stops only that device, which then leaves the
         Sendspin session of its bridge. A client that plays for its Sendspin bridge acts on
-        the player that leads its Sendspin group.
+        the player that leads its Sendspin group. A level a device that has its volume on
+        its own protocol tells itself is taken over, and nothing is sent back.
 
         :param command: The CLI command as received from the client.
-        :raises NotImplementedError: For any other command, an unknown player and a stop
-            from a protocol-only device, so aioslimproto handles it for that client alone.
+        :raises NotImplementedError: For any other command, an unknown player, a stop from
+            a protocol-only device and a pause of a client that plays nothing, so
+            aioslimproto handles it for that client alone.
         """
         if (
             not command.player_id
@@ -307,6 +332,12 @@ class SqueezelitePlayerProvider(PlayerProvider):
         match command.command, arg:
             case ("play", _) | ("mode", "play") | ("pause", "0"):
                 player_cmd = self.mass.players.cmd_play
+            # a WiiM may send a pause of its own once it is back after it lost its connection,
+            # while the group it belongs to plays on without it
+            case ("pause", "1") | ("mode", "pause") if (
+                cast("SqueezelitePlayer", protocol).client.state == SlimPlayerState.STOPPED
+            ):
+                raise NotImplementedError
             case ("pause", "1") | ("mode", "pause"):
                 player_cmd = self.mass.players.cmd_pause
             case ("pause", None):
@@ -319,6 +350,19 @@ class SqueezelitePlayerProvider(PlayerProvider):
                 # it most likely switched to another source: its Sendspin bridge would
                 # otherwise put its stream right back
                 self.bridge_manager.stop_streaming(protocol.protocol_id)
+                raise NotImplementedError
+            case ("mixer", "volume"):
+                level = command.args[1] if len(command.args) > 1 else None
+                # a device that has its volume on its own protocol tells every change of
+                # level here: a volume command in answer makes it read the level back,
+                # which undoes a change made in between
+                squeezelite_player = cast("SqueezelitePlayer", protocol)
+                if (
+                    isinstance(level, int)
+                    and level >= 0
+                    and squeezelite_player.take_reported_volume(level, command.sender_address)
+                ):
+                    return
                 raise NotImplementedError
             case _:
                 raise NotImplementedError

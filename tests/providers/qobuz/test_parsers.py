@@ -102,6 +102,46 @@ PLAYLIST_OBJ: dict[str, Any] = {
     "images300": ["https://static.qobuz.com/images/playlist/300.jpg"],
 }
 
+# Releases as artist/get lists them for an artist: with their size, but without a type
+LISTED_RELEASE_OBJ: dict[str, Any] = {
+    "version": None,
+    "artist": {"id": 1454496, "name": "Khruangbin"},
+    "streamable": True,
+    "displayable": True,
+    "maximum_sampling_rate": 44.1,
+    "maximum_bit_depth": 16,
+    "media_count": 1,
+}
+LISTED_SINGLE_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "d1wck8cs8pbqc",
+    "title": "White Gloves",
+    "tracks_count": 1,
+    "duration": 218,
+}
+LISTED_EP_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "weh7s8nxhp3pa",
+    "title": "Texas Sun",
+    "tracks_count": 4,
+    "duration": 1255,
+}
+LISTED_ALBUM_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "ungp9hxxttvqb",
+    "title": "The Universe Smiles Upon You",
+    "tracks_count": 10,
+    "duration": 2380,
+}
+LISTED_LONG_TRACK_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "h4ckpbwcp3rjb",
+    "title": "Late Night Tales: Khruangbin ",
+    "version": "Continuous Mix",
+    "tracks_count": 1,
+    "duration": 4066,
+}
+
 VARIOUS_ARTISTS_OBJ: dict[str, Any] = {
     "id": VARIOUS_ARTISTS_ID,
     "name": "Various Artists",
@@ -201,9 +241,45 @@ class TestParseArtist:
         assert result.name == "No Image Artist"
         assert result.metadata.images is None or len(result.metadata.images) == 0
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("A review. &copy Test Writer /TiVo", "A review. © Test Writer /TiVo"),
+            ("A review of R&B music.", "A review of R&B music."),
+            (None, None),
+        ],
+    )
+    def test_parse_artist_biography_entities(
+        self, mock_provider: QobuzProvider, raw: str | None, expected: str | None
+    ) -> None:
+        """Test HTML entities in the artist biography are decoded."""
+        artist_obj = {**deepcopy(ARTIST_OBJ), "biography": {"content": raw, "language": "en"}}
+
+        result = mock_provider._parse_artist(artist_obj)
+
+        assert result.metadata.description == expected
+        assert result.metadata.description_language == "en"
+
 
 class TestParseAlbum:
     """Test _parse_album method."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("A review. &copy Test Writer /TiVo", "A review. © Test Writer /TiVo"),
+            ("A review of R&B music.", "A review of R&B music."),
+        ],
+    )
+    async def test_parse_album_description_entities(
+        self, mock_provider: QobuzProvider, raw: str, expected: str
+    ) -> None:
+        """Test HTML entities in the album description are decoded."""
+        album_obj = {**deepcopy(ALBUM_OBJ), "description": raw}
+
+        result = await mock_provider._parse_album(album_obj)
+
+        assert result.metadata.description == expected
 
     async def test_parse_album_basic(self, mock_provider: QobuzProvider) -> None:
         """Test parsing a basic album object including metadata fields."""
@@ -237,6 +313,17 @@ class TestParseAlbum:
         assert result.metadata.copyright == "(c) Test"
         # album type
         assert result.album_type == AlbumType.ALBUM
+
+    async def test_parse_album_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz album gets an integer sample rate."""
+        album_obj = deepcopy(ALBUM_OBJ)
+        album_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_album(album_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
 
     @pytest.mark.parametrize(
         ("product_type", "expected"),
@@ -343,6 +430,17 @@ class TestParseTrack:
         # image
         assert result.metadata.images is not None
         assert len(result.metadata.images) == 1
+
+    async def test_parse_track_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz track gets an integer sample rate, as playlist files store it."""
+        track_obj = deepcopy(TRACK_OBJ)
+        track_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_track(track_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
 
     async def test_parse_track_performer_various_artists(
         self, mock_provider: QobuzProvider
@@ -678,21 +776,29 @@ class TestExternalIDLookup:
 
         search.assert_awaited_once()
 
-    async def test_album_by_barcode(self, mock_provider: QobuzProvider) -> None:
-        """A matching album search result is hydrated into a full album."""
-        barcode = "0886445085471"
-        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": barcode}]}})
-        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": barcode})
+    @pytest.mark.parametrize(
+        ("external_id", "ean13"),
+        [
+            ("00-88644-50854-71", "0886445085471"),
+            ("886445085471", "0886445085471"),
+            ("5056564293643", "5056564293643"),
+        ],
+        ids=["formatted-gtin14", "upc-a", "ean-13"],
+    )
+    async def test_album_by_barcode(
+        self, mock_provider: QobuzProvider, external_id: str, ean13: str
+    ) -> None:
+        """An album is searched by its 13-digit EAN and the match is hydrated into a full album."""
+        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": ean13}]}})
+        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": ean13})
         mock_provider._get_data = search  # type: ignore[method-assign]
         mock_provider.get_album = AsyncMock(return_value=album)  # type: ignore[method-assign]
 
         lookup: Any = QobuzProvider.get_album_by_external_id.__wrapped__  # type: ignore[attr-defined]
-        result = await lookup(mock_provider, "00-88644-50854-71", ExternalID.BARCODE)
+        result = await lookup(mock_provider, external_id, ExternalID.BARCODE)
 
         assert result is album
-        search.assert_awaited_once_with(
-            "catalog/search", query="886445085471", type="albums", limit=25
-        )
+        search.assert_awaited_once_with("catalog/search", query=ean13, type="albums", limit=25)
         mock_provider.get_album.assert_awaited_once_with("789012")
 
     async def test_album_by_barcode_skips_stale_candidate(
@@ -865,6 +971,74 @@ class TestGetAllItems:
         assert [c.kwargs["offset"] for c in mock_provider._get_data.await_args_list] == [0, 2, 4]
 
 
+class TestArtistAlbums:
+    """Test the release types in the albums listing of an artist."""
+
+    @pytest.mark.parametrize(
+        ("album_obj", "expected"),
+        [
+            pytest.param(LISTED_SINGLE_OBJ, AlbumType.SINGLE, id="single"),
+            pytest.param(LISTED_EP_OBJ, AlbumType.EP, id="ep"),
+            pytest.param(LISTED_ALBUM_OBJ, AlbumType.UNKNOWN, id="album"),
+            pytest.param(LISTED_LONG_TRACK_OBJ, AlbumType.UNKNOWN, id="long_single_track"),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "tracks_count": 3, "duration": 1799},
+                AlbumType.SINGLE,
+                id="largest_single",
+            ),
+            pytest.param(
+                {**LISTED_EP_OBJ, "tracks_count": 6, "duration": 1799},
+                AlbumType.EP,
+                id="largest_ep",
+            ),
+            pytest.param(
+                {**LISTED_EP_OBJ, "tracks_count": 7}, AlbumType.UNKNOWN, id="too_many_tracks"
+            ),
+            pytest.param({**LISTED_EP_OBJ, "duration": 1800}, AlbumType.UNKNOWN, id="too_long"),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "duration": None}, AlbumType.UNKNOWN, id="no_duration"
+            ),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "product_type": "album"}, AlbumType.ALBUM, id="typed_album"
+            ),
+            pytest.param(
+                {**LISTED_EP_OBJ, "release_type": "single"}, AlbumType.SINGLE, id="typed_single"
+            ),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "release_type": "other"}, AlbumType.UNKNOWN, id="typed_other"
+            ),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "version": "Live at Stubb's"}, AlbumType.LIVE, id="live"
+            ),
+        ],
+    )
+    async def test_release_type(
+        self, mock_provider: QobuzProvider, album_obj: dict[str, Any], expected: AlbumType
+    ) -> None:
+        """Test a short release without a type of its own is listed as a single or EP."""
+        mock_provider._get_data = AsyncMock(  # type: ignore[method-assign]
+            return_value={"albums": {"items": [deepcopy(album_obj)]}}
+        )
+        get_albums: Any = QobuzProvider.get_artist_albums.__wrapped__  # type: ignore[attr-defined]
+
+        albums = await get_albums(mock_provider, "1454496")
+
+        assert [(album.item_id, album.album_type) for album in albums] == [
+            (album_obj["id"], expected)
+        ]
+        mock_provider._get_data.assert_awaited_once()
+
+    async def test_library_albums_keep_unknown_type(self, mock_provider: QobuzProvider) -> None:
+        """Test an estimated type is not handed to the library sync."""
+        mock_provider._get_data = AsyncMock(  # type: ignore[method-assign]
+            return_value={"albums": {"items": [deepcopy(LISTED_SINGLE_OBJ)], "total": 1}}
+        )
+
+        albums = [album async for album in mock_provider.get_library_albums()]
+
+        assert [album.album_type for album in albums] == [AlbumType.UNKNOWN]
+
+
 class TestArtistIdGuard:
     """Test artists whose id is their name are never sent to the API."""
 
@@ -905,3 +1079,34 @@ class TestArtistIdGuard:
         assert await mock_provider.library_remove("Unknown Artist", MediaType.ARTIST) is False
 
         mock_provider._get_data.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("media_item", "id_param"),
+        [
+            (Artist, "artist_ids"),
+            (Album, "album_ids"),
+            (Track, "track_ids"),
+        ],
+    )
+    async def test_library_add_remove_id_param(
+        self,
+        mock_provider: QobuzProvider,
+        media_item: type[Artist | Album | Track],
+        id_param: str,
+    ) -> None:
+        """Test library add and remove send the id in the parameter Qobuz expects."""
+        mock_provider._get_data = AsyncMock(return_value={})  # type: ignore[method-assign]
+        item = media_item(
+            item_id="123456",
+            provider="qobuz_test",
+            name="Test Item",
+            provider_mappings=set(),
+        )
+
+        assert await mock_provider.library_add(item) is True
+        assert await mock_provider.library_remove("123456", item.media_type) is True
+
+        assert mock_provider._get_data.await_args_list == [
+            call("favorite/create", **{id_param: "123456"}),
+            call("favorite/delete", **{id_param: "123456"}),
+        ]

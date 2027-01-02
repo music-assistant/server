@@ -92,21 +92,23 @@ def parse_track(
                 )
             )
 
-    album_id = str(item.get(ITEM_KEY_ALBUM_ID))
-    album_name = str(item.get(ITEM_KEY_ALBUM_NAME))
-
-    album = Album(
-        item_id=album_id,
-        name=album_name,
-        provider=instance_id,
-        provider_mappings={
-            ProviderMapping(
-                item_id=album_id,
-                provider_domain=provider.domain,
-                provider_instance=instance_id,
-            )
-        },
-    )
+    # a song without an album tag has no AlbumId; it must not get an album called "None"
+    album: Album | None = None
+    if raw_album_id := item.get(ITEM_KEY_ALBUM_ID):
+        album_id = str(raw_album_id)
+        album_name = item.get(ITEM_KEY_ALBUM_NAME) or f"Unknown Album ({album_id})"
+        album = Album(
+            item_id=album_id,
+            name=str(album_name),
+            provider=instance_id,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=album_id,
+                    provider_domain=provider.domain,
+                    provider_instance=instance_id,
+                )
+            },
+        )
 
     duration = int(item.get(ITEM_KEY_RUNTIME_TICKS, 0) / 10000000)  # Convert ticks to seconds
     track_number = int(item.get(ITEM_KEY_INDEX_NUMBER, 0))

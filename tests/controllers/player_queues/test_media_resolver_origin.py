@@ -19,6 +19,7 @@ import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ContentType, ExternalID, MediaType, ProviderSharing
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
@@ -42,6 +43,7 @@ from music_assistant.controllers.music.media.album_tracks import (
     AlbumListing,
     album_listing,
     mapped_album_listing,
+    version_listing,
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.streams.constants import (
@@ -69,6 +71,8 @@ FOLDER_PATH = "Music/Miles Davis/Kind of Blue"
 CD_QUALITY = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
 HIRES = AudioFormat(content_type=ContentType.FLAC, sample_rate=96000, bit_depth=24)
 LOSSY = AudioFormat(content_type=ContentType.OGG, bit_rate=320)
+HIRES_5_1 = replace(HIRES, channels=6)
+LOSSY_5_1 = replace(LOSSY, channels=6)
 # the music sources an album plays from, each a household source unless a test says otherwise
 ALBUM_SOURCES = (TIDAL, OTHER_TIDAL, SPOTIFY, OWN_SPOTIFY, QOBUZ, FILESYSTEM, OTHER_FILESYSTEM)
 MEMBER = "member"
@@ -227,6 +231,7 @@ def _album_resolver(
     gone: dict[str, str] | None = None,
     mode: StreamSourceMode = StreamSourceMode.BEST_QUALITY,
     upgrade: UpgradeQuality = UpgradeQuality.OFF,
+    channels: int = 2,
 ) -> MediaResolver:
     """
     Build a bare resolver that plays an album the given listing lists.
@@ -236,8 +241,12 @@ def _album_resolver(
     :param gone: The instances that are no longer loaded, with the account answering for each.
     :param mode: The source selection mode of the streams settings.
     :param upgrade: The upgrade quality of the streams settings.
+    :param channels: The most channels the player of the queue plays a track in.
     """
     resolver = _resolver()
+    resolver.mass.streams.audio.queue_channel_count = Mock(  # type: ignore[method-assign]
+        side_effect={"q1": channels}.__getitem__
+    )
     # the album selection setting is not the library tracks only
     resolver.queues = Mock()
     resolver.mass.music.albums.playback_listing = AsyncMock(return_value=listing)  # type: ignore[method-assign]
@@ -294,6 +303,14 @@ def _album(provider: str = "library") -> Album:
         name="Kind of Blue",
         provider_mappings={_mapping(TIDAL, "al1"), _mapping(FILESYSTEM, FOLDER_PATH)},
     )
+
+
+def _in_library_album() -> Album:
+    """Build the album being played as a library album the user added to the library."""
+    album = _album()
+    for mapping in album.provider_mappings:
+        mapping.in_library = True
+    return album
 
 
 def _two_sources_and_a_bonus() -> AlbumListing:
@@ -403,6 +420,194 @@ async def test_the_source_selection_mode_decides_the_album_source(
     assert [_pin(x) for x in resolved] == pins
 
 
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    ("channels", "surround_format", "stereo_format", "source"),
+    [(6, LOSSY_5_1, HIRES, FILESYSTEM), (2, HIRES_5_1, LOSSY, TIDAL)],
+    ids=["a surround player", "a stereo player"],
+)
+async def test_an_album_plays_from_the_source_whose_channels_fit_the_player(
+    channels: int, surround_format: AudioFormat, stereo_format: AudioFormat, source: str
+) -> None:
+    """The source whose copies fit the player of the queue is chosen over a better one."""
+    track = _track(
+        "1",
+        "library",
+        _copy(FILESYSTEM, "surround", surround_format),
+        _copy(TIDAL, "stereo", stereo_format),
+    )
+    uri = str(track.uri)
+    listing = AlbumListing([track], {FILESYSTEM: {uri: "surround"}, TIDAL: {uri: "stereo"}}, {})
+    resolver = _album_resolver(listing, local={FILESYSTEM}, channels=channels)
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert _pin(resolved)[0] == source
+
+
+# (most channels the player plays, format of the copy that must lose, format of the copy to play)
+_COMPETING_COPIES = [(6, HIRES, LOSSY_5_1), (2, HIRES_5_1, LOSSY), (2, LOSSY, HIRES)]
+_COMPETING_COPIES_IDS = ["surround player", "stereo player", "stereo copies"]
+
+
+def _files_listing(rows: list[Track], *folders: list[str]) -> AlbumListing:
+    """
+    Return the listing of a library album whose files are in the given folders of one instance.
+
+    :param rows: The album's library rows, each with all of its files.
+    :param folders: The files in each folder; its listing hands back the rows that have one.
+    """
+    listings = [
+        (FILESYSTEM, [replace(row, provider_mappings=own) for row in rows if (own := _of(row, x))])
+        for x in folders
+    ]
+    return album_listing(rows, listings)
+
+
+def _of(row: Track, item_ids: list[str]) -> set[ProviderMapping]:
+    """Return the copies a track has under the given item ids."""
+    return {x for x in row.provider_mappings if x.item_id in item_ids}
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    ("channels", "other", "best"), _COMPETING_COPIES, ids=_COMPETING_COPIES_IDS
+)
+@pytest.mark.parametrize(
+    ("other_path", "best_path", "folders"),
+    [
+        ("al A/{}", "al B/{}", [["al A/1", "al A/2"], ["al B/1", "al B/2"]]),
+        ("al A/{}", "al B/{}", [["al B/1", "al B/2"], ["al A/1", "al A/2"]]),
+        ("al/{}a", "al/{}b", [["al/1a", "al/1b", "al/2a", "al/2b"]]),
+    ],
+    ids=["two folders", "two folders, the best one first", "one folder"],
+)
+async def test_an_album_plays_the_copy_of_each_track_that_ranks_first_on_its_source(
+    channels: int,
+    other: AudioFormat,
+    best: AudioFormat,
+    other_path: str,
+    best_path: str,
+    folders: list[list[str]],
+) -> None:
+    """Of two files of a track on one instance, the best one for the player plays."""
+    rows = [
+        _track(
+            str(x),
+            "library",
+            _copy(FILESYSTEM, other_path.format(x), other),
+            _copy(FILESYSTEM, best_path.format(x), best),
+        )
+        for x in (1, 2)
+    ]
+    listing = _files_listing(rows, *folders)
+    resolver = _album_resolver(listing, local={FILESYSTEM}, channels=channels)
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert [x.item for x in resolved] == rows
+    assert [_pin(x) for x in resolved] == [
+        (FILESYSTEM, best_path.format(1)),
+        (FILESYSTEM, best_path.format(2)),
+    ]
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_a_track_the_surround_folder_lacks_plays_from_the_stereo_folder() -> None:
+    """An album plays every track, also one that only its other folder on the instance has."""
+    both = _track(
+        "1", "library", _copy(FILESYSTEM, "al A/1", HIRES), _copy(FILESYSTEM, "al B/1", HIRES_5_1)
+    )
+    stereo_only = _track("2", "library", _copy(FILESYSTEM, "al A/2", HIRES))
+    listing = _files_listing([both, stereo_only], ["al B/1"], ["al A/1", "al A/2"])
+    resolver = _album_resolver(listing, local={FILESYSTEM}, channels=6)
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert [_pin(x) for x in resolved] == [(FILESYSTEM, "al B/1"), (FILESYSTEM, "al A/2")]
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_a_copy_the_album_does_not_list_is_not_played() -> None:
+    """A better copy of a track that is in another album's folder does not take part."""
+    row = _track(
+        "1",
+        "library",
+        _copy(FILESYSTEM, "al A/1", LOSSY),
+        _copy(FILESYSTEM, "al B/1", CD_QUALITY),
+        _copy(FILESYSTEM, "compilation/1", HIRES),
+    )
+    listing = _files_listing([row], ["al B/1"], ["al A/1"])
+    resolver = _album_resolver(listing, local={FILESYSTEM})
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert _pin(resolved) == (FILESYSTEM, "al B/1")
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_entry_the_track_is_not_mapped_under_does_not_take_part() -> None:
+    """A source that lists a track twice plays the entry the library track is mapped under."""
+    row = _track("1", "library", _copy(TIDAL, "t2", LOSSY))
+    row.disc_number, row.track_number = 1, 1
+    row.external_ids = {(ExternalID.ISRC, "GBAYC2100001")}
+    unmapped = _entry(TIDAL, 1, HIRES)
+    mapped = replace(unmapped, item_id="t2", provider_mappings={_copy(TIDAL, "t2", LOSSY)})
+    resolver = _album_resolver(album_listing([row], [(TIDAL, [unmapped]), (TIDAL, [mapped])]))
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert resolved.item == row
+    assert _pin(resolved) == (TIDAL, "t2")
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_the_copies_of_an_album_are_not_pinned_when_tracks_are_ranked_on_their_own() -> None:
+    """With every track ranked on its own, two folders of an album pin nothing."""
+    row = _track(
+        "1", "library", _copy(FILESYSTEM, "al A/1", LOSSY), _copy(FILESYSTEM, "al B/1", HIRES)
+    )
+    resolver = _album_resolver(
+        _files_listing([row], ["al A/1"], ["al B/1"]),
+        local={FILESYSTEM},
+        mode=StreamSourceMode.BEST_QUALITY_PER_TRACK,
+    )
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert resolved.item == row
+    assert _pin(resolved) == (None, None)
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    ("channels", "surround_format", "stereo_format", "source"),
+    [(6, LOSSY_5_1, HIRES, SPOTIFY), (2, HIRES_5_1, LOSSY, TIDAL)],
+    ids=["a surround player", "a stereo player"],
+)
+async def test_a_track_ranked_on_its_own_plays_the_entry_whose_channels_fit_the_player(
+    channels: int, surround_format: AudioFormat, stereo_format: AudioFormat, source: str
+) -> None:
+    """Without one source for the album, a track plays the entry that fits the player."""
+    surround, stereo = _entry(SPOTIFY, 1, surround_format), _entry(TIDAL, 1, stereo_format)
+    resolver = _album_resolver(
+        album_listing([], [(TIDAL, [stereo]), (SPOTIFY, [surround])]),
+        mode=StreamSourceMode.BEST_QUALITY_PER_TRACK,
+        channels=channels,
+    )
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert resolved.item.provider == source
+
+
 def _entry(instance: str, position: int, audio_format: AudioFormat) -> Track:
     """Build the entry of a streaming service's listing of the album at the given position."""
     track = _track(
@@ -493,9 +698,37 @@ async def test_an_album_outside_the_library_pins_its_tracks_to_their_own_copies(
 
 @pytest.mark.usefixtures("loaded_sources")
 async def test_an_album_plays_only_its_library_tracks_when_set_to() -> None:
-    """The album selection setting decides whether only the library tracks are listed."""
+    """The album selection setting decides whether an album in the library lists only those."""
     resolver = _album_resolver(mapped_album_listing([_track("t1", TIDAL)]))
     resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+
+    with _sources():
+        await resolver._resolve_media_items(_in_library_album())
+
+    cast("AsyncMock", resolver.mass.music.albums.playback_listing).assert_awaited_once_with(
+        "7", "library", in_library_only=True, sort_field=None, sort_direction=None
+    )
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_album_without_library_tracks_says_so_when_set_to_play_only_those() -> None:
+    """An album in the library none of whose tracks are in it fails with its own message."""
+    resolver = _album_resolver(mapped_album_listing([]))
+    resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+
+    with _sources(), pytest.raises(MediaNotFoundError) as err:
+        await resolver._resolve_media_items(_in_library_album())
+
+    assert err.value.translation_key == "no_library_tracks_in_album"
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_a_service_album_in_the_library_plays_only_its_library_tracks() -> None:
+    """An album opened from its service follows the setting when the user added it."""
+    resolver = _album_resolver(mapped_album_listing([_track("t1", TIDAL)]))
+    resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+    stored = cast("AsyncMock", resolver.mass.music.albums.get_library_item_by_prov_id)
+    stored.return_value = _in_library_album()
 
     with _sources():
         await resolver._resolve_media_items(_album(TIDAL))
@@ -503,6 +736,202 @@ async def test_an_album_plays_only_its_library_tracks_when_set_to() -> None:
     cast("AsyncMock", resolver.mass.music.albums.playback_listing).assert_awaited_once_with(
         "al1", TIDAL, in_library_only=True, sort_field=None, sort_direction=None
     )
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_album_stored_outside_the_library_plays_all_its_tracks() -> None:
+    """An album stored without being added to the library ignores the library tracks setting."""
+    resolver = _album_resolver(mapped_album_listing([_track("t1", TIDAL)]))
+    resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+    # the row an album opened from an artist's discography is stored under
+    stored = cast("AsyncMock", resolver.mass.music.albums.get_library_item_by_prov_id)
+    stored.return_value = _album()
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(_album(TIDAL))
+
+    cast("AsyncMock", resolver.mass.music.albums.playback_listing).assert_awaited_once_with(
+        "al1", TIDAL, in_library_only=False, sort_field=None, sort_direction=None
+    )
+    assert [_pin(x) for x in resolved] == [(TIDAL, "t1")]
+
+
+def _version_resolver(
+    listed: AlbumListing,
+    full: AlbumListing,
+    mode: StreamSourceMode = StreamSourceMode.BEST_QUALITY,
+) -> MediaResolver:
+    """
+    Build a bare resolver that plays an album from one version of it.
+
+    :param listed: What the version of the album the play request asks for lists.
+    :param full: What all sources of the album list.
+    :param mode: The source selection mode of the streams settings.
+    """
+    resolver = _album_resolver(full, local={FILESYSTEM}, mode=mode, upgrade=UpgradeQuality.HIRES)
+    resolver.mass.music.albums.playback_listing = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda *_args, version=None, **_kwargs: full if version is None else listed
+    )
+    return resolver
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize("mode", list(StreamSourceMode))
+async def test_an_album_plays_from_the_version_asked_for(mode: StreamSourceMode) -> None:
+    """The version asked for plays in every mode, though another source has a better copy."""
+    first, second, missing = (
+        _track(x, "library", _copy(FILESYSTEM, f"files/{x}", HIRES), _copy(SPOTIFY, f"s{x}", LOSSY))
+        for x in ("1", "2", "3")
+    )
+    rows = [first, second, missing]
+    spotify = {str(first.uri): "s1", str(second.uri): "s2"}
+    full = AlbumListing(
+        rows, {FILESYSTEM: {str(x.uri): f"files/{x.item_id}" for x in rows}, SPOTIFY: spotify}
+    )
+    resolver = _version_resolver(AlbumListing(rows, {SPOTIFY: spotify}), full, mode)
+    album = _album()
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(
+            album, queue_id="q1", played_copy=(SPOTIFY, "al1")
+        )
+
+    assert [x.item for x in resolved] == rows
+    assert [_container(x) for x in resolved] == [ItemMapping.from_item(album)] * 3
+    # a track the version lacks plays as the album lists it
+    assert [_pin(x) for x in resolved] == [(SPOTIFY, "s1"), (SPOTIFY, "s2"), (None, None)]
+    assert [x.source_pinned for x in resolved] == [True, True, False]
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_album_plays_from_the_folder_asked_for() -> None:
+    """Of two folders on one file source, only the files of the one asked for are played."""
+    row = _track(
+        "1", "library", _copy(FILESYSTEM, "al A/1", LOSSY), _copy(FILESYSTEM, "al B/1", HIRES)
+    )
+    full = _files_listing([row], ["al A/1"], ["al B/1"])
+    handed_back = replace(row, provider_mappings=_of(row, ["al A/1"]))
+    resolver = _version_resolver(version_listing([row], FILESYSTEM, [handed_back]), full)
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(
+            _album(), queue_id="q1", played_copy=(FILESYSTEM, "al A")
+        )
+
+    assert _pin(resolved) == (FILESYSTEM, "al A/1")
+    assert resolved.source_pinned
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_a_track_linked_to_another_version_plays_from_the_entry_asked_for() -> None:
+    """The library track plays from the version's own entry, its own copies stay behind that one."""
+    row = _track("1", "library", _copy(TIDAL, "other", HIRES), _copy(FILESYSTEM, "files/1"))
+    row.disc_number, row.track_number = 1, 1
+    row.external_ids = {(ExternalID.ISRC, "GBAYC2199999")}
+    entry = _entry(TIDAL, 1, CD_QUALITY)
+    entry.name = row.name
+    full = album_listing([row], [(TIDAL, [entry])])
+    resolver = _version_resolver(version_listing([row], TIDAL, [entry]), full)
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(
+            _album(), queue_id="q1", played_copy=(TIDAL, "al2")
+        )
+
+    assert resolved.item.uri == row.uri
+    assert {(x.provider_instance, x.item_id) for x in resolved.item.provider_mappings} == {
+        (TIDAL, entry.item_id),
+        (TIDAL, "other"),
+        (FILESYSTEM, "files/1"),
+    }
+    assert _pin(resolved) == (TIDAL, entry.item_id)
+    assert resolved.source_pinned
+    # the library keeps the two versions apart
+    assert len(row.provider_mappings) == 2
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    "reason", ["no longer on its source", "its source fails", "not for this user", "unplayable"]
+)
+async def test_an_album_whose_version_can_not_be_played_plays_as_without_it(reason: str) -> None:
+    """Without anything to play from the version asked for, the source is picked automatically."""
+    full = _two_sources_and_a_bonus()
+    files = {FILESYSTEM: full.listed_ids[FILESYSTEM]}
+    tracks = full.tracks[:2]
+    if reason == "no longer on its source":
+        files = {}
+    if reason == "unplayable":
+        tracks = [
+            replace(
+                track,
+                provider_mappings={
+                    replace(x, available=x.provider_instance != FILESYSTEM)
+                    for x in track.provider_mappings
+                },
+            )
+            for track in tracks
+        ]
+    resolver = _version_resolver(AlbumListing(tracks, files), full)
+    if reason == "its source fails":
+        resolver.mass.music.albums.playback_listing = AsyncMock(  # type: ignore[method-assign]
+            side_effect=[MediaNotFoundError("gone"), full, full]
+        )
+    allowed = [TIDAL, QOBUZ] if reason == "not for this user" else None
+
+    with _sources(allowed):
+        resolved = await resolver._resolve_media_items(
+            _album(), queue_id="q1", played_copy=(FILESYSTEM, FOLDER_PATH)
+        )
+        automatic = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert resolved == automatic
+    assert [_pin(x) for x in resolved] == [(TIDAL, "t1"), (TIDAL, "t2"), (QOBUZ, "q3")]
+    assert not any(x.source_pinned for x in resolved)
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_album_set_to_its_library_tracks_plays_those_from_the_version() -> None:
+    """The album selection setting goes along with the version asked for."""
+    full = _two_sources_and_a_bonus()
+    rows = full.tracks[:2]
+    version = AlbumListing(rows, {FILESYSTEM: full.listed_ids[FILESYSTEM]})
+    resolver = _version_resolver(version, full)
+    resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(
+            _in_library_album(), queue_id="q1", played_copy=(FILESYSTEM, FOLDER_PATH)
+        )
+
+    cast("AsyncMock", resolver.mass.music.albums.playback_listing).assert_awaited_once_with(
+        "7",
+        "library",
+        in_library_only=True,
+        sort_field=None,
+        sort_direction=None,
+        version=(FILESYSTEM, FOLDER_PATH),
+    )
+    assert [_pin(x) for x in resolved] == [
+        (FILESYSTEM, f"{FOLDER_PATH}/01.flac"),
+        (FILESYSTEM, f"{FOLDER_PATH}/02.flac"),
+    ]
+    assert all(x.source_pinned for x in resolved)
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_album_outside_the_library_is_pinned_to_the_source_asked_for() -> None:
+    """The tracks of a provider album are marked too, also when tracks are ranked on their own."""
+    listing = mapped_album_listing([_track("t1", TIDAL)])
+    resolver = _version_resolver(listing, listing, StreamSourceMode.BEST_QUALITY_PER_TRACK)
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(
+            _album(TIDAL), queue_id="q1", played_copy=(TIDAL, "al1")
+        )
+
+    assert _pin(resolved) == (TIDAL, "t1")
+    assert resolved.source_pinned
 
 
 @pytest.mark.usefixtures("loaded_sources")
@@ -1049,7 +1478,7 @@ async def test_an_album_playing_only_its_library_tracks_is_not_searched_for() ->
     resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
 
     with _sources():
-        assert await resolver._resolve_media_items(_album(TIDAL)) == []
+        assert await resolver._resolve_media_items(_in_library_album()) == []
 
     cast("AsyncMock", resolver.mass.music.albums.link_playable_copy).assert_not_awaited()
 

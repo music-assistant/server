@@ -4,17 +4,18 @@
       "label": "[%key:common::config_entries::client_id::label%]"
     },
     "authorization": {
-      "label": "Authorization"
+      "label": "Authorization",
+      "description": "The value of the cookie `oauth_token`."
     },
     "refresh_token": {
       "label": "Refresh token",
-      "description": "The value of the oauth_refresh_token cookie. Keeps the provider signed in after the short-lived authorization token expires."
+      "description": "The value of the cookie `oauth_refresh_token`. It keeps you signed in when the first one expires."
     }
   },
   "setup_flow": {
     "user": {
-      "title": "Enter your SoundCloud credentials",
-      "description": "SoundCloud has no public app registration. Sign in to the SoundCloud web player, open your browser's developer tools, and copy the client_id from a network request and your OAuth token from the request headers, then paste them here. Also copy the oauth_refresh_token cookie, so the provider stays signed in. Use a private browser window and close it afterwards, as the provider takes over that sign-in session."
+      "title": "Copy your SoundCloud sign-in",
+      "description": "SoundCloud has no sign-in for other apps, so you copy three values from your browser. The [documentation](https://www.music-assistant.io/music-providers/soundcloud/) shows these steps with pictures.\n\n1. Open [soundcloud.com](https://soundcloud.com) in a private browser window. Don't sign in yet.\n\n2. Open the developer tools of your browser, choose the **Network** tab and enter `auth` in the filter. Then sign in.\n\n3. Find `client_id` in the requests that appear and copy its value.\n\n4. Find the cookies of `https://soundcloud.com`. In Chrome they are under **Application** > **Storage** > **Cookies**, in Firefox under **Storage** > **Cookies**. Copy the values of `oauth_token` and `oauth_refresh_token`.\n\n5. Paste the values below and close the private window, because Music Assistant takes over that sign-in."
     }
   },
   "media": {

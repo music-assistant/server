@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.enums import ContentType, MediaType, PlayerType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.streamdetails import StreamDetails
@@ -22,7 +22,10 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.hls_stream import is_hls_url, stream_url_codec
+from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_cloud_queue import (
@@ -99,6 +102,18 @@ def _make_speaker(
     return player, group
 
 
+def _make_soundbar(monkeypatch: pytest.MonkeyPatch) -> tuple[SonosPlayer, MagicMock]:
+    """Create a soundbar that plays 5.1 and is set to it, as `_make_speaker` does a speaker."""
+    player, group = _make_speaker(monkeypatch)
+    player._attr_device_info = DeviceInfo(model="Beam", manufacturer="Sonos", model_id="S31")
+    # the choice of the channel count is that of the real streams controller
+    audio = cast("MagicMock", player.mass).streams.audio
+    for name in ("requested_channel_count", "stream_channel_count"):
+        setattr(audio, name, MethodType(getattr(StreamsAudio, name), audio))
+    audio.get_output_channels.return_value = "5.1"
+    return player, group
+
+
 def _media(media_type: MediaType, item_id: str = "item0") -> PlayerMedia:
     """Return the media of a queue item to play."""
     return PlayerMedia(
@@ -164,6 +179,42 @@ def _set_queue(player: SonosPlayer, *media_types: MediaType) -> None:
     queues.player_media_from_queue_item = _player_media
 
 
+def _set_tracks(player: SonosPlayer, *channels: int) -> None:
+    """Let the queue of the speaker hold a track of each given channel count, in that order."""
+    _set_queue(player, *(MediaType.TRACK for _ in channels))
+    for queue_item, count in zip(
+        cast("Any", player.mass.player_queues).items, channels, strict=True
+    ):
+        queue_item.media_item = MagicMock(media_type=MediaType.TRACK, uri="library://track/0")
+        queue_item.streamdetails = StreamDetails(
+            provider="filesystem",
+            item_id=queue_item.queue_item_id,
+            audio_format=AudioFormat(content_type=ContentType.FLAC, channels=count),
+            media_type=MediaType.TRACK,
+            stream_type=StreamType.LOCAL_FILE,
+            path="/music/track.flac",
+            duration=180,
+            allow_seek=True,
+        )
+
+
+def _media_of_load(player: SonosPlayer, load: str) -> PlayerMedia:
+    """Return the media of a load of the given kind, with what the speaker needs to play it."""
+    if load == "a live source it plays":
+        return _live_source_media()
+    if load == "the stream of its universal group":
+        _join_group(player)
+        return _group_stream_media()
+    if load == "an announcement":
+        cast("MagicMock", player.mass).streams.get_announcement_duration = AsyncMock(return_value=3)
+        return PlayerMedia(uri=f"{BASE_URL}/announcement/x.flac", media_type=MediaType.ANNOUNCEMENT)
+    if load == "a radio station of the queue":
+        return _media(MediaType.RADIO)
+    if load == "a live source of the queue":
+        return _media(MediaType.AUDIO_SOURCE)
+    return _media(MediaType.TRACK)
+
+
 @pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
 async def test_a_compressed_item_without_an_end_plays_over_the_stream_url(
     monkeypatch: pytest.MonkeyPatch, media_type: MediaType
@@ -184,9 +235,9 @@ async def test_a_compressed_item_without_an_end_plays_over_the_stream_url(
 @pytest.mark.parametrize(
     ("playback_quality", "extension"),
     [
-        (None, "flac/index.m3u8"),
+        (None, "flac/index.m3u8?round=0"),
         ("lossless_uncompressed", "wav"),
-        ("lossless_compressed", "flac/index.m3u8"),
+        ("lossless_compressed", "flac/index.m3u8?round=0"),
     ],
 )
 async def test_a_lossless_radio_station_plays_out_of_the_cloud_queue(
@@ -284,7 +335,7 @@ async def test_a_lossless_radio_station_on_a_speaker_in_flow_mode_stays_lossless
     window = await player.build_cloud_queue_window(None)
     assert window.includes_end is True
     assert [x.uri for x in window.items] == [
-        f"{BASE_URL}/single/session-2/{QUEUE_ID}/pos/0/sonos_player.flac/index.m3u8"
+        f"{BASE_URL}/single/session-2/{QUEUE_ID}/pos/0/sonos_player.flac/index.m3u8?round=0"
     ]
 
 
@@ -477,7 +528,7 @@ async def test_a_lossless_track_keeps_its_codec(monkeypatch: pytest.MonkeyPatch)
 
     group.play_stream_url.assert_not_awaited()
     window = await player.build_cloud_queue_window(None)
-    assert window.items[0].uri.endswith(".flac/index.m3u8")
+    assert window.items[0].uri.endswith(".flac/index.m3u8?round=0")
 
 
 async def test_an_announcement_at_the_compressed_level_plays_out_of_the_cloud_queue(
@@ -539,7 +590,7 @@ async def test_a_track_started_from_a_playing_radio_stream_loads_the_cloud_queue
         (
             None,
             ContentType.FLAC,
-            "flac/index.m3u8",
+            "flac/index.m3u8?round=0",
             "application/vnd.apple.mpegurl",
             {"canSeek": True},
         ),
@@ -598,10 +649,55 @@ async def test_a_track_goes_out_as_an_hls_stream_by_default(
     window = await player.build_cloud_queue_window(None)
     item = _make_cloud_queue()._parse_sonos_queue_item(player, window.items[0], "item0@0")
 
-    assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.flac/index.m3u8")
+    assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.flac/index.m3u8?round=0")
     assert item["track"]["contentType"] == "application/vnd.apple.mpegurl"
     assert item.get("policies") == {"canSeek": True}
     assert player.is_served_in_parts("item0")
+
+
+async def test_a_5_1_track_goes_to_a_soundbar_as_an_item_like_any_hls_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 5.1 track goes out in Dolby Digital Plus, the stereo track behind it in FLAC."""
+    player, group = _make_soundbar(monkeypatch)
+    _set_tracks(player, 6, 2)
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    surround, stereo = (
+        _make_cloud_queue()._parse_sonos_queue_item(player, media, "wire id")
+        for media in window.items
+    )
+
+    group.play_cloud_queue.assert_awaited_once()
+    surround_url, stereo_url = (item["track"].pop("mediaUrl") for item in (surround, stereo))
+    assert surround_url.endswith(f"/pos/0/{player.protocol_id}.eac3/index.m3u8?round=0")
+    assert stereo_url.endswith(f"/pos/1/{player.protocol_id}.flac/index.m3u8?round=0")
+    assert surround == stereo
+    assert surround["track"]["contentType"] == "application/vnd.apple.mpegurl"
+    assert surround["policies"] == {"canSeek": True}
+    assert player.is_served_in_parts("item0")
+
+
+async def test_a_5_1_track_further_on_plays_in_5_1_out_of_the_window_the_speaker_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track that is not known yet is told as FLAC, and that url plays it in 5.1 all the same."""
+    player, _ = _make_soundbar(monkeypatch)
+    _set_tracks(player, 6, 6, 6)
+    third = cast("Any", player.mass.player_queues).items[2]
+    details, third.streamdetails = third.streamdetails, None
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    # its stream details are loaded by the time the speaker fetches it
+    third.streamdetails = details
+    told = [stream_url_codec(media.uri) for media in window.items]
+    delivery = player.mass.streams._item_delivery
+
+    assert told == [ContentType.EAC3, ContentType.EAC3, ContentType.FLAC]
+    assert all(is_hls_url(media.uri) for media in window.items)
+    assert delivery.hls_codec(player, third, told[2]) == ContentType.EAC3
 
 
 async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_source_is_open(
@@ -631,3 +727,85 @@ async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_sour
     assert window.items[1].uri.endswith(f"/pos/1/{player.protocol_id}.mp3")
     assert item["track"]["contentType"] == "audio/mpeg"
     assert item.get("policies") == {"canSeek": True}
+
+
+@pytest.mark.parametrize("quality", ["compressed", "lossless_compressed", "lossless_uncompressed"])
+@pytest.mark.parametrize(
+    ("load", "queue_player", "renderer"),
+    [
+        ("a track of the queue", "its own", QUEUE_ID),
+        ("the queue in flow mode", "its own", QUEUE_ID),
+        ("a radio station of the queue", "its own", QUEUE_ID),
+        ("a live source of the queue", "its own", QUEUE_ID),
+        ("a track of the queue", "a group", QUEUE_ID),
+        ("the queue in flow mode", "a group", QUEUE_ID),
+        ("a track of the queue", "another player", "sonos_player"),
+        ("the queue in flow mode", "another player", "sonos_player"),
+        ("a radio station of the queue", "another player", "sonos_player"),
+        ("a live source of the queue", "another player", "sonos_player"),
+        ("a live source it plays", None, "sonos_player"),
+        ("the stream of its universal group", None, "sonos_player"),
+        ("an announcement", None, None),
+    ],
+)
+async def test_the_items_of_a_cloud_load_are_asked_for_under_the_queue_and_else_the_speaker(
+    monkeypatch: pytest.MonkeyPatch,
+    quality: str,
+    load: str,
+    queue_player: str | None,
+    renderer: str | None,
+) -> None:
+    """
+    Test what a cloud load serves names the queue only for the speaker's own queue or a group's.
+
+    An item of any other player's queue, as a member's queue its group plays through this
+    speaker, names the speaker, and so does what is no queue item. The route probe and a stream
+    over the stream url name the speaker in every case. A queue is read under the path with the
+    speaker's tag, whoever it belongs to.
+    """
+    player, group = _make_speaker(
+        monkeypatch,
+        quality,
+        flow_mode=load == "the queue in flow mode",
+        live_source_quality=quality,
+        radio_quality=quality,
+    )
+    if queue_player is not None:
+        bound = MagicMock(
+            spec=Player,
+            type=PlayerType.GROUP if queue_player == "a group" else PlayerType.PLAYER,
+            active_output_protocol=None,
+        )
+        if queue_player == "its own":
+            player._player = bound
+            bound.own_protocol = player
+        cast("MagicMock", player.mass).players.get_player.side_effect = {QUEUE_ID: bound}.get
+    media = _media_of_load(player, load)
+    streams = cast("MagicMock", player.mass).streams
+    resolve = streams.resolve_stream_url
+    renderers: list[str] = []
+
+    async def _resolve(renderer_id: str, *args: Any, **kwargs: Any) -> str:
+        renderers.append(renderer_id)
+        return cast("str", await resolve(renderer_id, *args, **kwargs))
+
+    streams.resolve_stream_url = _resolve
+
+    await player.play_media(media)
+    if group.play_cloud_queue.await_count:
+        await player.build_cloud_queue_window(None)
+        cloud_queue_url = group.play_cloud_queue.await_args.args[0]
+        assert cloud_queue_url == (
+            f"{BASE_URL}/sonos_queue/{QUEUE_ID}/{player.cloud_queue_path_tag}/v2.3/"
+            if queue_player is not None
+            else f"{BASE_URL}/sonos_queue/sonos_player/v2.3/"
+        )
+
+    if renderer is None:
+        assert renderers == []
+    else:
+        probe, *served = renderers
+        assert probe == player.protocol_id
+        assert set(served) == {
+            renderer if group.play_cloud_queue.await_count else player.protocol_id
+        }

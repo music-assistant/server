@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
-from music_assistant_models.enums import ConfigEntryType, IdentifierType, ProtocolRole
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    IdentifierType,
+    PlaybackState,
+    ProtocolRole,
+)
 
 from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
@@ -19,6 +25,8 @@ from music_assistant.providers.hass_players.constants import CONF_PLAYERS
 from music_assistant.providers.hass_players.provider import HomeAssistantPlayerProvider
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
     from music_assistant.providers.hass_players.player import HomeAssistantPlayer
@@ -27,6 +35,7 @@ if TYPE_CHECKING:
 BEDROOM = "media_player.bedroom"
 KITCHEN = "media_player.kitchen"
 PLAY_MEDIA = 512
+VOLUME_SET = 4
 RECEIVER_MAC = "00:11:22:33:44:55"
 
 
@@ -96,6 +105,47 @@ async def _load(scenario: Scenario, instance_id: str) -> HomeAssistantPlayerProv
     return provider
 
 
+@asynccontextmanager
+async def _bedroom_awaits_diagnostics(
+    scenario: Scenario, hass_prov: HomeAssistantProvider
+) -> AsyncGenerator[HomeAssistantPlayerProvider]:
+    """
+    Hold the discovery of both entities at the ESPHome diagnostics of the bedroom.
+
+    The discovery runs to its end when the context is left.
+
+    :param scenario: The running server.
+    :param hass_prov: The Home Assistant provider that holds the entities.
+    """
+    fake = await scenario.add_provider("hass_players")
+    scenario.mass.config.set_raw_provider_config_value(
+        fake.instance_id, CONF_PLAYERS, [BEDROOM, KITCHEN]
+    )
+    registry = hass_prov.get_entity_registry_entries.return_value  # type: ignore[attr-defined]
+    registry[BEDROOM] |= {"platform": "esphome", "config_entry_id": "esphome_entry"}
+    provider = _register(scenario, fake.instance_id, hass_prov)
+    await provider.loaded_in_mass()
+    requested = asyncio.Event()
+    answered = asyncio.Event()
+
+    async def _get_formats(*_args: Any) -> list[Any]:
+        requested.set()
+        await answered.wait()
+        return []
+
+    with patch(
+        "music_assistant.providers.hass_players.provider.get_esphome_supported_audio_formats",
+        _get_formats,
+    ):
+        discovery = asyncio.create_task(scenario.mass.run_provider_discovery(fake.instance_id))
+        await requested.wait()
+        yield provider
+        await scenario.settle()
+        answered.set()
+        await discovery
+        await scenario.settle()
+
+
 @pytest.fixture
 async def provider(scenario: Scenario) -> HomeAssistantPlayerProvider:
     """
@@ -131,6 +181,45 @@ async def test_every_configured_entity_gets_a_player_of_its_own(
 
     assert bedroom.player_id.startswith(PLAYER_ID_PREFIX)
     assert bedroom.player_id != _player(provider, KITCHEN).player_id
+
+
+async def test_live_radio_drops_the_previous_songs_position(
+    scenario: Scenario, provider: HomeAssistantPlayerProvider
+) -> None:
+    """Live radio has no playback position once the entity removes both timing attributes."""
+    song = {
+        "media_content_id": "spotify:track:42",
+        "media_title": "Some Song",
+        "media_position": 150,
+        "media_position_updated_at": "2025-01-01T00:00:00+00:00",
+    }
+    provider._on_entity_state_update({"c": {BEDROOM: {"+": {"s": "playing", "a": song}}}})
+    await scenario.settle()
+    before = _player(provider, BEDROOM).state
+    assert before.current_media is not None
+    assert before.elapsed_time == before.current_media.elapsed_time == 150
+    assert before.elapsed_time_last_updated is not None
+    assert before.current_media.elapsed_time_last_updated == before.elapsed_time_last_updated
+
+    radio = {
+        "media_content_id": "radio:live",
+        "media_title": "Live Radio",
+        "media_content_type": "radio",
+    }
+    diff: dict[str, Any] = {
+        "+": {"a": radio},
+        "-": {"a": ["media_position", "media_position_updated_at"]},
+    }
+    provider._on_entity_state_update({"c": {BEDROOM: diff}})
+    await scenario.settle()
+
+    after = _player(provider, BEDROOM).state
+    assert after.current_media is not None
+    assert after.current_media.title == "Live Radio"
+    assert after.elapsed_time is None
+    assert after.elapsed_time_last_updated is None
+    assert after.current_media.elapsed_time is None
+    assert after.current_media.elapsed_time_last_updated is None
 
 
 async def test_discovery_leaves_an_attached_entity_alone(
@@ -189,6 +278,51 @@ async def test_an_entity_is_set_up_once_by_discovery_and_its_first_state_event(
     assert sorted(call.args[0].protocol_id for call in attach.await_args_list) == [BEDROOM, KITCHEN]
     hass_prov.get_states.assert_awaited_once()
     hass_prov.get_device_registry.assert_awaited_once()  # type: ignore[attr-defined]
+
+
+async def test_state_changes_during_the_setup_of_an_entity_reach_its_player(
+    scenario: Scenario,
+) -> None:
+    """A player is as its entity was last reported, also when that came in during its setup."""
+    hass_prov = _hass_prov()
+    state = hass_prov.get_states.return_value[0]  # type: ignore[attr-defined]
+    state["state"] = "unavailable"
+    state["attributes"]["supported_features"] = PLAY_MEDIA | VOLUME_SET
+
+    async with _bedroom_awaits_diagnostics(scenario, hass_prov) as provider:
+        for diff in (
+            {"+": {"s": "playing", "a": {"volume_level": 0.2, "media_position": 150}}},
+            {"+": {"s": "idle", "a": {"volume_level": 0.4}}, "-": {"a": ["media_position"]}},
+        ):
+            provider._on_entity_state_update({"c": {BEDROOM: cast("Any", diff)}})
+
+    bedroom = _player(provider, BEDROOM)
+    assert bedroom.state.available
+    assert bedroom.state.playback_state == PlaybackState.IDLE
+    assert bedroom.state.volume_level == 40
+    # the setup is over, so the next change reaches the player directly
+    provider._on_entity_state_update({"c": {BEDROOM: {"+": {"s": "unavailable"}}}})
+    await scenario.settle()
+    assert not bedroom.state.available
+
+
+async def test_an_entity_added_during_the_setup_of_another_one_gets_its_player(
+    scenario: Scenario,
+) -> None:
+    """An entity Home Assistant first reports while another one is set up gets a player too."""
+    hass_prov = _hass_prov()
+    states = hass_prov.get_states.return_value  # type: ignore[attr-defined]
+    kitchen_state = states.pop()
+    # every read is a snapshot of the states at that moment
+    hass_prov.get_states = AsyncMock(side_effect=lambda **_: list(states))  # type: ignore[method-assign]
+
+    async with _bedroom_awaits_diagnostics(scenario, hass_prov) as provider:
+        states.append(kitchen_state)
+        provider._on_entity_state_update({"a": {KITCHEN: _first_event()["a"][KITCHEN]}})
+
+    assert provider.get_protocol(KITCHEN) is not None
+    assert _player(provider, KITCHEN).state.available
+    assert hass_prov.get_states.await_count == 2
 
 
 async def test_discovery_offers_only_the_entities_without_an_attached_player(

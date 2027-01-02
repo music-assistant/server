@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
-from music_assistant_models.enums import ContentType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
-from music_assistant_models.media_items import Track
+from music_assistant_models.enums import ContentType, SpatialFormat, StreamType
+from music_assistant_models.errors import MediaNotFoundError, RetriesExhausted
+from music_assistant_models.media_items import AudioFormat, Track
 
 from music_assistant.providers.tidal.streaming import TidalStreamingManager
 
@@ -304,13 +304,32 @@ async def test_get_stream_details_with_dash_manifest(
     assert "base64" not in stream_details.path
     # Verify the route was registered
     provider_mock.mass.streams.register_dynamic_route.assert_called_once()
-    # Verify cleanup was scheduled with duration-based TTL (180s track + 300s buffer = 480s)
+    # Verify cleanup was scheduled with duration-based TTL (180s track + 660s buffer = 840s)
     provider_mock.mass.call_later.assert_called_with(
-        480,
+        840,
         streaming_manager._remove_dash_route,
         f"/tidal-dash/{manifest_hash}/*",
         task_id=f"tidal-dash-cleanup-{manifest_hash}",
     )
+
+
+async def test_dash_route_of_a_short_track_outlives_its_stream_details(
+    streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock
+) -> None:
+    """Test a short track still has its DASH route for as long as its details are reused."""
+    mock_track.duration = 170
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.return_value = {
+        "manifestMimeType": "application/dash+xml",
+        "manifest": _dash_manifest(),
+        "audioQuality": "LOSSLESS",
+    }
+    provider_mock.mass.streams.base_url = "http://localhost:8097"
+
+    stream_details = await streaming_manager.get_stream_details("123")
+
+    route_lifetime = provider_mock.mass.call_later.call_args.args[0]
+    assert route_lifetime > stream_details.expiration
 
 
 async def test_get_stream_details_with_dash_manifest_handler(
@@ -732,3 +751,200 @@ async def test_get_stream_details_playback_info_404_unresolvable(
         await streaming_manager.get_stream_details("123")
 
     assert provider_mock.api.get.call_count == 1
+
+
+def _atmos_playback_info() -> dict[str, Any]:
+    """Return what Tidal answers for an Atmos edition when immersive audio is asked for."""
+    return {
+        "trackId": 123,
+        "assetPresentation": "FULL",
+        "audioMode": "DOLBY_ATMOS",
+        "audioQuality": "LOW",
+        "manifestMimeType": "application/vnd.tidal.bts",
+        "manifest": _bts_manifest(
+            mimeType="audio/mp4",
+            codecs="eac3",
+            encryptionType="NONE",
+            urls=["https://example.com/atmos.mp4"],
+        ),
+        "albumReplayGain": 0,
+        "bitDepth": None,
+        "sampleRate": None,
+    }
+
+
+def _stereo_playback_info(track_id: int) -> dict[str, Any]:
+    """Return what Tidal answers when it streams a track in lossless stereo."""
+    return {
+        "trackId": track_id,
+        "assetPresentation": "FULL",
+        "audioMode": "STEREO",
+        "audioQuality": "HI_RES_LOSSLESS",
+        "manifestMimeType": "application/dash+xml",
+        "manifest": _dash_manifest(),
+        "trackReplayGain": -8.5,
+        "albumReplayGain": -8.0,
+        "bitDepth": 24,
+        "sampleRate": 44100,
+    }
+
+
+@pytest.mark.parametrize(
+    "gain", [{}, {"trackReplayGain": -3.0}], ids=["album gain only", "with a track gain"]
+)
+async def test_stream_of_an_atmos_edition(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    gain: dict[str, float],
+) -> None:
+    """With Dolby Atmos on, an Atmos edition streams in surround sound, without a loudness."""
+    provider_mock.dolby_atmos_enabled = True
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.return_value = _atmos_playback_info() | gain
+    provider_mock.mass.streams.audio_analysis.set_track_loudness = AsyncMock()
+
+    stream_details = await streaming_manager.get_stream_details("123")
+
+    assert provider_mock.api.get.await_count == 1
+    assert provider_mock.api.get.call_args.args == ("tracks/123/playbackinfopostpaywall",)
+    assert provider_mock.api.get.call_args.kwargs["params"]["immersiveaudio"] == "true"
+    assert stream_details.path == "https://example.com/atmos.mp4"
+    assert stream_details.audio_format == AudioFormat(
+        content_type=ContentType.EAC3, sample_rate=48000, bit_depth=16, channels=6
+    )
+    assert stream_details.audio_format.bit_rate == 768
+    assert stream_details.audio_format.spatial_format == SpatialFormat.DOLBY_ATMOS
+    assert stream_details.item_id == "123"
+    assert (stream_details.loudness, stream_details.loudness_album) == (None, None)
+    provider_mock.mass.streams.audio_analysis.set_track_loudness.assert_not_called()
+    provider_mock.play_reporting.register_stream.assert_called_once_with(
+        item_id="123", quality="LOW", asset_presentation="FULL", audio_mode="DOLBY_ATMOS"
+    )
+
+
+@pytest.mark.parametrize(
+    ("enabled", "answered_track_id"),
+    [
+        pytest.param(False, 123, id="Dolby Atmos off"),
+        pytest.param(False, 456, id="an Atmos edition with Dolby Atmos off"),
+        pytest.param(True, 123, id="Dolby Atmos on"),
+    ],
+)
+async def test_stereo_stream(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    enabled: bool,
+    answered_track_id: int,
+) -> None:
+    """
+    A stereo answer is played in lossless stereo, whatever the Dolby Atmos setting is.
+
+    The stream and its gain are of the track Tidal answered: for an Atmos edition that is its
+    stereo version, so nothing of the audio is kept under the edition's id.
+    """
+    provider_mock.dolby_atmos_enabled = enabled
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.return_value = _stereo_playback_info(answered_track_id)
+    provider_mock.mass.streams.base_url = "http://localhost:8097"
+    provider_mock.mass.streams.audio_analysis.set_track_loudness = AsyncMock()
+
+    stream_details = await streaming_manager.get_stream_details("123")
+
+    assert provider_mock.api.get.await_count == 1
+    immersive = provider_mock.api.get.call_args.kwargs["params"]["immersiveaudio"]
+    assert immersive == ("true" if enabled else "false")
+    assert stream_details.audio_format == AudioFormat(
+        content_type=ContentType.FLAC, sample_rate=44100, bit_depth=24, channels=2
+    )
+    assert stream_details.audio_format.spatial_format is None
+    assert stream_details.item_id == str(answered_track_id)
+    assert (stream_details.loudness, stream_details.loudness_album) == (-9.5, -10.0)
+    provider_mock.mass.streams.audio_analysis.set_track_loudness.assert_called_once_with(
+        item_id=str(answered_track_id),
+        provider_instance_id_or_domain="tidal_instance",
+        loudness=-9.5,
+        loudness_album=-10.0,
+    )
+    # the play is reported for the track that was asked for
+    provider_mock.play_reporting.register_stream.assert_called_once_with(
+        item_id="123",
+        quality="HI_RES_LOSSLESS",
+        asset_presentation="FULL",
+        audio_mode="STEREO",
+    )
+
+
+async def test_refused_atmos_stream_plays_in_stereo(
+    streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock
+) -> None:
+    """With Dolby Atmos on, an edition whose Atmos stream Tidal refuses plays in stereo."""
+    provider_mock.dolby_atmos_enabled = True
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.side_effect = [RetriesExhausted("API error"), _stereo_playback_info(456)]
+    provider_mock.mass.streams.base_url = "http://localhost:8097"
+    provider_mock.mass.streams.audio_analysis.set_track_loudness = AsyncMock()
+
+    stream_details = await streaming_manager.get_stream_details("123")
+
+    atmos_request, stereo_request = provider_mock.api.get.call_args_list
+    assert atmos_request.args == stereo_request.args == ("tracks/123/playbackinfopostpaywall",)
+    assert atmos_request.kwargs["params"]["immersiveaudio"] == "true"
+    assert atmos_request.kwargs["retry_api_error"] is False
+    # the stereo request is retried as any other
+    assert stereo_request.kwargs == {
+        "params": atmos_request.kwargs["params"] | {"immersiveaudio": "false"}
+    }
+    assert stream_details.audio_format == AudioFormat(
+        content_type=ContentType.FLAC, sample_rate=44100, bit_depth=24, channels=2
+    )
+    assert stream_details.item_id == "456"
+    assert (stream_details.loudness, stream_details.loudness_album) == (-9.5, -10.0)
+    set_track_loudness = provider_mock.mass.streams.audio_analysis.set_track_loudness
+    assert set_track_loudness.call_args.kwargs["item_id"] == "456"
+
+
+async def test_atmos_edition_played_in_stereo_and_then_in_atmos(
+    streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock
+) -> None:
+    """Playing an Atmos edition in stereo leaves nothing under the id its Atmos stream uses."""
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.mass.streams.base_url = "http://localhost:8097"
+    set_track_loudness = AsyncMock()
+    provider_mock.mass.streams.audio_analysis.set_track_loudness = set_track_loudness
+
+    provider_mock.api.get.return_value = _stereo_playback_info(456)
+    stereo = await streaming_manager.get_stream_details("123")
+    provider_mock.dolby_atmos_enabled = True
+    provider_mock.api.get.return_value = _atmos_playback_info()
+    atmos = await streaming_manager.get_stream_details("123")
+
+    # what the server measures or keeps of a stream goes under the item id of its details
+    assert (stereo.item_id, atmos.item_id) == ("456", "123")
+    assert [call.kwargs["item_id"] for call in set_track_loudness.call_args_list] == ["456"]
+    assert (atmos.loudness, atmos.loudness_album) == (None, None)
+    registered = provider_mock.play_reporting.register_stream.call_args_list
+    assert [(call.kwargs["item_id"], call.kwargs["audio_mode"]) for call in registered] == [
+        ("123", "STEREO"),
+        ("123", "DOLBY_ATMOS"),
+    ]
+
+
+@pytest.mark.parametrize(("enabled", "requests"), [(False, 1), (True, 2)], ids=["off", "on"])
+async def test_stream_request_that_keeps_failing(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    enabled: bool,
+    requests: int,
+) -> None:
+    """A stream request that fails raises, with Dolby Atmos on after the stereo request failed."""
+    provider_mock.dolby_atmos_enabled = enabled
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.side_effect = RetriesExhausted("API error")
+
+    with pytest.raises(RetriesExhausted):
+        await streaming_manager.get_stream_details("123")
+
+    assert provider_mock.api.get.await_count == requests

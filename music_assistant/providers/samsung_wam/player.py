@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
-from music_assistant.constants import CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN
+from music_assistant.constants import IcyMetadata, PlaybackMethod
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlaybackQuirk, PlayerProtocol
 
 from .consts import (
     MANUFACTURER_NAME,
@@ -25,7 +25,6 @@ from .features.state_sync.handler import StateSyncHandler
 from .features.volume.handler import VolumeHandler
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
     from pywam.speaker import Speaker
 
     from music_assistant.models.player import Player
@@ -99,19 +98,19 @@ class WamPlayer(PlayerProtocol):
         return True
 
     @property
-    def requires_content_length(self) -> bool:
-        """Return if the speaker needs a Content-Length on a stream that has no length."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the speaker in how it wants its audio delivered."""
+        return {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: a track played on its own gets its exact length as a file."""
-        return True
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: the speaker does not support it."""
+        return None
 
     @property
-    def requires_complete_files(self) -> bool:
-        """Return True: the speaker drops the audio it holds when a body ends short."""
-        return True
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: it does not stop at a track end."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def ip_address(self) -> str:
@@ -139,14 +138,6 @@ class WamPlayer(PlayerProtocol):
         return self.display_name or self.ip_address
 
     # --- Configuration ---
-
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """
-        Return player-specific configuration entries.
-
-        :return: A list of ConfigEntry objects.
-        """
-        return [CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN]
 
     async def on_config_updated(self) -> None:
         """Handle player config updates."""
@@ -237,7 +228,11 @@ class WamPlayer(PlayerProtocol):
             await self.volume.set_volume(prev_volume)
 
         if prev_state == PlaybackState.PLAYING and self.player is not None:
-            await self.mass.player_queues.resume(self.player.player_id)
+            # resumed by the server itself, so it takes no other player's stream
+            with self.mass.players.without_member_power_on():
+                await self.mass.player_queues.resume(
+                    self.mass.player_queues.queue_id_for(self.player.player_id)
+                )
 
     async def select_source(self, source: str) -> None:
         """

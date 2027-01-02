@@ -237,9 +237,10 @@ async def _register_with_settings(scenario: Scenario, protocol: FakeProtocol) ->
     """
     await scenario.register(protocol)
     player_id = scenario.single_player(protocol).player_id
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     scenario.mass.config.set(f"{CONF_PLAYER_DSP}/{player_id}", {"enabled": True})
     scenario.mass.config.set(
-        f"{CONF_PLAYER_QUEUES}/{player_id}", {"queue_id": player_id, "values": {}}
+        f"{CONF_PLAYER_QUEUES}/{queue_id}", {"queue_id": queue_id, "values": {}}
     )
     assert scenario.queue(player_id) is not None
     return player_id
@@ -366,6 +367,9 @@ def _assert_removed(scenario: Scenario, player_id: str, protocol: FakeProtocol) 
     assert scenario.mass.players.get_protocol(protocol.protocol_id) is None
     assert protocol.player is None
     assert scenario.queue(player_id) is None
-    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES):
+    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP):
         assert scenario.mass.config.get(f"{tree}/{player_id}") is None
+    # the queue of a removed player keeps its id until the server stops
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is None
     assert scenario.mass.config.get(f"{CONF_PLAYER_PROTOCOLS}/{protocol.protocol_id}") is None

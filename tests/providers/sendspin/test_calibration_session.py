@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,12 +21,14 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.player import OutputProtocol
 
+from music_assistant.controllers.players.power import PowerMixin
 from music_assistant.providers.sendspin.calibration_session import (
     CalibrationSession,
     CalibrationSessionState,
     is_eligible,
     resolve_sendspin_protocol,
 )
+from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 from tests.providers.sendspin.calibration_harness import (
     make_calibration_track,
     stub_live_sources,
@@ -231,7 +234,7 @@ async def test_a_volume_silenced_player_stays_tracked_when_its_state_lags() -> N
 
     await session.solo("a")
     await session.solo("b")
-    mass.players.cmd_volume_set.reset_mock()
+    mass.players.set_volume_instantly.reset_mock()
     await session.solo("a")
 
     assert ("b", 0) in _volume_calls(mass)
@@ -428,6 +431,31 @@ async def test_stop_restarts_a_group_that_cannot_take_members_back() -> None:
 
     mass.players.cmd_set_members.assert_not_awaited()
     mass.players.cmd_play.assert_awaited_once_with("group")
+
+
+@pytest.mark.parametrize("resumed", ["group", "player"])
+async def test_the_restore_resumes_as_playback_the_server_continues(resumed: str) -> None:
+    """The resume stops no other player to take over the stream of a one-stream account."""
+    if resumed == "group":
+        mass = _make_mass(
+            _make_player("a", active_group="group", playback_state=PlaybackState.PLAYING),
+            _make_player("group", supported_features=set(), type=PlayerType.GROUP),
+        )
+        resume = mass.players.cmd_play
+    else:
+        mass = _make_mass(
+            _make_player("a", playback_state=PlaybackState.PLAYING, active_source="a_queue")
+        )
+        resume = mass.players.cmd_resume
+    mass.players.without_member_power_on = partial(PowerMixin.without_member_power_on, mass.players)
+    mass.players.continues_playback = partial(PowerMixin.continues_playback, mass.players)
+    continued: list[bool] = []
+    resume.side_effect = lambda *_args: continued.append(mass.players.continues_playback())
+    session = await _start(mass, ["a"], force=True)
+
+    await session.stop()
+
+    assert continued == [True]
 
 
 async def test_stop_powers_a_player_back_off() -> None:
@@ -725,18 +753,19 @@ async def test_a_member_is_measured_over_the_carrier_it_started_on() -> None:
 
 async def test_a_member_that_vanished_gets_its_delay_back_in_what_is_stored_of_it() -> None:
     """
-    A speaker that went away mid-session does not come back measuring from zero.
+    A speaker that went away mid-session gets its delay in what is stored of it.
 
-    The zero is persisted in its config, so it would stay advanced by nothing until
-    something set it again - and the user has no reason to suspect it. Its client is
-    not there to take the delay, so it goes into what is stored of the speaker.
+    Its client is not there to take the delay, so it goes into what is stored of the
+    speaker, which a bridge is given when it registers again. A Sendspin client of its
+    own comes back with the delay it kept, so the delay is named for the user.
     """
+    logger = MagicMock()
     mass = _make_mass(
         _make_player("a"),
         _make_player("b"),
         static_delays_ms={"a": 250, "b": 20},
     )
-    session = await _start(mass, ["a", "b"])
+    session = await _start(mass, ["a", "b"], logger=logger)
     _vanish(mass, "a")
     _sendspin(mass).away.add("a")
 
@@ -744,6 +773,27 @@ async def test_a_member_that_vanished_gets_its_delay_back_in_what_is_stored_of_i
 
     assert _static_delays(mass) == {"a": 250, "b": 20}
     _sendspin(mass).store_player_static_delay.assert_called_once_with("a", 250, carrier_id=None)
+    delay_warnings = [
+        call.args[1:] for call in logger.warning.call_args_list if "static delay" in call.args[0]
+    ]
+    assert delay_warnings == [("a", 250)], logger.warning.call_args_list
+
+
+async def test_a_vanished_bridge_gets_its_delay_without_a_warning() -> None:
+    """A bridge is given what is stored of it when it registers again, so nothing is named."""
+    logger = MagicMock()
+    mass = _make_mass(_make_speaker("a", client_id="a_client"), static_delays_ms={"a_client": 250})
+    _sendspin(mass).get_player_static_delay_carrier.return_value = "a_airplay"
+    session = await _start(mass, ["a"], logger=logger)
+    _vanish(mass, "a")
+    _sendspin(mass).away.add("a_client")
+
+    await session.stop()
+
+    _sendspin(mass).store_player_static_delay.assert_called_once_with(
+        "a_client", 250, carrier_id="a_airplay"
+    )
+    assert not any("static delay" in call.args[0] for call in logger.warning.call_args_list)
 
 
 async def test_a_delay_that_could_not_go_back_at_all_is_named() -> None:
@@ -945,7 +995,7 @@ async def test_a_volume_silenced_member_whose_client_disconnected_is_named() -> 
     )
     session = await _start(mass, ["a", "b"], logger=logger)
     _sendspin(mass).disconnected.add("a")
-    mass.players.cmd_volume_set.reset_mock()
+    mass.players.set_volume_instantly.reset_mock()
 
     await session.stop()
 
@@ -1185,7 +1235,7 @@ async def test_start_rejects_a_duplicated_target() -> None:
     ("overrides", "expected"),
     [
         ({}, True),
-        ({"type": PlayerType.STEREO_PAIR}, True),
+        ({"type": PlayerType.MULTI_CHANNEL}, True),
         ({"domain": "sonos"}, False),
         ({"available": False}, False),
         ({"type": PlayerType.GROUP}, False),
@@ -1217,6 +1267,23 @@ async def test_a_physical_speaker_is_eligible_and_resolves_to_its_sendspin_clien
     resolved = resolve_sendspin_protocol(speaker)
     assert resolved is not None
     assert resolved.protocol_id == "ss_client"
+
+
+async def test_a_set_the_device_keeps_in_sync_is_eligible() -> None:
+    """A stereo pair or home theater set of the device plays through one Sendspin output."""
+    home_theater = _make_speaker("home_theater", type=PlayerType.MULTI_CHANNEL)
+
+    assert is_eligible(_make_mass(home_theater), home_theater) is True
+
+
+async def test_a_set_built_from_sendspin_speakers_is_not_eligible() -> None:
+    """Each speaker of such a set has an output delay of its own, so one delay does not fit it."""
+    built_set = _make_player("built_set", type=PlayerType.MULTI_CHANNEL)
+    protocol = MagicMock(spec=SendspinMultiChannelPlayer)
+    protocol.protocol_id = "built_set"
+    built_set.get_output_protocol = MagicMock(return_value=protocol)
+
+    assert is_eligible(_make_mass(built_set), built_set) is False
 
 
 async def test_a_web_player_resolves_to_itself() -> None:
@@ -1550,7 +1617,7 @@ def _make_mass(
     mass.players.get_player = MagicMock(side_effect=lambda player_id, *_: registry.get(player_id))
     mass.players.all_players = MagicMock(return_value=list(players))
     mass.players.cmd_volume_mute = AsyncMock(side_effect=_mute)
-    mass.players.cmd_volume_set = AsyncMock(side_effect=_set_volume)
+    mass.players.set_volume_instantly = AsyncMock(side_effect=_set_volume)
     mass.players.cmd_set_members = AsyncMock()
     mass.players.cmd_power = AsyncMock()
     mass.players.cmd_play = AsyncMock()
@@ -1634,8 +1701,10 @@ def _mute_calls(mass: MagicMock) -> list[tuple[str, bool]]:
 
 
 def _volume_calls(mass: MagicMock) -> list[tuple[str, int]]:
-    """Return every (player_id, volume_level) pair passed to cmd_volume_set."""
-    return [(call.args[0], call.args[1]) for call in mass.players.cmd_volume_set.await_args_list]
+    """Return every (player_id, volume_level) pair passed to set_volume_instantly."""
+    return [
+        (call.args[0], call.args[1]) for call in mass.players.set_volume_instantly.await_args_list
+    ]
 
 
 def _mute_command_targets(mass: MagicMock) -> set[str]:

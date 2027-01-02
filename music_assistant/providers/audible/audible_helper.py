@@ -14,7 +14,7 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from os import PathLike
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import parse_qs, urlparse
 
 import audible
@@ -40,6 +40,7 @@ from music_assistant_models.media_items import (
     AudioFormat,
     ItemMapping,
     MediaItemChapter,
+    MediaItemCollection,
     MediaItemImage,
     Podcast,
     PodcastEpisode,
@@ -49,8 +50,12 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
-from music_assistant.controllers.tasks.context import report_current_task_failure
-from music_assistant.helpers.datetime import from_iso_string, from_utc_timestamp, utc
+from music_assistant.helpers.datetime import (
+    from_iso_string,
+    from_utc_timestamp,
+    utc,
+    utc_timestamp,
+)
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
@@ -61,7 +66,6 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.mass import MusicAssistant
 
-PROGRESS_BATCH_SIZE = 25
 CACHE_DOMAIN = "audible"
 CACHE_CATEGORY_API = 0
 CACHE_CATEGORY_AUDIOBOOK = 1
@@ -82,7 +86,23 @@ SHOW_CONTENT_TYPE = "Show"
 API_RATE_LIMIT = 4
 API_RATE_PERIOD = 1
 
+# Audible is reported to refuse a position request for more books
+LAST_POSITIONS_BATCH_SIZE = 25
+# kept for good: there is no known way to clear the finished state of a book on Audible
+PROGRESS_RESET_EXPIRATION = 10 * 365 * 24 * 60 * 60
+# the running time of a book is only known in minutes
+END_MARGIN_SECONDS = 60
+# a finished book stopped before this share of its running time is being listened to again
+FINISHED_MIN_SHARE = 0.95
+
 _AUTH_CACHE: dict[str, audible.Authenticator] = {}
+
+
+class LastPosition(NamedTuple):
+    """Last heard position of an audiobook on Audible."""
+
+    position_ms: int
+    timestamp: datetime | None
 
 
 async def refresh_access_token_compat(
@@ -238,13 +258,44 @@ class AudibleHelper:
             "product_desc",
             "product_details",
             "product_extended_attrs",
+            "series",
+            "is_finished",
+            "percent_complete",
         ]
-
+        resets = await self._get_progress_resets()
+        # a book Music Assistant holds progress for may have been reset in the Audible app
+        known_asins = set(resets) | {
+            item_id
+            for media_type, item_id in await self.mass.music.get_playlog_provider_item_ids(
+                self.provider_instance
+            )
+            if media_type == MediaType.AUDIOBOOK
+        }
+        heard_books: list[Audiobook] = []
+        finished_asins: set[str] = set()
         async for item in self._fetch_library_items(
             ",".join(response_groups), AUDIOBOOK_CONTENT_TYPES
         ):
-            if album := await self._process_audiobook_item(item):
-                yield album
+            if not (book := await self._process_audiobook_item(item)):
+                continue
+            if item.get("is_finished"):
+                finished_asins.add(book.item_id)
+            elif not item.get("percent_complete") and book.item_id not in known_asins:
+                yield book
+                continue
+            heard_books.append(book)
+
+        positions = await self._fetch_last_positions([book.item_id for book in heard_books], resets)
+        for book in heard_books:
+            if last_position := positions.get(book.item_id):
+                self._set_progress(
+                    book,
+                    last_position,
+                    finished=book.item_id in finished_asins,
+                    # only progress that Music Assistant knows can be a second listen
+                    may_be_relisten=book.item_id in known_asins,
+                )
+            yield book
 
     async def get_audiobook(self, asin: str, use_cache: bool = True) -> Audiobook:
         """
@@ -269,7 +320,7 @@ class AudibleHelper:
             f"library/{asin}",
             response_groups="""
                 contributors, media, price, product_attrs, product_desc, product_details,
-                product_extended_attrs,is_finished
+                product_extended_attrs,is_finished,series
                 """,
         )
 
@@ -410,11 +461,11 @@ class AudibleHelper:
         Report last position to Audible.
 
         :param asin: The content ID (audiobook or podcast episode).
-        :param pos: Position in seconds.
+        :param pos: Position in seconds, 0 to start over.
         :param media_type: The type of media (audiobook or podcast episode).
         :param lookup_acr: Whether to request a license to obtain an uncached content reference.
         """
-        if not asin or asin == "error" or pos <= 0:
+        if not asin or asin == "error" or pos < 0:
             return
 
         try:
@@ -471,47 +522,20 @@ class AudibleHelper:
         position_ms, timestamp = result
         return False, position_ms, timestamp
 
-    @with_request_priority(RequestPriority.LOW)
-    async def get_library_last_positions(
-        self, asins: Sequence[str]
-    ) -> dict[str, tuple[int, datetime]]:
-        """Fetch dated listening positions for the given library ASINs."""
-        resets = await self.mass.cache.get_all(
-            provider=self.provider_instance, category=CACHE_CATEGORY_PROGRESS_RESET
+    async def remember_progress_reset(self, asin: str) -> None:
+        """
+        Ignore everything Audible recorded for an audiobook up to now.
+
+        :param asin: The audiobook ASIN that was marked as unplayed.
+        """
+        await self.mass.cache.set(
+            key=asin,
+            data=utc_timestamp(),
+            provider=self.provider_instance,
+            category=CACHE_CATEGORY_PROGRESS_RESET,
+            expiration=PROGRESS_RESET_EXPIRATION,
+            persistent=True,
         )
-        positions: dict[str, tuple[int, datetime]] = {}
-        for batch_index, batch in enumerate(batched(asins, PROGRESS_BATCH_SIZE, strict=False)):
-            try:
-                response = await self._request(
-                    "get", "annotations/lastpositions", asins=",".join(batch)
-                )
-            except (
-                audible.exceptions.RequestError,
-                RateLimited,
-                RetriesExhausted,
-                TimeoutError,
-                ConnectionError,
-            ) as err:
-                if batch_index == 0:
-                    raise
-                report_current_task_failure(
-                    f"Audible listening progress import incomplete: {type(err).__name__}"
-                )
-                break
-            for annotation in self._last_position_annotations(response):
-                if (
-                    not isinstance(annotation, dict)
-                    or (asin := annotation.get("asin")) not in batch
-                ):
-                    continue
-                if (position := self._parse_last_position(annotation)) is None:
-                    continue
-                position_ms, timestamp = position
-                if timestamp is None or timestamp.timestamp() <= resets.get(asin, 0):
-                    continue
-                if asin not in positions or timestamp > positions[asin][1]:
-                    positions[asin] = position_ms, timestamp
-        return positions
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Fetch podcasts from the user's library with pagination."""
@@ -843,6 +867,7 @@ class AudibleHelper:
 
             items_processed_this_page = 0
             for item in items:
+                await asyncio.sleep(0)
                 # Filter by content type if specified
                 if content_types and item.get("content_delivery_type") not in content_types:
                     continue
@@ -881,7 +906,10 @@ class AudibleHelper:
 
         try:
             if cached_book is not None:
-                return self._parse_audiobook(cached_book)
+                # the listing holds the current series, the cached details may predate them
+                return self._parse_audiobook(
+                    {**cached_book, "series": audiobook_data.get("series")}
+                )
             return self._parse_audiobook(audiobook_data)
         except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
             self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
@@ -894,8 +922,9 @@ class AudibleHelper:
         This makes additional API calls and should only be used for full audiobook details,
         not during library sync.
         """
-        # Fetch chapters
-        chapters_data = await self._fetch_chapters(asin=asin)
+        chapters_data, position = await asyncio.gather(
+            self._fetch_chapters(asin=asin), self.get_last_position(asin=asin)
+        )
         if chapters_data:
             chapters: list[MediaItemChapter] = [
                 self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
@@ -911,8 +940,7 @@ class AudibleHelper:
                     "Error calculating duration from chapters for %s: %s", asin, exc
                 )
 
-        # Fetch resume position
-        book.resume_position_ms = await self.get_last_position(asin=asin)
+        book.resume_position_ms = position
 
     async def _fetch_chapters(self, asin: str) -> list[dict[str, Any]]:
         """Fetch chapter data for an audiobook."""
@@ -992,7 +1020,7 @@ class AudibleHelper:
         return annotations if isinstance(annotations, list) else []
 
     @classmethod
-    def _parse_last_position(cls, annotation: dict[str, Any]) -> tuple[int, datetime | None] | None:
+    def _parse_last_position(cls, annotation: dict[str, Any]) -> LastPosition | None:
         last_position = annotation.get("last_position_heard")
         if not isinstance(last_position, dict):
             return None
@@ -1008,29 +1036,94 @@ class AudibleHelper:
         for field in ("last_updated", "reported_time", "last_updated_time", "timestamp"):
             for source in (last_position, annotation):
                 if (timestamp := cls._parse_audible_timestamp(source.get(field))) is not None:
-                    return position_ms, timestamp
-        return position_ms, None
+                    return LastPosition(position_ms, timestamp)
+        return LastPosition(position_ms, None)
 
-    async def _fetch_last_position(self, asin: str) -> tuple[int, datetime | None] | None:
-        """Fetch the last-heard position for a single ASIN from Audible."""
+    async def _fetch_last_position(self, asin: str) -> LastPosition | None:
+        """
+        Fetch the last-heard position for a single ASIN from Audible.
+
+        :param asin: The audiobook ASIN to query.
+        """
         response = await self._call_api("annotations/lastpositions", asins=asin)
-        annotations = self._last_position_annotations(response)
-        for annotation in annotations:
-            if isinstance(annotation, dict) and (
-                annotation.get("asin") == asin
-                or (len(annotations) == 1 and not annotation.get("asin"))
+        return self._parse_last_positions(response, await self._get_progress_resets()).get(asin)
+
+    @with_request_priority(RequestPriority.LOW)
+    async def _fetch_last_positions(
+        self, asins: Sequence[str], resets: dict[str, float]
+    ) -> dict[str, LastPosition]:
+        """
+        Fetch the last-heard positions of many audiobooks, without those Audible did not answer.
+
+        :param asins: The audiobook ASINs to query.
+        :param resets: When each audiobook was marked as unplayed in Music Assistant.
+        """
+        positions: dict[str, LastPosition] = {}
+        for batch in batched(asins, LAST_POSITIONS_BATCH_SIZE, strict=False):
+            try:
+                response = await self._request(
+                    "get", "annotations/lastpositions", asins=",".join(batch)
+                )
+            except (audible.exceptions.RequestError, RetriesExhausted, RateLimited) as exc:
+                # the next sync asks again, more requests now would likely fail too
+                self.logger.warning("Could not fetch all Audible listening positions: %s", exc)
+                break
+            positions |= self._parse_last_positions(response, resets)
+        return positions
+
+    async def _get_progress_resets(self) -> dict[str, float]:
+        """Return when each audiobook was marked as unplayed in Music Assistant."""
+        return await self.mass.cache.get_all(
+            provider=self.provider_instance, category=CACHE_CATEGORY_PROGRESS_RESET
+        )
+
+    def _parse_last_positions(
+        self, response: Any, resets: dict[str, float]
+    ) -> dict[str, LastPosition]:
+        """
+        Parse the last-heard positions per ASIN, without those from before a reset.
+
+        :param response: The lastpositions response of the Audible API.
+        :param resets: When each audiobook was marked as unplayed in Music Assistant.
+        """
+        positions: dict[str, LastPosition] = {}
+        for annotation in self._last_position_annotations(response):
+            if not isinstance(annotation, dict) or not (asin := annotation.get("asin")):
+                continue
+            if (position := self._parse_last_position(annotation)) is None:
+                continue
+            if (reset := resets.get(asin)) and (
+                not position.position_ms
+                or position.timestamp is None
+                or position.timestamp.timestamp() <= reset
             ):
-                position = self._parse_last_position(annotation)
-                if position and position[0]:
-                    reset = await self.mass.cache.get(
-                        key=asin,
-                        provider=self.provider_instance,
-                        category=CACHE_CATEGORY_PROGRESS_RESET,
-                    )
-                    if reset and (position[1] is None or position[1].timestamp() <= reset):
-                        return None
-                return position
-        return None
+                continue
+            positions[asin] = position
+        return positions
+
+    @staticmethod
+    def _set_progress(
+        book: Audiobook, last_position: LastPosition, *, finished: bool, may_be_relisten: bool
+    ) -> None:
+        """
+        Set the played state or resume position of an audiobook.
+
+        :param book: The audiobook to update.
+        :param last_position: The last heard position on Audible.
+        :param finished: Whether Audible lists the audiobook as finished.
+        :param may_be_relisten: Whether a finished audiobook may be in progress again.
+        """
+        position = last_position.position_ms / 1000
+        if finished:
+            # Audible may keep the finished state during a second listen
+            finished = not (may_be_relisten and 0 < position < book.duration * FINISHED_MIN_SHARE)
+        else:
+            finished = 0 < book.duration - END_MARGIN_SECONDS <= position
+        if finished:
+            book.fully_played = True
+        elif position or last_position.timestamp:
+            book.resume_position_ms = last_position.position_ms
+        book.resume_position_timestamp = last_position.timestamp
 
     async def _call_api(self, path: str, **kwargs: Any) -> Any:
         response = None
@@ -1156,10 +1249,17 @@ class AudibleHelper:
 
         # Set metadata
         book.metadata.copyright = audiobook_data.get("copyright")
-        book.metadata.description = _html_to_txt(
-            str(audiobook_data.get("extended_product_description", ""))
-        )
+        for field in ("extended_product_description", "publisher_summary", "merchandising_summary"):
+            raw = audiobook_data.get(field)
+            if isinstance(raw, str) and (description := _html_to_txt(raw).strip()):
+                book.metadata.description = description
+                break
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
+        # a book without a series has no series key, one without a volume number an empty sequence
+        book.metadata.collections = UniqueList(
+            MediaItemCollection(title=series["title"], sequence=series.get("sequence") or None)
+            for series in audiobook_data.get("series") or []
+        )
         if release_date := audiobook_data.get("release_date"):
             with suppress(ValueError):
                 parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)

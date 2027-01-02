@@ -29,6 +29,7 @@ from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
     EventType,
+    ExternalID,
     ImageType,
     MediaType,
     PlaybackState,
@@ -40,6 +41,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    ProviderUnavailableError,
     SetupFailedError,
 )
 from music_assistant_models.media_items import (
@@ -82,8 +84,8 @@ from music_assistant.controllers.tasks.context import report_current_task_failur
 from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.tags import async_parse_tags, clean_mbid
-from music_assistant.helpers.util import parse_title_and_version
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.helpers.util import collect_cooperatively, parse_title_and_version
+from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 from music_assistant.providers.plex.constants import (
     AUTH_TOKEN_UNAUTH,
@@ -101,6 +103,7 @@ from music_assistant.providers.plex.constants import (
     CONF_PLEX_FAVORITE_THRESHOLD,
     CONF_PLEX_LIKE_RATING,
     CONF_PLEX_UNLIKE_RATING,
+    CONF_SERVER_ID,
     CONF_STREAM_QUALITY,
     CONF_SYNC_ON_LIBRARY_CHANGE,
     ERR_ARTIST_INVALID_ID,
@@ -110,6 +113,7 @@ from music_assistant.providers.plex.constants import (
     ERR_ITEM_NOT_FOUND,
     ERR_NO_ARTIST_FOR_TRACK,
     ERR_SERVER_ACCESS_DENIED,
+    ERR_SERVER_CONNECTION_LOST,
     ERR_TRACK_NOT_FOUND,
     FAKE_ARTIST_PREFIX,
     MAX_TOP_TRACKS,
@@ -135,10 +139,13 @@ from music_assistant.providers.plex.helpers import (
     SUPPORTED_FEATURES,
     PlexServerAccessError,
     configure_plex_identity,
+    connect_account_server,
+    disable_plexapi_auto_reload,
     extract_library_name,
     get_explicit,
     get_favorite_from_rating,
     get_musicbrainz_id,
+    get_rating,
     get_thumbnail_images,
     is_library_scan_finished,
     parse_plex_lyrics_payload,
@@ -195,6 +202,7 @@ async def setup(
         raise LoginFailed(ERR_INVALID_CREDENTIALS)
 
     configure_plex_identity(mass.server_id)
+    disable_plexapi_auto_reload()
     return PlexProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
@@ -220,6 +228,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     _recheck_after_sync: bool = False
     _refresh_recommendations_after_sync: bool = False
     _verify_ssl: bool = True
+    _server_lost: bool = False
 
     def __init__(
         self,
@@ -364,15 +373,26 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         logging.getLogger("plexapi").setLevel(self.logger.level + 10)
 
         library_name = extract_library_name(str(self.get_setup_value(CONF_LIBRARY_ID)))
-        # an http local server has nothing to verify
+        server_id = self.get_setup_value(CONF_SERVER_ID)
+        # an http local server has nothing to verify, and the https addresses plex.tv lists
+        # for a server have a valid certificate
         self._verify_ssl = (
             bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
-            if self.get_setup_value(CONF_LOCAL_SERVER_SSL)
+            if self.get_setup_value(CONF_LOCAL_SERVER_SSL) and not server_id
             else True
         )
 
         def connect() -> PlexServer:
             try:
+                if server_id:
+                    plex_server = connect_account_server(
+                        str(self.get_setup_value(CONF_AUTH_TOKEN)),
+                        str(server_id),
+                        myplex_account=self._myplex_account,
+                        logger=self.logger,
+                    )
+                    self._baseurl = plex_server._baseurl
+                    return plex_server
                 session = requests.Session()
                 session.verify = (
                     bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
@@ -472,6 +492,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         Setting this to False will query all instances of this provider for search and lookups.
         """
         return False
+
+    @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return True
 
     @property
     def supported_features(self) -> set[ProviderFeature]:
@@ -600,6 +625,8 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         """Retrieve library tracks from Plex Music."""
         page_size = 500
         offset = 0
+        # browsing lists the library as well, but only a sync writes to it
+        syncing = SYNC_RUN_STATE.get() is not None
         while True:
             # maxresults caps a single page; without it container_size is only the HTTP
             # batch size and plexapi keeps fetching until the end of the library, so every
@@ -616,10 +643,15 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             )
             if not batch:
                 break
+            synced_tracks: list[Track] = []
             async for plex_track in self._load_full_metadata(batch):
                 parsed = await self._parse_or_skip(self._parse_track, plex_track, MediaType.TRACK)
                 if parsed is not None:
+                    if syncing:
+                        synced_tracks.append(parsed)
                     yield parsed
+            if synced_tracks:
+                await self.mass.music.tracks.correct_recording_ids(synced_tracks)
             offset += page_size
 
     async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
@@ -632,7 +664,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             len(albums_obj),
             self._plex_library.title,
         )
-        for album in albums_obj:
+        async for album in self._load_full_metadata(albums_obj):
             parsed = await self._parse_or_skip(
                 self._parse_audiobook, album, MediaType.AUDIOBOOK, AUDIOBOOK_PREFIX
             )
@@ -661,7 +693,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         if self._get_library_type() != LIBRARY_TYPE_PODCASTS:
             return
         albums_obj = await self._run_async(self._plex_library.albums)
-        for album in albums_obj:
+        async for album in self._load_full_metadata(albums_obj):
             parsed = await self._parse_or_skip(
                 self._parse_podcast, album, MediaType.PODCAST, PODCAST_PREFIX
             )
@@ -748,7 +780,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             fully_played = bool(getattr(plex_track, "viewCount", 0) > 0)
             timestamp = getattr(plex_track, "lastViewedAt", None)
             if timestamp is not None and timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=UTC)
+                timestamp = timestamp.astimezone(UTC)
             resume_position_ms = getattr(plex_track, "viewOffset", 0) or 0
             return fully_played, resume_position_ms, timestamp
         else:
@@ -764,18 +796,21 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         try:
             await self._run_async(plex_album.reload)
-        except plexapi.exceptions.PlexApiException, requests.exceptions.RequestException:
+        except (
+            plexapi.exceptions.PlexApiException,
+            requests.exceptions.RequestException,
+            ProviderUnavailableError,
+        ):
             self.logger.warning(
                 "Failed to reload metadata for position check (%s), using cached metadata",
                 item_id,
             )
 
-        fully_played = bool(getattr(plex_album, "viewCount", 0) > 0)
         timestamp = getattr(plex_album, "lastViewedAt", None)
         if timestamp is not None and timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=UTC)
+            timestamp = timestamp.astimezone(UTC)
 
-        resume_position_ms = await self._calc_resume_position_ms(plex_album, fully_played)
+        fully_played, resume_position_ms = await self._get_album_progress(plex_album, media_type)
         return fully_played, resume_position_ms, timestamp
 
     async def on_playback_progress(
@@ -804,11 +839,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         is_playing: bool = False,
     ) -> None:
         """
-        Handle callback when an audiobook or podcast has been played.
+        Handle callback when an audiobook or podcast episode has been played.
 
         Syncs progress back to the Plex server using the timeline/progress API.
 
-        :param media_type: The media type (AUDIOBOOK or PODCAST).
+        :param media_type: The media type (AUDIOBOOK or PODCAST_EPISODE).
         :param prov_item_id: The provider-specific item id.
         :param fully_played: True when the item has been played to the end.
         :param position: Last known position in seconds.
@@ -816,25 +851,21 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         :param is_playing: True when currently playing.
         """
         library_type = self._get_library_type()
+        # an audiobook is an album in Plex, an episode is a track
+        plex_type: type[PlexAlbum | PlexTrack] = PlexAlbum
         if media_type == MediaType.AUDIOBOOK and library_type == LIBRARY_TYPE_AUDIOBOOKS:
-            album_key = prov_item_id.removeprefix(AUDIOBOOK_PREFIX)
-        elif media_type == MediaType.PODCAST and library_type == LIBRARY_TYPE_PODCASTS:
-            album_key = prov_item_id.removeprefix(PODCAST_PREFIX)
+            plex_key = prov_item_id.removeprefix(AUDIOBOOK_PREFIX)
         elif media_type == MediaType.PODCAST_EPISODE and library_type == LIBRARY_TYPE_PODCASTS:
-            episode_key = prov_item_id.removeprefix(PODCAST_EPISODE_PREFIX)
-            plex_track = cast(
-                "PlexTrack",
-                await self._run_async(self._plex_library.fetchItem, episode_key, PlexTrack),
-            )
-            album_key = str(plex_track.parentKey)
+            plex_key = prov_item_id.removeprefix(PODCAST_EPISODE_PREFIX)
+            plex_type = PlexTrack
         else:
+            # a podcast is reported as played when it starts, only its episodes tell the progress
             return
 
         try:
-            plex_album = cast(
-                "PlexAlbum",
-                await self._run_async(self._plex_library.fetchItem, album_key, PlexAlbum),
-            )
+            plex_item = await self._run_async(self._plex_library.fetchItem, plex_key, plex_type)
+        except ProviderUnavailableError:
+            raise
         except plexapi.exceptions.NotFound:
             self.logger.warning(
                 "Failed to fetch %s %s for played sync", media_type.value, prov_item_id
@@ -850,19 +881,23 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             return
 
         if fully_played:
-            await self._run_async(plex_album.markPlayed)
+            await self._run_async(plex_item.markPlayed)
             self.logger.debug("Marked %s %s as played in Plex", media_type.value, prov_item_id)
             return
 
         if position <= 0:
-            await self._run_async(plex_album.markUnplayed)
+            await self._run_async(plex_item.markUnplayed)
             self.logger.debug("Marked %s %s as unplayed in Plex", media_type.value, prov_item_id)
             return
 
         try:
-            target_track, target_offset_ms = await self._find_track_for_position(
-                plex_album, position
-            )
+            target_track: PlexTrack | None
+            if media_type == MediaType.PODCAST_EPISODE:
+                target_track, target_offset_ms = plex_item, position * 1000
+            else:
+                target_track, target_offset_ms = await self._find_track_for_position(
+                    plex_item, position
+                )
             if target_track is None:
                 return
 
@@ -901,7 +936,8 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         """Get album tracks for given album id."""
         plex_album: PlexAlbum = await self._get_data(prov_album_id, PlexAlbum)
         tracks = []
-        for plex_track in await self._run_async(plex_album.tracks):
+        plex_tracks = await self._run_async(plex_album.tracks)
+        async for plex_track in self._load_full_metadata(plex_tracks):
             if (
                 track := await self._parse_or_skip(self._parse_track, plex_track, MediaType.TRACK)
             ) is not None:
@@ -977,7 +1013,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             if not (collection_items := await self._run_async(plex_collection.items)):
                 return result
             # Collections can contain tracks, albums, or artists - we only want tracks
-            for item in collection_items:
+            async for item in self._load_full_metadata(collection_items):
                 if item.type == "track":
                     if (
                         track := await self._parse_or_skip(self._parse_track, item, MediaType.TRACK)
@@ -1045,7 +1081,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 )
             if plex_albums:
                 albums = []
-                for album_obj in plex_albums:
+                async for album_obj in self._load_full_metadata(plex_albums):
                     albums.append(await self._parse_album(album_obj))
                 return albums
         return []
@@ -1064,7 +1100,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             # raise 'Unknown libtype "artist"'. Fall back to ranking the artist's
             # own tracks, which does not depend on the filters API.
             plex_tracks = await self._rank_artist_tracks(plex_artist)
-        return [await self._parse_track(plex_track) for plex_track in plex_tracks[:MAX_TOP_TRACKS]]
+        return [
+            await self._parse_track(plex_track)
+            async for plex_track in self._load_full_metadata(plex_tracks[:MAX_TOP_TRACKS])
+        ]
 
     @use_cache(3600 * 3)  # Cache for 3 hours
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
@@ -1074,7 +1113,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             # Get sonically similar tracks
             similar_tracks = await self._run_async(plex_track.sonicallySimilar, limit=limit)
             tracks = []
-            for similar_track in similar_tracks:
+            async for similar_track in self._load_full_metadata(similar_tracks):
                 if track := await self._parse_track(similar_track):
                     tracks.append(track)
             self.logger.debug(
@@ -1419,7 +1458,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 async with self.mass.http_session.ws_connect(
                     url,
                     headers=self._plex_server._headers(),
-                    ssl=bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT)),
+                    ssl=self._verify_ssl,
                     heartbeat=30,
                 ) as socket:
                     async for message in socket:
@@ -1467,7 +1506,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         """Return when Plex last saw the content of this library change, if available."""
         try:
             sections = await self._run_async(self._plex_server.query, "/library/sections")
-        except (plexapi.exceptions.PlexApiException, requests.RequestException) as err:
+        except (
+            plexapi.exceptions.PlexApiException,
+            requests.RequestException,
+            ProviderUnavailableError,
+        ) as err:
             self.logger.debug("Could not read the Plex library content version: %s", err)
             return None
         for directory in sections.findall("Directory"):
@@ -1478,8 +1521,37 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     async def _run_async(
         self, call: Callable[Param, RetType], *args: Param.args, **kwargs: Param.kwargs
     ) -> RetType:
+        if self._server_lost:
+            raise ProviderUnavailableError(ERR_SERVER_CONNECTION_LOST)
         await self.get_myplex_account_and_refresh_token(str(self.get_setup_value(CONF_AUTH_TOKEN)))
-        return await asyncio.to_thread(call, *args, **kwargs)
+        # only the Plex server itself counts here, the token check above goes to plex.tv
+        try:
+            return await asyncio.to_thread(call, *args, **kwargs)
+        except requests.exceptions.ConnectionError as err:
+            if not self._server_lost:
+                if not self.available:
+                    # still loading: setup reports the unreachable server itself
+                    raise
+                self._take_offline_after_lost_server(err)
+            raise ProviderUnavailableError(ERR_SERVER_CONNECTION_LOST) from err
+
+    def _take_offline_after_lost_server(self, err: requests.exceptions.ConnectionError) -> None:
+        """
+        Take this instance offline and have the core reload the provider until the server answers.
+
+        :param err: The error the connection to the server failed with.
+        """
+        self._server_lost = True
+        self.available = False
+        self.logger.info("Lost the connection to the Plex server, retrying later: %s", err)
+        # armed under the load path's task id so any (re)load starting before it fires cancels it
+        self.mass.call_later(
+            5,
+            self.mass.load_provider,
+            self.instance_id,
+            allow_retry=True,
+            task_id=f"load_provider_{self.instance_id}",
+        )
 
     async def _get_data(self, key: str, cls: type[PlexObjectT] | None = None) -> PlexObjectT:
         try:
@@ -1502,21 +1574,24 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         }
         for start in range(0, len(items), METADATA_BATCH_SIZE):
             chunk = items[start : start + METADATA_BATCH_SIZE]
-            full_items = await self._run_async(
-                self._plex_library.fetchItems,
-                list(dict.fromkeys(item.ratingKey for item in chunk)),
-                params=params,
-                container_size=METADATA_BATCH_SIZE,
+            # a listing of a playlist is complete, and a radio station has no rating key
+            rating_keys = dict.fromkeys(
+                item.ratingKey
+                for item in chunk
+                if not isinstance(item, PlexPlaylist) and getattr(item, "ratingKey", None)
             )
-            by_key = {item.ratingKey: item for item in full_items}
+            by_key: dict[Any, PlexObjectT] = {}
+            if rating_keys:
+                full_items = await self._run_async(
+                    self._plex_library.fetchItems,
+                    list(rating_keys),
+                    params=params,
+                    container_size=METADATA_BATCH_SIZE,
+                )
+                by_key = {item.ratingKey: item for item in full_items}
             for item in chunk:
-                if (full_item := by_key.get(item.ratingKey)) is None:
-                    yield item
-                    continue
-                # plexapi does not treat a multi-key result as a full object, so without
-                # this it would still reload each item on the first attribute it lacks
-                full_item._autoReload = False
-                yield full_item
+                yield by_key.get(getattr(item, "ratingKey", None), item)
+                await asyncio.sleep(0)  # yield to eventloop
 
     async def _get_editable_playlist(self, prov_playlist_id: str) -> PlexPlaylist:
         """
@@ -1686,7 +1761,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     ) -> list[MediaItemT]:
         task_results: list[Task[MediaItemT]] = []
         async with TaskGroup() as tg:
-            for item in await search_coro:
+            async for item in self._load_full_metadata(await search_coro):
                 task_results.append(tg.create_task(parse_coro(item)))
 
         results: list[MediaItemT] = []
@@ -1758,6 +1833,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             favorite := get_favorite_from_rating(plex_album, favorite_threshold, unlike_rating)
         ) is not None:
             album.favorite = favorite
+        album.metadata.rating = get_rating(plex_album)
 
         if plex_album.year:
             album.year = plex_album.year
@@ -1809,6 +1885,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 )
             },
         )
+        artist.metadata.rating = get_rating(plex_artist)
         if plex_artist.summary:
             artist.metadata.description = plex_artist.summary
         if images := get_thumbnail_images(plex_artist, self.instance_id):
@@ -1956,7 +2033,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         return []
 
     async def _find_mix_by_key(self, mix_key: str) -> tuple[str, str, str | None] | None:
-        """Find a 'Mix For You' by its smart-query key, falling back to cache."""
+        """Find a 'Mix For You' by its smart-query key, falling back to cache and playlog."""
         limit_value = self.config.get_value(CONF_HUB_ITEMS_LIMIT)
         limit = int(limit_value) if isinstance(limit_value, (int, float, str)) else 10
         for plex_mix in await self._get_mix_playlists(limit):
@@ -1969,6 +2046,13 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         cached = await self.mass.cache.get(key=mix_key, provider=self.instance_id)
         if isinstance(cached, dict):
             return mix_key, cached.get("title") or "[Unknown Mix]", cached.get("thumb")
+        # a played mix may never have been cached, but its playlog entry has the same details
+        played = await self.mass.music.get_playlog_name_and_image(
+            f"{MIX_ITEM_PREFIX}{mix_key}", self.instance_id, MediaType.PLAYLIST
+        )
+        if played:
+            name, image = played
+            return mix_key, name, image.path if image else None
         return None
 
     async def _parse_track(self, plex_track: PlexTrack) -> Track:
@@ -2005,6 +2089,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             favorite := get_favorite_from_rating(plex_track, favorite_threshold, unlike_rating)
         ) is not None:
             track.favorite = favorite
+        track.metadata.rating = get_rating(plex_track)
 
         if plex_track.originalTitle and plex_track.originalTitle != plex_track.grandparentTitle:
             # The artist of the track if different from the album's artist.
@@ -2035,7 +2120,8 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         if mbid := clean_mbid(
             get_musicbrainz_id(plex_track), f"track {plex_track.title}", self.logger
         ):
-            track.mbid = mbid
+            # for a track, Plex reports the id of the release track, not of the recording
+            track.add_external_id(ExternalID.MB_TRACK, mbid)
         if plex_track.parentKey:
             track.album = self._get_item_mapping(
                 MediaType.ALBUM, plex_track.parentKey, plex_track.parentTitle
@@ -2067,7 +2153,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         try:
             content = await self._run_async(_fetch)
-        except (requests.RequestException, plexapi.exceptions.PlexApiException) as err:
+        except (
+            requests.RequestException,
+            plexapi.exceptions.PlexApiException,
+            ProviderUnavailableError,
+        ) as err:
             self.logger.debug("Failed to fetch lyrics for %s: %s", plex_track.key, err)
             return
         if not content or (parsed := parse_plex_lyrics_payload(content)) is None:
@@ -2183,11 +2273,13 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def _build_podcast_episodes(self, plex_album: PlexAlbum) -> list[PodcastEpisode]:
         """Build episode list from Plex tracks, skipping tracks without playable media."""
-        plex_tracks = cast("list[PlexTrack]", await self._run_async(plex_album.tracks))
+        listing = cast("list[PlexTrack]", await self._run_async(plex_album.tracks))
+        plex_tracks = await collect_cooperatively(self._load_full_metadata(listing))
         plex_tracks.sort(key=lambda t: (t.parentIndex or 0, t.trackNumber or 0))
         episodes: list[PodcastEpisode] = []
         episode_num = 0
         for plex_track in plex_tracks:
+            await asyncio.sleep(0)  # yield to eventloop
             if not plex_track.media or not plex_track.media[0].parts:
                 continue
             episode_num += 1
@@ -2261,15 +2353,27 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             episode.metadata.description = plex_track.summary
         return episode
 
-    async def _calc_resume_position_ms(self, plex_album: PlexAlbum, fully_played: bool) -> int:
-        """Calculate resume position from per-track viewOffset values."""
+    async def _get_album_progress(
+        self, plex_album: PlexAlbum, media_type: MediaType
+    ) -> tuple[bool, int]:
+        """Return completion and the resume position in milliseconds."""
         plex_tracks = cast("list[PlexTrack]", await self._run_async(plex_album.tracks))
         plex_tracks.sort(key=lambda t: (t.parentIndex or 0, t.trackNumber or 0))
 
+        # Plex increments the album play count even when only one chapter has played,
+        # so a book in several files is finished once its last chapter has played.
+        check_chapters = media_type == MediaType.AUDIOBOOK and len(plex_tracks) > 1
+        if check_chapters:
+            fully_played = bool(plex_tracks[-1].viewCount)
+        else:
+            fully_played = plex_album.viewCount > 0
+
         # Per-track durations and viewOffset are in milliseconds (Plex native).
         resume_position_ms = 0
+        last_played_end_ms = 0
         cumulative_ms = 0
         for plex_track in plex_tracks:
+            await asyncio.sleep(0)
             track_offset = getattr(plex_track, "viewOffset", 0) or 0
             if track_offset > 0:
                 # Use the last non-zero offset — for sequential listening this
@@ -2277,12 +2381,16 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 # skipping better than first-match.
                 resume_position_ms = cumulative_ms + track_offset
             cumulative_ms += getattr(plex_track, "duration", 0) or 0
+            if check_chapters and plex_track.viewCount:
+                last_played_end_ms = cumulative_ms
 
-        if resume_position_ms == 0 and fully_played:
-            album_duration = getattr(plex_album, "duration", 0) or 0
-            resume_position_ms = int(album_duration)
+        if resume_position_ms == 0:
+            if fully_played:
+                resume_position_ms = int(getattr(plex_album, "duration", 0) or 0)
+            else:
+                resume_position_ms = last_played_end_ms
 
-        return resume_position_ms
+        return fully_played, resume_position_ms
 
     async def _find_track_for_position(
         self, plex_album: PlexAlbum, position: int
@@ -2323,6 +2431,9 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             raise MediaNotFoundError(msg)
 
         plex_tracks = cast("list[PlexTrack]", await self._run_async(plex_album.tracks))
+        if len(plex_tracks) == 1:
+            # only the full metadata has the audio streams that transcoding needs
+            plex_tracks = await collect_cooperatively(self._load_full_metadata(plex_tracks))
         plex_tracks.sort(key=lambda t: (t.parentIndex or 0, t.trackNumber or 0))
 
         parts, total_duration, first_container = self._build_stream_parts(plex_tracks, item_id)
@@ -2432,8 +2543,18 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             # Parse each item based on its type (limit to configured max)
             # Use _partialItems to respect the count limit from the hubs() call
             # rather than hub.items() which fetches ALL items if more is True
-            # _partialItems is a cached property that's already loaded, so no need for async
+            # _partialItems is a cached property that's already loaded, so only the details
+            # of its items are requested
             hub_items = hub._partialItems
+            try:
+                hub_items = await collect_cooperatively(self._load_full_metadata(hub_items))
+            except (
+                plexapi.exceptions.PlexApiException,
+                requests.exceptions.RequestException,
+            ) as err:
+                self.logger.debug(
+                    "Could not load the item details of hub '%s': %s", hub.title, str(err)
+                )
             self.logger.debug(
                 "Processing hub '%s' (%s) with %d partial items",
                 hub.title,

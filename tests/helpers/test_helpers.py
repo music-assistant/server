@@ -28,12 +28,18 @@ from music_assistant.helpers.webserver import Webserver, redact_sensitive_header
 
 
 def test_redact_sensitive_headers() -> None:
-    """Credential-bearing request headers are redacted without hiding diagnostics."""
+    """Request headers that can be private are redacted without hiding diagnostics."""
     headers = {
         "Accept": "application/json",
         "Authorization": "Bearer secret-token",
         "aUtHoRiZaTiOn-Extra": "secret-extra",
         "PROXY-AUTHORIZATION": "Basic secret-proxy",
+        "Host": "music.alice.example",
+        "X-Forwarded-Host": "music.alice.example",
+        "X-Remote-User-Display-Name": "Alice",
+        "Cookie": "session=secret-cookie",
+        "User-Agent": "Test/1.0",
+        "transferMode.dlna.org": "Streaming",
     }
 
     assert redact_sensitive_headers(headers) == {
@@ -41,6 +47,12 @@ def test_redact_sensitive_headers() -> None:
         "Authorization": "<redacted>",
         "aUtHoRiZaTiOn-Extra": "<redacted>",
         "PROXY-AUTHORIZATION": "<redacted>",
+        "Host": "<redacted>",
+        "X-Forwarded-Host": "<redacted>",
+        "X-Remote-User-Display-Name": "<redacted>",
+        "Cookie": "<redacted>",
+        "User-Agent": "Test/1.0",
+        "transferMode.dlna.org": "Streaming",
     }
     assert "secret-token" not in str(redact_sensitive_headers(headers))
     assert "secret-proxy" not in str(redact_sensitive_headers(headers))
@@ -278,6 +290,28 @@ def test_bare_credit_marker_without_leading_title_is_not_stripped() -> None:
         "Featuring Bob",
         strip_for_search=True,
     ) == ("Featuring Bob", "")
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Thank God It's Christmas - Non-Album Single", "Thank God It's Christmas"),
+        ("Song - Mono Version", "Song"),
+        ("Song - 2011 Remaster", "Song"),
+        ("Song - Mixed by DJ X", "Song"),
+        # a hyphen inside a word is no separator, even before a version word
+        ("Italo-Disco Nights", "Italo-Disco Nights"),
+        ("X-Mas Time", "X-Mas Time"),
+        # an earlier " - " part without a version word stays in the title
+        ("Tosca - Act 1 - Live", "Tosca - Act 1"),
+        # a featuring credit only counts right after the separator
+        ("Song - Part 2 feat. Alice", "Song - Part 2"),
+        ("Suite - Light as a Feather", "Suite - Light as a Feather"),
+    ],
+)
+def test_hyphen_version_suffix_stripped_for_search(title: str, expected: str) -> None:
+    """A " - " suffix that names a version is stripped for search; hyphenated words stay."""
+    assert util.parse_title_and_version(title, strip_for_search=True) == (expected, "")
 
 
 async def test_uri_parsing() -> None:
@@ -841,7 +875,7 @@ async def test_verify_cpu_supports_ml_inference_x86(
 
 
 async def test_verify_cpu_supports_ml_inference_arm() -> None:
-    """ARM machines pass without spawning the probe (QNNPACK backend works there)."""
+    """ARM machines pass without spawning the x86 AVX2 probe."""
     with (
         patch("music_assistant.helpers.util.platform.machine", return_value="aarch64"),
         patch("music_assistant.helpers.util._run_ml_inference_probe", AsyncMock()) as probe,

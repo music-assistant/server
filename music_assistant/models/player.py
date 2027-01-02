@@ -58,6 +58,7 @@ from music_assistant.constants import (
     ATTR_FAKE_POWER,
     ATTR_FAKE_VOLUME,
     ATTR_REACHABLE,
+    ATTR_VOLUME_GLIDE,
     CONF_DEVICE_INFO,
     CONF_ENTRY_PLAYER_ICON,
     CONF_EXPOSE_PLAYER_TO_HA,
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
 
     from music_assistant import MusicAssistant
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
+    from music_assistant.controllers.players.volume_glide import VolumeGlide
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -270,6 +272,7 @@ class Player:
         self._external_pause_since: float | None = None
         self._ended_external_source: str | None = None
         self._foreign_protocol_id: str | None = None
+        self._protocol_can_group_with: set[str] = set()
         # the protocols the state lists, with what they were built from
         self._protocol_infos_cache: tuple[Any, list[PlayerProtocolInfo]] | None = None
         # the level and mute the player had, by feature, when its own protocol became
@@ -397,6 +400,11 @@ class Player:
     def can_group_with(self) -> set[str]:
         """Return the ids of the players the player can group with."""
         return self._state.can_group_with
+
+    @property
+    def grouping_locked(self) -> bool:
+        """Return whether the provider of the player keeps its grouping read-only."""
+        return self._state.grouping_locked
 
     @property
     def synced_to(self) -> str | None:
@@ -578,6 +586,16 @@ class Player:
         device that the announcement needs.
         """
         return self._device_playback_state
+
+    @property
+    def protocol_can_group_with(self) -> set[str]:
+        """
+        Return the ids of the players the audio protocols of the player can group with.
+
+        These are also given while the player plays a source of its own, such as a TV input,
+        which keeps them out of can_group_with.
+        """
+        return self._protocol_can_group_with
 
     @property
     def config(self) -> PlayerConfig:
@@ -1208,6 +1226,31 @@ class Player:
             return PLAYER_CONTROL_NONE
         return control
 
+    def output_owns_volume(self, output_protocol_id: str) -> bool:
+        """
+        Return whether the given output itself handles the volume of the audio it renders.
+
+        It does when the volume control of that output is the output, or a bridge protocol
+        that rides on it.
+
+        :param output_protocol_id: Id of the output protocol rendering the audio.
+        """
+        return self._control_is_of_output(
+            self.volume_control_for_output(output_protocol_id), output_protocol_id
+        )
+
+    def output_owns_mute(self, output_protocol_id: str) -> bool:
+        """
+        Return whether the given output itself handles the mute of the audio it renders.
+
+        The mute counterpart of :meth:`output_owns_volume`.
+
+        :param output_protocol_id: Id of the output protocol rendering the audio.
+        """
+        return self._control_is_of_output(
+            self.mute_control_for_output(output_protocol_id), output_protocol_id
+        )
+
     def get_control_protocol(self, control: str) -> PlayerProtocol | None:
         """
         Return the attached protocol a resolved power, volume or mute control stands for.
@@ -1256,6 +1299,15 @@ class Player:
         self._active_mass_source_expires_at = None
         self._active_mass_source = value
         self.update_state()
+
+    def forget_active_mass_source(self, *source_ids: str) -> None:
+        """
+        Forget the (last) active mass source when it is one of the given sources.
+
+        :param source_ids: The sources to forget, such as queues that moved to another player.
+        """
+        if self._active_mass_source is not None and self._active_mass_source in source_ids:
+            self.set_active_mass_source(None)
 
     @property
     def fake_paused(self) -> bool:
@@ -1941,6 +1993,24 @@ class Player:
             return PLAYER_CONTROL_NATIVE
         return PLAYER_CONTROL_NONE
 
+    def _control_is_of_output(self, control: str, output_protocol_id: str) -> bool:
+        """Return whether a resolved control is the given output or a bridge that rides on it."""
+        control_protocol = self.get_control_protocol(control)
+        output = (
+            self._own_protocol
+            if output_protocol_id == OUTPUT_PROTOCOL_NATIVE
+            else self._protocols.get(output_protocol_id)
+        )
+        if control_protocol is None or output is None:
+            return False
+        # A native control lives on the own protocol, so only that output owns it: an audio
+        # protocol rendering the audio has no way to reach it. A bridge (such as Sendspin
+        # over AirPlay) forwards its volume to the output it rides on.
+        return (
+            control_protocol is output
+            or control_protocol.underlying_protocol_id == output.protocol_id
+        )
+
     def _commandable_protocol(self, protocol_id: str) -> PlayerProtocol | None:
         """
         Return an attached protocol that takes commands: the own one or an audio one.
@@ -2048,6 +2118,7 @@ class Player:
     ) -> None:
         """Apply the effects of the newly derived state and signal what changed."""
         self._foreign_protocol_id = effects.foreign_protocol_id
+        self._protocol_can_group_with = effects.protocol_can_group_with
         if effects.clear_active_output:
             self.logger.info("Clearing active output protocol on %s", self.name)
             self._active_output_protocol = None
@@ -2145,10 +2216,18 @@ class Player:
         standing_sources = self._collect_standing_sources()
         input_sources = self._collect_input_sources()
         source_ids = {self._active_mass_source, own.active_source}
+        # the own queue is kept under its own id, the player's active source when nothing else
+        # is, and under the player's id, which its entry in the source list has
+        own_queue_id = self.mass.player_queues.queue_id_for(self.player_id)
         queues = {
-            queue_id: QueueSnapshot(queue=queue)
-            for queue_id in {self.player_id, *source_ids}
-            if queue_id is not None and (queue := self.mass.player_queues.get(queue_id))
+            source_id: QueueSnapshot(queue=queue)
+            for source_id in {self.player_id, own_queue_id, *source_ids}
+            if source_id is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    own_queue_id if source_id == self.player_id else source_id
+                )
+            )
         }
         source_ids.update(group.state.active_source for group in groups)
         if session is not None:
@@ -2198,6 +2277,7 @@ class Player:
             protocols=self._protocol_infos(),
             active_output_protocol=self._active_output_protocol,
             active_mass_source=self._active_mass_source,
+            own_queue_id=own_queue_id,
             fake_paused=self._fake_paused,
             fake_pause_ending=self._fake_pause_ending,
             sleep_timer_expires_at=self._sleep_timer_expires_at,
@@ -2328,6 +2408,8 @@ class Player:
                     group_protocol.is_active_session if group_protocol else False,
                     group_protocol.counts_in(self.player_id) if group_protocol else False,
                     group_player.state,
+                    is_device=group_protocol is not None
+                    and group_protocol.role != ProtocolRole.VIRTUAL,
                 )
             )
         return tuple(groups)
@@ -2571,6 +2653,10 @@ class Player:
             # Scale device volume back to logical (0-100)
             if (volume_level := protocol.volume_level) is None:
                 return None
+            glide: VolumeGlide | None = self._extra_data.get(ATTR_VOLUME_GLIDE)
+            if glide is not None and glide.is_echo(protocol, volume_level):
+                # a volume that glides shows the level it glides to
+                volume_level = glide.target
             return self.mass.players.scale_volume_from_device(self.player_id, volume_level)
         # handle player control for volume if set
         if player_control := self.mass.players.get_player_control(volume_control):

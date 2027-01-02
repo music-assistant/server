@@ -180,10 +180,29 @@ async def test_failed_profile_lookup_is_reported_on_the_form(
     assert step.type == FlowStepType.FORM
     assert step.step_id == "user"
     assert step.errors == {"base": expected}
+    # only a rejected token has to be entered again
+    assert step.entries[0].required is (expected == "arl_rejected")
     assert finished == []
 
 
-@pytest.mark.parametrize("arl", ["", "   "])
+async def test_rejected_replacement_arl_falls_back_to_the_stored_one() -> None:
+    """After a rejected new token, an empty field uses the stored token again."""
+    session, finished = _session({CONF_ARL_TOKEN: "stored-arl"})
+    with patch("music_assistant.providers.deezer.setup_flow.DeezerGQLClient") as client:
+        client.return_value.get_family = AsyncMock(
+            side_effect=[GraphQLClientAuthError("401"), _family()]
+        )
+        task = asyncio.create_task(run_setup(session))
+        await _wait_for_form(session, "user")
+        session.handle_submit({CONF_ARL_TOKEN: "bad-arl"})
+        await _wait_for(lambda: session.current_step and session.current_step.errors)
+        session.handle_submit({})
+        await task
+
+    assert finished == [{CONF_ARL_TOKEN: "stored-arl", CONF_FAMILY_PROFILE: ""}]
+
+
+@pytest.mark.parametrize("arl", ["", "   ", '""'])
 async def test_empty_arl_is_required(arl: str) -> None:
     """An empty ARL on a new setup is a field error, not a crash."""
     session, finished = _session()
@@ -191,6 +210,42 @@ async def test_empty_arl_is_required(arl: str) -> None:
         step = await _submit_and_get_errors(session, {CONF_ARL_TOKEN: arl})
 
     assert step.errors == {CONF_ARL_TOKEN: "required"}
+    client.assert_not_called()
+    assert finished == []
+
+
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        "the-arl",
+        " the-arl\n",
+        '"the-arl"',
+        '{"error":[],"results":"the-arl","payload":null}',
+        '{ "error": [], "results": "the-arl" }',
+        'error\t[]\nresults\t"the-arl"\npayload\tnull',
+    ],
+)
+async def test_arl_is_found_in_the_pasted_text(pasted: str) -> None:
+    """The text of the ARL page works as well as the ARL itself."""
+    session, finished = _session()
+    with patch("music_assistant.providers.deezer.setup_flow.DeezerGQLClient") as client:
+        client.return_value.get_family = AsyncMock(return_value=_family())
+        task = asyncio.create_task(run_setup(session))
+        await _wait_for_form(session, "user")
+        session.handle_submit({CONF_ARL_TOKEN: pasted})
+        await task
+
+    assert finished == [{CONF_ARL_TOKEN: "the-arl", CONF_FAMILY_PROFILE: ""}]
+
+
+async def test_pasted_text_of_a_signed_out_browser_is_explained() -> None:
+    """The ARL page answers with an error when the browser is not signed in to Deezer."""
+    session, finished = _session()
+    pasted = '{"error":{"NEED_USER_AUTH_REQUIRED":"Require user auth"},"results":{}}'
+    with patch("music_assistant.providers.deezer.setup_flow.DeezerGQLClient") as client:
+        step = await _submit_and_get_errors(session, {CONF_ARL_TOKEN: pasted})
+
+    assert step.errors == {"base": "not_signed_in"}
     client.assert_not_called()
     assert finished == []
 

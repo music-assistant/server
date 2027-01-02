@@ -30,6 +30,8 @@ MIN_SONG_DURATION_SECONDS = 30
 
 CONF_KEY_RADIOS = "stored_radios"
 CONF_KEY_TRACKS = "stored_tracks"
+# set once the album years of the entries in the stored playlists were filled in
+CONF_KEY_ALBUM_YEARS_FILLED = "playlist_album_years_filled"
 
 
 ALL_FAVORITE_TRACKS = "all_favorite_tracks"

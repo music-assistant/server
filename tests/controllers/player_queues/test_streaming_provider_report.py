@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player1"
 STREAMING = "plex--1"
@@ -50,7 +51,7 @@ def _close(target: Any, *_args: Any, **_kwargs: Any) -> None:
 
 def _controller() -> tuple[PlayerQueuesController, dict[str, Any]]:
     """Build a bare controller holding two tracks, with stream loading stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Player", available=True, items=2

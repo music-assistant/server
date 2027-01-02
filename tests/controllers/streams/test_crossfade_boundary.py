@@ -33,7 +33,10 @@ from music_assistant.controllers.streams.smart_fades.fades import (
     StandardCrossFade,
     VoiceOverFade,
 )
-from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.helpers import (
+    SMART_CROSSFADE_DURATION,
+    UNPLANNED_TAIL_DURATION,
+)
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 
 PCM_16_STEREO = AudioFormat(
@@ -82,17 +85,21 @@ def test_frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat, expecte
 
 
 @pytest.mark.parametrize(
-    ("crossfade_mode", "expected"),
+    ("crossfade_mode", "with_analysis", "expected"),
     [
-        (CrossfadeMode.SMART_CROSSFADE, SMART_CROSSFADE_DURATION),
-        (CrossfadeMode.STANDARD_CROSSFADE, 8),
+        (CrossfadeMode.SMART_CROSSFADE, True, SMART_CROSSFADE_DURATION),
+        (CrossfadeMode.SMART_CROSSFADE, False, UNPLANNED_TAIL_DURATION),
+        (CrossfadeMode.STANDARD_CROSSFADE, True, 8),
+        (CrossfadeMode.STANDARD_CROSSFADE, False, 8),
         # a mode without a window of its own takes the standard one
-        (CrossfadeMode.VOICE_OVER, 8),
+        (CrossfadeMode.VOICE_OVER, True, 8),
     ],
 )
-def test_fade_window_seconds(crossfade_mode: CrossfadeMode, expected: float) -> None:
+def test_fade_window_seconds(
+    crossfade_mode: CrossfadeMode, with_analysis: bool, expected: float
+) -> None:
     """A smart fade has a window of its own; every other mode takes the standard one."""
-    assert fade_window_seconds(crossfade_mode, 8) == expected
+    assert fade_window_seconds(crossfade_mode, 8, with_analysis=with_analysis) == expected
 
 
 @pytest.mark.parametrize(
@@ -122,7 +129,23 @@ def test_held_tail_seconds_without_a_declared_overlap(
     expected: float,
 ) -> None:
     """Without a declared overlap the tail is the mode's window, capped at half the item."""
-    assert held_tail_seconds(None, crossfade_mode, standard_duration, item_duration) == expected
+    held = held_tail_seconds(
+        None, crossfade_mode, standard_duration, item_duration, with_analysis=True
+    )
+
+    assert held == expected
+
+
+@pytest.mark.parametrize(("item_duration", "expected"), [(300, UNPLANNED_TAIL_DURATION), (31, 15)])
+def test_held_tail_seconds_of_a_smart_fade_without_analysis(
+    item_duration: float, expected: float
+) -> None:
+    """A smart fade that only follows the ending of a track holds back less of it."""
+    held = held_tail_seconds(
+        None, CrossfadeMode.SMART_CROSSFADE, 8, item_duration, with_analysis=False
+    )
+
+    assert held == expected
 
 
 @pytest.mark.parametrize(
@@ -140,7 +163,9 @@ def test_held_tail_seconds_with_a_declared_overlap(overlap_seconds: float, expec
     """A declared overlap is held back exactly, unless it is too short for a voice-over."""
     overlap = TailOverlap(duration=overlap_seconds, next_queue_item_id="item-2")
 
-    assert held_tail_seconds(overlap, CrossfadeMode.VOICE_OVER, 8, 300) == expected
+    held = held_tail_seconds(overlap, CrossfadeMode.VOICE_OVER, 8, 300, with_analysis=True)
+
+    assert held == expected
 
 
 def test_min_fade_out_size() -> None:

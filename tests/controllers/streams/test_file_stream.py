@@ -98,6 +98,7 @@ def _buffer(
     eof: bool = True,
     has_error: bool = False,
     source_duration: float | None = None,
+    source_duration_exact: bool = False,
 ) -> MagicMock:
     """
     Build a buffer that holds decoded audio from the start of a track.
@@ -106,6 +107,8 @@ def _buffer(
     :param eof: Whether the source of the buffer was read out.
     :param has_error: Whether that source failed.
     :param source_duration: The length the source of the buffer reports, if it reports one.
+    :param source_duration_exact: Whether that length was measured or reported by the
+        provider, rather than read by ffmpeg.
     """
     return MagicMock(
         eof=eof,
@@ -113,6 +116,7 @@ def _buffer(
         first_buffered_chunk=0,
         duration_available=seconds,
         source_duration=source_duration,
+        source_duration_exact=source_duration_exact,
     )
 
 
@@ -960,8 +964,35 @@ def test_a_longer_listed_length_or_none_from_the_source_keeps_the_second(
     assert declared_frames(queue_item, 44100) == round(seconds * 44100)
 
 
+@pytest.mark.parametrize(
+    ("duration", "source_duration", "exact", "seconds"),
+    [
+        (215, 215.487, True, 215.487),
+        (215, 215.0, True, 215.0),
+        (216, 215.6, True, 215.6),
+        (215, 215.48, False, 215.5),
+        (216, 210.3, True, 217),
+    ],
+    ids=[
+        "exact",
+        "exact-in-whole-seconds",
+        "exact-and-the-item-rounded-up",
+        "read-by-ffmpeg",
+        "exact-but-the-item-lists-more",
+    ],
+)
+def test_an_exact_length_is_declared_without_a_margin(
+    duration: float, source_duration: float, exact: bool, seconds: float
+) -> None:
+    """A length that was measured or reported by the provider is the length of the audio."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration, source_duration_exact=exact)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
 @pytest.mark.parametrize("seek_position", [0, 45], ids=["from-its-start", "from-a-position"])
-def test_the_length_a_provider_reports_for_its_stream_is_declared_with_a_small_margin(
+def test_the_length_a_provider_reports_for_its_stream_is_declared_as_it_is(
     seek_position: int,
 ) -> None:
     """A provider that is the source of its audio itself tells the length no header has."""
@@ -975,8 +1006,7 @@ def test_the_length_a_provider_reports_for_its_stream_is_declared_with_a_small_m
 
     streamdetails.buffer = AudioBuffer(PCM_FORMAT)
     StreamsController.report_source_length(controller, streamdetails, 215.487)
-    seconds = 215.487 + PRECISE_LENGTH_MARGIN - seek_position
-    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+    assert declared_frames(queue_item, 44100) == round((215.487 - seek_position) * 44100)
 
 
 def test_a_track_from_a_position_declares_what_its_stream_details_have_left_of_it() -> None:
@@ -1076,6 +1106,24 @@ def test_a_queue_that_stops_releases_its_files() -> None:
 
     assert files.get("p1", current) is None
     assert files.get("p2", other_queue) is not None
+
+
+def test_a_file_that_is_discarded_is_found_under_no_start_of_its_track() -> None:
+    """A file a track is no longer fetched as gives up what it keeps, and is gone."""
+    files = KeptStreams()
+    key = KeptStreamKey("s1", "q1", "item1", 0)
+    mixed = _file()
+    mixed.mix = MagicMock()
+    files.add("player1", key, mixed)
+    # a fade into the track moved its start
+    moved = key._replace(start_position=5)
+    assert files.get("player1", moved) is mixed
+
+    files.discard("player1", mixed)
+
+    assert files.get("player1", moved) is None
+    assert files.get("player1", key) is None
+    mixed.mix.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

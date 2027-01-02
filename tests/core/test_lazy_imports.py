@@ -41,6 +41,12 @@ def test_server_import_defers_heavy_modules() -> None:
     assert not top_level.intersection(HEAVY_MODULES)
 
 
+def test_server_import_leaves_the_analysis_worker_out() -> None:
+    """Importing the server must not import what only an analysis worker runs."""
+    loaded = _modules_loaded_by("import music_assistant.mass")
+    assert "music_assistant.controllers.streams.analysis_worker_mode" not in loaded
+
+
 def test_package_root_import_is_lazy() -> None:
     """Importing a submodule through the package root must not drag in the server."""
     assert "music_assistant.mass" not in _modules_loaded_by("import music_assistant.constants")

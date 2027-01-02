@@ -1,7 +1,7 @@
 """
 Tests for the order an artist plays in (``default_enqueue_order_artist``).
 
-The order setting plays the artist shuffled (the default), or plays the artist's albums one after
+The order setting plays the artist's tracks (the default), or plays the artist's albums one after
 the other, at random or oldest first. The album orders play the artist's library albums and leave
 out singles. Each album plays as it does on its own.
 The tests resolve an artist through a real MusicAssistant with a real SQLite database.
@@ -241,7 +241,7 @@ async def test_shuffled_tracks_play_a_song_on_two_albums_once(
 
 
 async def test_an_unknown_order_falls_back_to_shuffled_tracks(mass: MusicAssistant) -> None:
-    """A stored order this version does not know plays the artist shuffled."""
+    """A stored order this version does not know plays the artist's tracks."""
     _set_order(mass, "newest_first")
 
     assert mass.player_queues._media_resolver.get_artist_order() is ArtistOrder.SHUFFLED_TRACKS

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -447,6 +448,17 @@ class TestVolume:
 
         assert (player.volume_level, player.volume_muted) == (26, False)
 
+    async def test_poll_shows_a_level_reported_as_text_as_a_number(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A legacy LinkPlay device, such as an Arylic, whose level comes as text shows a number."""
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        mock_client.get_player_status.return_value = {"volume": "26", "mute": False}
+
+        await player.poll()
+
+        assert player.volume_level == 26
+
     async def test_poll_reads_no_volume_while_the_api_is_unreachable(
         self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
@@ -457,6 +469,99 @@ class TestVolume:
         await player.poll()
 
         mock_client.get_player_status.assert_not_awaited()
+
+    async def test_refresh_volume_reads_the_level_and_mute_of_the_device(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A fresh read shows a level set on the device itself since the last poll."""
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        player._linkplay_available = True
+        player._attr_volume_level = 75
+        mock_client.get_player_status.return_value = {"volume": 1, "mute": False}
+
+        await player.refresh_volume()
+
+        assert (player.volume_level, player.volume_muted) == (1, False)
+        # only the volume is read, not the reachability or the group topology of a poll
+        mock_client.get_device_info_model.assert_not_awaited()
+        mock_provider.native_groups.refresh_leader.assert_not_awaited()
+
+    async def test_a_volume_command_given_during_a_read_lands_after_it(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """
+        A volume command given while a read is under way waits for it, so it keeps its level.
+
+        The device answered the read with its level from before the command, which would
+        otherwise replace the level the command set.
+        """
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        player._linkplay_available = True
+        player._attr_volume_level = 75
+        player._attr_volume_muted = False
+        read_started = asyncio.Event()
+        answer = asyncio.Event()
+
+        async def slow_read() -> dict[str, object]:
+            read_started.set()
+            await answer.wait()
+            return {"volume": 75, "mute": False}
+
+        mock_client.get_player_status.side_effect = slow_read
+        refresh = asyncio.create_task(player.refresh_volume())
+        await read_started.wait()
+        command = asyncio.create_task(player.volume_set(1))
+        await asyncio.sleep(0)
+        # the command waits for the read
+        mock_client.send_command.assert_not_awaited()
+        answer.set()
+        await asyncio.gather(refresh, command)
+
+        assert player.volume_level == 1
+        mock_client.send_command.assert_awaited_once_with("setPlayerCmd:vol:1")
+
+    async def test_a_read_started_during_a_volume_command_waits_for_it(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A read started while a volume command is under way asks the device after it."""
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        player._linkplay_available = True
+        player._attr_volume_level = 75
+        player._attr_volume_muted = False
+        command_sent = asyncio.Event()
+        device_done = asyncio.Event()
+
+        async def slow_command(_command: str) -> dict[str, object]:
+            command_sent.set()
+            await device_done.wait()
+            return {}
+
+        mock_client.send_command.side_effect = slow_command
+        mock_client.get_player_status.return_value = {"volume": 1, "mute": False}
+        command = asyncio.create_task(player.volume_set(1))
+        await command_sent.wait()
+        refresh = asyncio.create_task(player.refresh_volume())
+        await asyncio.sleep(0)
+        # the read waits for the command
+        mock_client.get_player_status.assert_not_awaited()
+        device_done.set()
+        await asyncio.gather(command, refresh)
+
+        mock_client.get_player_status.assert_awaited_once()
+        assert player.volume_level == 1
+
+    async def test_refresh_volume_reads_nothing_while_the_api_is_unreachable(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A device whose LinkPlay API does not answer keeps the level it holds."""
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        player._linkplay_available = False
+        player._attr_volume_level = 26
+
+        await player.refresh_volume()
+
+        mock_client.get_player_status.assert_not_awaited()
+        assert player.volume_level == 26
 
     async def test_volume_set_sends_the_exact_level(
         self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock

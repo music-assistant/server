@@ -1,20 +1,19 @@
 # Audible
 
-An hourly background job imports audiobook progress from the Audible app into the listener's
-Music Assistant history. It looks up only books in that account's synced library, using batches on
-the existing low-priority Audible throttler. It uses the configured source owner. For a shared
-source, it uses the one enabled personal user if that is the only one and can see the source. An
-account with an ambiguous owner waits until an owner can be resolved.
+## Listening progress
 
-An import uses Audible's original timestamp and the existing Music Assistant progress API. It
-defers books playing in a queue and keeps newer local progress. Existing history retains its
-playback speed and identity. Playback compares Audible timestamps at the same one-second
-precision as the import. Unchanged positions keep their queue history and trigger no update.
+Progress moves both ways between the Audible app and Music Assistant.
 
-Marking a book unplayed in Music Assistant leaves the Audible app's position intact. Music
-Assistant remembers the reset for that Audible account for the 180-day import window. Only a
-newer Audible position can restore progress during that time.
+- **From Audible:** the library sync marks finished books as played and sets the position of started
+  ones. Audible's own time goes along, so the music controller keeps whichever progress is newer.
+  Starting a book asks Audible for its position once more, so playback does not wait for a sync.
+- **To Audible:** playback reports its position. Marking a book as unplayed sends position 0.
 
-The import ignores missing or future timestamps and reports older than 180 days. Music Assistant
-matches progress to the listener's most recent playlog entry for the book. Provider-originated
-history updates stay in Music Assistant.
+Only books that were started, finished or already have progress in Music Assistant are looked up, in
+batches.
+
+Audible has no known way to clear the finished state of a book. Music Assistant therefore remembers
+when a book was marked as unplayed, and ignores what Audible recorded before that.
+
+A finished book with a position well before its end counts as a second listen, but only when Music
+Assistant already holds progress for it. Otherwise it was marked as finished in the Audible app.

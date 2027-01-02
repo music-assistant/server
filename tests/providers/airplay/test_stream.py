@@ -8,25 +8,31 @@ import select
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ContentType, MediaType, PlaybackState, RepeatMode
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.named_pipe import WRITE_POLL_INTERVAL_MS, AsyncNamedPipeWriter
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ARTWORK_SIZE,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
+    AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     CONF_AIRPLAY_CREDENTIALS,
-    CONF_BUFFER_DEPTH,
     CONF_ENCRYPTION,
     STREAMING_MODE_AP2_COMPAT,
     STREAMING_MODE_AP2_NTP,
@@ -38,10 +44,18 @@ from music_assistant.providers.airplay.constants import (
     StreamingProtocol,
 )
 from music_assistant.providers.airplay.helpers import RemoteControls
+from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.stream import AirPlayStream, CliError
+from tests.common import use_queue_id_binding
 
 START_UNIX_MS = 1_750_000_000_000
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
+# status lines of a native stream to a receiver that lists ALAC and AAC
+ROUTE_NATIVE = "[STATUS] route protocol=airplay2 flow=native timing=ptp buffered=0"
+CAPABILITIES = (
+    "[STATUS] capabilities requested={requested} realtime_formats=0x440000 realtime_known=1 "
+    "buffered_formats=0x440000 buffered_known=1 aac_formats={aac_formats}"
+)
 
 
 def _make_cli_proc(*, quiesced: bool = True, calls: list[str] | None = None) -> MagicMock:
@@ -61,7 +75,7 @@ def _make_cli_proc(*, quiesced: bool = True, calls: list[str] | None = None) -> 
     return MagicMock(closed=False, stdin_quiesced=_stdin_quiesced)
 
 
-def _make_player() -> MagicMock:
+def _make_player() -> MagicMock:  # noqa: PLR0915
     """Build a mock AirPlay player with both discovery records present."""
     player = MagicMock()
     player.protocol_id = "apaabbccddeeff"
@@ -70,8 +84,12 @@ def _make_player() -> MagicMock:
     player.address = "192.168.1.50"
     player.protocol = StreamingProtocol.AIRPLAY2
     player.protocol_override = None
+    player.buffer_depth_ms = 0
     player.volume_level = 40
+    player.volume_command = partial(AirPlayPlayer.volume_command, player)
     player.native_start_volume = None
+    player.refresh_native_start_volume = AsyncMock()
+    player.commanded_start_volume = MagicMock(return_value=None)
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
     player.device_info.ip_address = "192.168.1.50"
     player.device_info.manufacturer = "Acme, Inc."
@@ -122,6 +140,7 @@ def _make_player() -> MagicMock:
     prov.mass.streams.get_publish_ip = MagicMock(return_value=None)
     prov.mass.runtime_path = "/ma-runtime"
     prov.mass.timeline_clock = TimelineClock()
+    use_queue_id_binding(prov.mass.player_queues)
     prov.get_protocol = lambda pid: prov.mass.players.get_protocol(pid)
     player.provider = prov
     return player
@@ -185,6 +204,7 @@ async def test_cli_args_default_auto() -> None:
     assert _arg_value(args, "--name") == "Player A"
     assert _arg_value(args, "--hostname") == "playera.local."
     assert _arg_value(args, "--client-name") == "Music Assistant"
+    assert _arg_value(args, "--client-app-id") == "io.music-assistant.mobile-client"
     # RAOP mDNS props still passed for the RAOP-based flows
     assert _arg_value(args, "--udn") == "AABBCCDDEEFF@Player A._raop._tcp.local."
     assert _arg_value(args, "--et") == "0,4"
@@ -356,39 +376,10 @@ async def test_cli_args_no_ptp_shared_when_daemon_alive_but_not_ready() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cli_args_no_family_buffer_defaults() -> None:
-    """
-    Every device family stays on Automatic depth: no --latency by default.
-
-    The LinkPlay generations that used to get a deepened realtime queue from
-    the family table manage their own buffer on the buffered stream, so the
-    table ships empty and only the per-player setting adds the argument.
-    """
+async def test_cli_args_buffer_depth() -> None:
+    """The binary is started with the buffer depth that is set for the player."""
     player = _make_player()
-    player.device_info.manufacturer = "Linkplay Technology Inc."
-    args = await _build_args(player)
-    assert "--latency" not in args
-    assert "--ptp-shared" in args
-
-    player = _make_player()
-    player.device_info.manufacturer = "Edifier Inc"
-    player.airplay_discovery_info.decoded_properties["fv"] = "p20.Linkplay.4.6.430230"
-    args = await _build_args(player)
-    assert "--latency" not in args
-
-    player = _make_player()
-    args = await _build_args(player)
-    assert "--latency" not in args
-
-
-@pytest.mark.asyncio
-async def test_cli_args_buffer_depth_config_overrides_auto() -> None:
-    """A configured buffer depth wins over the device-family default."""
-    player = _make_player()
-    player.device_info.manufacturer = "Linkplay Technology Inc."
-    player.config.get_value = MagicMock(
-        side_effect=lambda key, default=None: 1500 if key == CONF_BUFFER_DEPTH else default
-    )
+    player.buffer_depth_ms = 1500
     args = await _build_args(player)
     assert _arg_value(args, "--latency") == "1500"
 
@@ -546,6 +537,126 @@ def test_parse_route_status_records_the_buffered_route(line: str, buffered: bool
     stream = AirPlayStream(_make_player())
     stream._parse_route_status(line)
     assert stream.buffered_route is buffered
+
+
+@pytest.mark.parametrize("codec", [ContentType.ALAC, ContentType.AAC])
+async def test_cli_args_ask_for_aac_only(codec: ContentType) -> None:
+    """The binary is asked for AAC when the player is to be sent it, and for nothing otherwise."""
+    player = _make_player()
+    player.stream_codec = codec
+
+    args = await _build_args(player)
+
+    if codec == ContentType.AAC:
+        assert _arg_value(args, "--codec") == "aac"
+    else:
+        assert "--codec" not in args
+
+
+def test_an_aac_stream_runs_on_the_buffered_route(caplog: pytest.LogCaptureFixture) -> None:
+    """A stream the binary sends as AAC is buffered and named so, also after another route line."""
+    player = _make_player()
+    player.stream_codec = ContentType.AAC
+    stream = AirPlayStream(player)
+    stream.session = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        stream._parse_route_status(ROUTE_NATIVE)
+        assert caplog.text == ""
+        stream._parse_capabilities_status(
+            CAPABILITIES.format(requested="0x400000", aac_formats="0x400000")
+        )
+
+    assert stream.output_codec == ContentType.AAC
+    assert stream.buffered_route is True
+    assert stream.active_route == "AirPlay 2 (buffered, PTP, AAC)"
+    assert "Streaming to Player A via AirPlay 2 (buffered, PTP, AAC)" in caplog.text
+    stream.session.publish_output_plan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("route", "capabilities", "expected_route"),
+    [
+        (
+            ROUTE_NATIVE,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x0"),
+            "AirPlay 2 (native, PTP)",
+        ),
+        # the compatibility flow, which reports no formats at all
+        (
+            "[STATUS] route protocol=airplay2 flow=raop-compat timing=ntp buffered=0",
+            "[STATUS] capabilities requested=0x0 realtime_formats=0x0 realtime_known=0 "
+            "buffered_formats=0x0 buffered_known=0 aac_formats=0x0",
+            "AirPlay 2 (raop-compat, NTP)",
+        ),
+    ],
+    ids=["native", "compat"],
+)
+def test_a_receiver_that_is_not_sent_aac_gets_alac(
+    route: str, capabilities: str, expected_route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stream the binary sends as ALAC although AAC was asked for reads as the ALAC it is."""
+    player = _make_player()
+    player.stream_codec = ContentType.AAC
+    stream = AirPlayStream(player)
+    stream.session = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        stream._parse_route_status(route)
+        stream._parse_capabilities_status(capabilities)
+
+    assert stream.output_codec == ContentType.ALAC
+    assert stream.buffered_route is False
+    assert f"Streaming to Player A via {expected_route}" in caplog.text
+    # the playback details were published for AAC, before the receiver was connected
+    stream.session.publish_output_plan.assert_called_once_with(player, stream, stream.session.media)
+
+
+@pytest.mark.parametrize(
+    ("known", "line", "streaming_mode", "expected"),
+    [
+        (
+            None,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x400000"),
+            STREAMING_MODE_AUTO,
+            True,
+        ),
+        # listed for the buffered stream, but the binary knows it does not play it
+        (
+            True,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x0"),
+            STREAMING_MODE_AUTO,
+            False,
+        ),
+        # NTP timing the user forced takes no AAC, whatever the receiver takes
+        (
+            True,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x0"),
+            STREAMING_MODE_AP2_NTP,
+            True,
+        ),
+        # the compatibility flow reports nothing about the receiver
+        (
+            True,
+            "[STATUS] capabilities requested=0x0 realtime_formats=0x0 realtime_known=0 "
+            "buffered_formats=0x0 buffered_known=0 aac_formats=0x0",
+            STREAMING_MODE_AUTO,
+            True,
+        ),
+    ],
+    ids=["learned", "corrected", "ntp", "compat"],
+)
+def test_the_binary_tells_whether_a_receiver_can_be_sent_aac(
+    known: bool | None, line: str, streaming_mode: str, expected: bool
+) -> None:
+    """A native stream of either codec corrects what discovery told about AAC."""
+    player = _make_player()
+    player.streaming_mode = streaming_mode
+    player.aac_supported = known
+
+    AirPlayStream(player)._parse_capabilities_status(line)
+
+    assert player.aac_supported is expected
 
 
 def test_ntp_fallback_clears_the_buffered_route() -> None:
@@ -743,9 +854,7 @@ def test_delivery_lead_follows_the_route(
 async def test_delivery_lead_knows_the_queue_depth_the_binary_was_started_with() -> None:
     """A buffered stream reports no depth, so the one handed to the binary is what counts."""
     player = _make_player()
-    player.config.get_value = MagicMock(
-        side_effect=lambda key, default=None: 2500 if key == CONF_BUFFER_DEPTH else default
-    )
+    player.buffer_depth_ms = 2500
     stream = AirPlayStream(player)
     with patch(
         "music_assistant.providers.airplay.stream.get_cli_binary",
@@ -753,6 +862,7 @@ async def test_delivery_lead_knows_the_queue_depth_the_binary_was_started_with()
     ):
         args = await stream._build_cli_args()
     assert _arg_value(args, "--latency") == "2500"
+    assert stream.queue_depth_ms == 2500
     stream._parse_route_status("[STATUS] route protocol=airplay2 flow=native timing=ptp buffered=1")
     stream._parse_latency_status(
         "[STATUS] latency lead_ms=2000 device_min_frames=0 device_max_frames=0 warm_lead_ms=0"
@@ -946,6 +1056,54 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
         call(player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=True),
         call(player, AirPlayRemoteCommand.REPEAT, repeat_mode=RepeatMode.ALL),
     ]
+
+
+async def _connect_within_a_user_command(
+    player: MagicMock, stream: AirPlayStream, stdout: bytes = b""
+) -> None:
+    """
+    Connect the stream within the command of a user and run its readers until the process exits.
+
+    :param player: The player the stream is for.
+    :param stream: The stream to connect.
+    :param stdout: What the process writes to stdout before it exits.
+    """
+    process = MagicMock(closed=False, start=AsyncMock())
+    process.read = AsyncMock(side_effect=[stdout, b""])
+    readers: list[asyncio.Task[None]] = []
+
+    def create_task(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        # a real task, which keeps the context it is created in as the tasks of the server do
+        readers.append(task := asyncio.create_task(coro))
+        return task
+
+    player.provider.mass.create_task.side_effect = create_task
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "remove", new_callable=AsyncMock),
+    ):
+        with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+            await stream.connect()
+        await asyncio.gather(*readers)
+
+
+@pytest.mark.asyncio
+async def test_a_remote_command_does_not_carry_the_user_who_started_the_stream() -> None:
+    """A command the receiver sends is handled as the server, not as the user who played to it."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    senders: list[User | None] = []
+
+    def handle_remote_command(*_args: Any) -> None:
+        senders.append(get_current_user())
+
+    player.provider.handle_remote_command.side_effect = handle_remote_command
+
+    await _connect_within_a_user_command(player, stream, b"[EVENT] remote command=pause\n")
+
+    assert senders == [None]
 
 
 @pytest.mark.parametrize("interval_ms", [30000, -30000])
@@ -1969,6 +2127,25 @@ async def test_start_progress_anchor_uses_rebased_position() -> None:
 
 
 @pytest.mark.asyncio
+async def test_start_progress_anchor_is_never_below_zero() -> None:
+    """A source that jumped back to its start is not heard there yet."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    stream._connected.set()
+    stream._start_position = -31.4
+    with (
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send,
+        patch("music_assistant.providers.airplay.stream.asyncio.sleep", new_callable=AsyncMock),
+        patch(
+            "music_assistant.providers.airplay.stream.cli_clock_time",
+            return_value=START_UNIX_MS / 1000 + 30,
+        ),
+    ):
+        await stream._send_start_progress_anchor(START_UNIX_MS, 0)
+    send.assert_awaited_once_with("PROGRESS=0")
+
+
+@pytest.mark.asyncio
 async def test_announce_position_at_sends_the_position_of_the_current_start() -> None:
     """The receiver is sent its position once the announced instant is audible."""
     player = _make_player()
@@ -2335,6 +2512,27 @@ async def test_start_failure_does_not_outlive_its_command() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_counts_as_started_once_its_start_is_answered() -> None:
+    """A connected stream only counts as started when the binary answered its START."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    stream._handle_status_line("[STATUS] connected")
+    assert stream.connected
+    assert not stream.started
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock, return_value=True):
+        start_task = asyncio.create_task(stream.start(START_UNIX_MS, 0))
+        await asyncio.sleep(0)
+        assert not stream.started
+        stream._handle_status_line(
+            f"[STATUS] started requested_unix_ms={START_UNIX_MS} at_unix_ms={START_UNIX_MS}"
+        )
+        await start_task
+
+    assert stream.started
+
+
+@pytest.mark.asyncio
 async def test_start_returns_the_instant_the_binary_scheduled() -> None:
     """A corrected ack, not the commanded instant, is what the caller maps content onto."""
     stream = AirPlayStream(_make_player())
@@ -2549,6 +2747,83 @@ async def test_flush_clears_the_pending_stdin_depth() -> None:
         assert await flush_task is True
 
     assert stream.audio_pending_ms == 0
+
+
+@pytest.mark.asyncio
+async def test_standby_sees_written_audio_through_before_parking() -> None:
+    """
+    Audio already written reaches the binary before the standby parks it.
+
+    A parked binary reads no stdin, so audio still on its way would wait in front
+    of the flush of the resume, which can then not clear it.
+    """
+    calls: list[str] = []
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc(calls=calls)
+    stream._connected.set()
+
+    async def _record_command(command: str) -> bool:
+        calls.append(command)
+        return True
+
+    with patch.object(stream, "_write_cli_command", side_effect=_record_command):
+        assert await stream.standby(120_000) is True
+
+    assert calls == ["quiesce", "STANDBY_TIMEOUT_MS=120000\nACTION=STANDBY"]
+
+
+@pytest.mark.asyncio
+async def test_standby_fails_when_written_audio_cannot_be_seen_through() -> None:
+    """A binary that takes none of the written audio is not parked, so the caller can stop it."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc(quiesced=False)
+    stream._connected.set()
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock) as write_command:
+        assert await stream.standby(120_000) is False
+
+    write_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_standby_returns_false_when_command_not_delivered() -> None:
+    """A standby that does not reach the binary is reported, so the caller can stop the stream."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    stream._connected.set()
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock, return_value=False):
+        assert await stream.standby(120_000) is False
+
+
+@pytest.mark.asyncio
+async def test_written_audio_waits_in_the_pipe_not_in_a_buffer_of_ours() -> None:
+    """
+    The stdin of the binary has no write buffer of ours.
+
+    A write then returns once its audio is in the pipe, so a feed that stops for a
+    standby or a flush leaves at most that one write to be seen through.
+    """
+    player = _make_player()
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+    process.start = AsyncMock(return_value=None)
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    player.provider.mass.create_task.side_effect = consume_task
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch(
+            "music_assistant.providers.airplay.stream.AsyncProcess", return_value=process
+        ) as process_class,
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+    ):
+        await stream.connect()
+
+    assert process_class.call_args.kwargs["buffer_stdin"] is False
 
 
 def test_announce_started_status_records_instant_and_duration() -> None:
@@ -2957,8 +3232,16 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert stream._clock_stall_warned is True
+    assert player.ptp_clock_stalled_mode == player.streaming_mode
     player.provider.mass.config.set_protocol_value.assert_not_called()
     player.provider.mass.create_task.assert_not_called()
+
+    # a later clock that the receiver answers takes the stall back
+    stream._handle_status_line(
+        "[STATUS] clock_ready mode=ptp state=ready streak_ms=2000 exchanges=8 "
+        "ready_in_ms=0 ready_at_unix_ms=1750000002300"
+    )
+    assert player.ptp_clock_stalled_mode is None
 
     # A superseded stream's stalled clock is the newer session resetting it on
     # the receiver, not a verdict about the device: it does not report a
@@ -2971,6 +3254,7 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert superseded._clock_stall_warned is False
+    assert superseded_player.ptp_clock_stalled_mode != superseded_player.streaming_mode
 
 
 def test_native_control_failure_warns_once_and_never_touches_config(
@@ -3859,19 +4143,27 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
     """
     A device that sets a level of its own when a session starts gets its native level.
 
-    The level is the one read before the device was reached, not the one it jumped to while
-    the session was set up, and it goes out again 2 seconds later.
+    The level is the one read afresh before the device was reached, not an older one the
+    native protocol held nor the one the device jumped to while the session was set up, and
+    it goes out again 2 seconds later.
     """
     player = _make_player()
     player.owns_volume = False
     player.volume_muted = False
-    player.native_start_volume = 7
+    # a level from before the device was turned down on the device itself
+    player.native_start_volume = -15.0
+
+    async def refresh_native_start_volume() -> None:
+        # the native protocol reads the level of the device afresh before the session starts
+        player.native_start_volume = -27.975
+
+    player.refresh_native_start_volume = AsyncMock(side_effect=refresh_native_start_volume)
     stream = AirPlayStream(player)
     process = MagicMock(closed=False)
 
     async def start_process() -> None:
         # the device jumps to a level of its own as the session is set up
-        player.native_start_volume = 60
+        player.native_start_volume = -12.0
 
     def consume_task(awaitable: Any) -> MagicMock:
         awaitable.close()
@@ -3893,39 +4185,127 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
         stream._connected.set()
         await stream.wait_for_connection()
 
-    send_command.assert_awaited_once_with("VOLUME=7")
+    send_command.assert_awaited_once_with("VOLUME_DB=-27.975000")
     player.provider.mass.call_later.assert_called_once_with(
-        2, stream._resend_native_start_volume, 7, ANY
+        2, stream._resend_native_start_volume, -27.975, ANY
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_connection_sends_no_native_level_once_the_player_was_muted() -> None:
+    """A mute given through the native control while the session connects holds the level back."""
+    player = _make_player()
+    player.owns_volume = False
+    player.volume_muted = False
+    player.native_start_volume = -27.975
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+
+    async def start_process() -> None:
+        # the player is muted through its native control as the session is set up
+        player.native_start_volume = None
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    process.start = AsyncMock(side_effect=start_process)
+    player.provider.mass.create_task.side_effect = consume_task
+    player.provider.mass.call_later = MagicMock()
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
+    ):
+        await stream.connect()
+        stream._connected.set()
+        await stream.wait_for_connection()
+
+    send_command.assert_not_awaited()
+    player.provider.mass.call_later.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_connection_sends_a_level_commanded_since_the_native_level_was_read() -> (
+    None
+):
+    """
+    A volume command given through Music Assistant while the session connects wins.
+
+    The native level read before connecting is older than the command, which the native
+    protocol may not report yet, so the commanded level goes out, and its repeat is only
+    overruled by a command given after it.
+    """
+    player = _make_player()
+    player.owns_volume = False
+    player.volume_muted = False
+    # level 75, read before connecting
+    player.native_start_volume = -7.575
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+    process.start = AsyncMock()
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    player.provider.mass.create_task.side_effect = consume_task
+    player.provider.mass.call_later = MagicMock()
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
+    ):
+        await stream.connect()
+        read_at = stream._native_start_volume_read_at
+        # level 1, commanded while the session connected
+        player.commanded_start_volume.return_value = (-29.775, read_at + 1.0)
+        stream._connected.set()
+        await stream.wait_for_connection()
+
+    # a command given shortly before the read may still have been queued behind another
+    player.commanded_start_volume.assert_called_once_with(read_at - AIRPLAY_QUEUED_VOLUME_COMMAND_S)
+    send_command.assert_awaited_once_with("VOLUME_DB=-29.775000")
+    player.provider.mass.call_later.assert_called_once_with(
+        2, stream._resend_native_start_volume, -29.775, read_at + 1.0
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("native_level", "commanded", "resent"),
+    ("native_volume", "commanded", "resent"),
     [
-        (7, False, True),  # nothing changed
-        (60, False, True),  # the device set a level of its own after the first command
-        (25, True, False),  # a volume command went through Music Assistant meanwhile
+        (-27.975, False, True),  # nothing changed
+        (-12.0, False, True),  # the device set a level of its own after the first command
+        (-22.5, True, False),  # a volume command went through Music Assistant meanwhile
         (None, False, False),  # the player was muted meanwhile
     ],
 )
 async def test_native_start_volume_goes_out_again_unless_overruled(
-    native_level: int | None, commanded: bool, resent: bool
+    native_volume: float | None, commanded: bool, resent: bool
 ) -> None:
     """The repeat corrects the device itself, but never undoes a volume set meanwhile."""
     player = _make_player()
-    player.native_start_volume = native_level
+    player.native_start_volume = native_volume
     player.volume_commanded_since = MagicMock(return_value=commanded)
     stream = AirPlayStream(player)
 
     with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
-        await stream._resend_native_start_volume(7, 123.0)
+        await stream._resend_native_start_volume(-27.975, 123.0)
 
     if resent:
-        send_command.assert_awaited_once_with("VOLUME=7")
+        send_command.assert_awaited_once_with("VOLUME_DB=-27.975000")
     else:
         send_command.assert_not_awaited()
-    if native_level is not None:
+    if native_volume is not None:
         player.volume_commanded_since.assert_called_once_with(123.0)
 
 
@@ -4577,6 +4957,26 @@ async def test_unexpected_death_of_sendspin_bridge_stream_does_not_restart_a_que
     await _run_unexpected_process_death(player)
 
     player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_lost_stream_does_not_restart_its_queue_as_the_user_who_started_it() -> None:
+    """The queue of a lost stream restarts as the server, not as the user who played to it."""
+    player = _make_player()
+    stream = _queue_stream(player)
+    restarters: list[User | None] = []
+
+    def restart_lost_flow_stream(*_args: Any) -> bool:
+        restarters.append(get_current_user())
+        return True
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.side_effect = (
+        restart_lost_flow_stream
+    )
+
+    await _connect_within_a_user_command(player, stream)
+
+    assert restarters == [None]
 
 
 @pytest.mark.asyncio
@@ -5579,6 +5979,24 @@ def test_content_cut_after_a_new_anchor_is_not_reconciled() -> None:
     assert stream._start_position == 30.0
 
 
+def test_a_moved_position_counts_from_the_start_of_the_stream_itself() -> None:
+    """A member that joined later reports what it plays, and tells it to the receiver."""
+    player = _make_player()
+    player.corrected_elapsed_time = 42.0
+    stream = AirPlayStream(player)
+    # it joined 30 s into the source, and played 12 s since
+    stream._start_position = 30.0
+    stream._start_ack = (START_UNIX_MS, START_UNIX_MS + 5)
+
+    with patch.object(stream, "announce_position_at") as announce:
+        stream.move_position(100.5)
+
+    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 142.5
+    announce.assert_called_once_with(START_UNIX_MS + 5)
+    stream._update_elapsed(13.0)
+    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 143.5
+
+
 def test_content_cut_status_line_tolerates_malformed_line() -> None:
     """A malformed content_cut line is dropped instead of raising or rebasing."""
     stream = AirPlayStream(_make_player())
@@ -5650,7 +6068,7 @@ async def test_auth_failed_surfaces_authentication_failed_error() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["auth_required", "auth_failed"])
 async def test_refused_connection_is_not_reported_as_a_password_problem(code: str) -> None:
-    """A device that turns the handshake away points at pairing, not at a password."""
+    """A device that refuses the connection points at its speaker access and pairing, not at a password."""
     stream = AirPlayStream(_make_player())
     stream._handle_status_line(f'[STATUS] error code={code} http=403 detail="refused"')
     stream._process_ended.set()
@@ -5662,6 +6080,7 @@ async def test_refused_connection_is_not_reported_as_a_password_problem(code: st
         await stream.wait_for_connection()
 
     assert err.value.translation_key == "connection_refused"
+    assert "speaker access" in str(err.value)
 
 
 @pytest.mark.asyncio

@@ -86,7 +86,7 @@ async def _crossfades(
     current = flow_queue_item("item-1", "Current")
     following = flow_queue_item("item-2", "Following")
     for item in (current, following):
-        item.queue_id = player_id
+        item.queue_id = mass.player_queues.queue_id_for(player_id)
         item.origin = None
 
     async def _item_stream(
@@ -114,6 +114,6 @@ async def _crossfades(
             standard_crossfade_duration=STANDARD_CROSSFADE_DURATION,
         )
     )
-    if handover := audio._crossfade_handover.pop(player_id, None):
+    if handover := audio._crossfade_handover.pop(current.queue_id, None):
         await handover.close()
     return mixer.build.await_count == 1

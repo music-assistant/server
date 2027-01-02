@@ -1215,6 +1215,7 @@ def test_a_step_after_the_start_was_measured_is_the_start_error_from_then_on() -
 
     assert loop.start_error_ms == pytest.approx(103.5)
     assert loop.start_final
+    assert not loop.output_shown
     jump = round(103.5 * 44.1) + early
     assert loop.pending_jump == jump
     out = loop.process(_source(STEP_RATE, STEP_RATE))
@@ -1276,6 +1277,132 @@ def test_a_start_without_a_step_after_it_was_measured_keeps_its_start_error(
     assert loop.start_final
     assert loop.start_error_ms == pytest.approx(start_error_ms)
     assert loop.pending_jump == round(start_error_ms * sample_rate / 1000)
+    assert not loop.output_shown
+
+
+# ---------------------------------------------------------------- SyncLoop: an output that holds audio
+
+# As recorded of squeezelite on PulseAudio, up to its elapsed time dropping back and from
+# there on: an output that holds two seconds, and one that holds a third of a second.
+LONG_OUTPUT = (
+    [
+        *[(0, -233), (0, 19), (264, 270), (515, 521), (766, 772), (1018, 1024)],
+        *[(1268, 1274), (1520, 1526), (1771, 1777)],
+    ],
+    [(63, 2028), (316, 2279), (571, 2531), (611, 2571)],
+)
+SHORT_OUTPUT = (
+    [
+        *[(0, -189), (0, 0), (0, 51), (98, 102), (151, 155), (202, 206), (254, 258)],
+        *[(305, 309), (357, 361)],
+    ],
+    [(286, 612), (536, 862), (787, 1113)],
+)
+
+
+@pytest.mark.parametrize(
+    ("recording", "first_error_ms", "start_error_ms"),
+    [(LONG_OUTPUT, 5.5, 1960.5), (SHORT_OUTPUT, 3.5, 325.5)],
+)
+def test_what_the_output_of_a_player_holds_is_its_start_error(
+    recording: tuple[list[tuple[int, int]], list[tuple[int, int]]],
+    first_error_ms: float,
+    start_error_ms: float,
+) -> None:
+    """A player seems to be on time until it played more than its output holds."""
+    loop = SyncLoop(RATE, FRAME_SIZE, START_US, start_jump_ms=1.0, told_us=START_US)
+    held, heard = recording
+    _replay(loop, held)
+    assert loop.start_error_ms == pytest.approx(first_error_ms)
+    shown = [loop.output_shown]
+
+    _replay(loop, heard[:-1])
+    # the drop tells that it holds audio, and that its start is to be measured again
+    shown.append(loop.output_shown)
+    assert shown == [False, True]
+    assert loop.start_error_ms is None
+    assert not loop.start_final
+    _replay(loop, heard[-1:])
+
+    assert loop.start_error_ms == pytest.approx(start_error_ms)
+
+
+@pytest.mark.parametrize(
+    ("offset_ms", "held", "heard", "start_error_ms"),
+    [
+        (
+            1984,
+            [
+                *[(0, -2257), (0, -1962), (262, -1712), (513, -1461), (763, -1211), (1013, -961)],
+                *[(1265, -709), (1517, -457), (1767, -207)],
+            ],
+            [(19, 45), (271, 297), (520, 547), (773, 799)],
+            77.5 / 3,
+        ),
+        (
+            325,
+            [
+                *[(0, -603), (0, -325), (0, -275), (96, -223), (147, -172), (199, -120)],
+                *[(251, -68), (303, -16), (353, 34), (403, 84)],
+            ],
+            [(128, 134), (180, 186), (231, 237), (283, 289), (332, 339)],
+            17.5 / 3,
+        ),
+    ],
+)
+def test_a_player_that_is_told_early_is_not_measured_before_its_output_is_full(
+    offset_ms: int,
+    held: list[tuple[int, int]],
+    heard: list[tuple[int, int]],
+    start_error_ms: float,
+) -> None:
+    """Its reports seem as early as it was told until then, which is no start error."""
+    told_us = START_US - offset_ms * 1000
+    loop = SyncLoop(RATE, FRAME_SIZE, START_US, start_jump_ms=1.0, told_us=told_us)
+    _replay(loop, held)
+    assert loop.start_reports == ()
+    assert loop.pending_jump == 0
+
+    _replay(loop, heard)
+
+    assert loop.output_shown
+    assert loop.start_error_ms == pytest.approx(start_error_ms)
+
+
+def test_a_player_whose_output_holds_nothing_any_more_is_measured_once_it_settled() -> None:
+    """A player that was told two seconds early and is heard at once starts that early."""
+    loop = SyncLoop(RATE, FRAME_SIZE, START_US, start_jump_ms=1.0, told_us=START_US - 2_000_000)
+    _replay(loop, [(at_ms + 1990, at_ms) for at_ms in range(-1500, 1000, 250)])
+    assert loop.start_error_ms is None
+
+    _replay(loop, [(at_ms + 1990, at_ms) for at_ms in range(1000, 1750, 250)])
+
+    assert loop.start_error_ms == pytest.approx(-1990.5)
+    assert not loop.output_shown
+
+
+@pytest.mark.parametrize(
+    "reports",
+    [
+        # stalls for a second and a half after 750 ms, which shows once it plays on
+        [*((at, at + 10) for at in range(0, 2500, 250)), (1000, 2510), (1250, 2760)],
+        # starts over after longer than any output holds
+        [(5240, 5250), (5490, 5500), (5740, 5750), (40, 6000), (290, 6250)],
+        # still reports the stream before, then this one
+        [(3000, 100), (3050, 150), (0, 200), (50, 250), (100, 300)],
+        # a WiiM that steps its position by 198 ms before its start is measured
+        [(0, 5), (51, 56), (101, 106), (152, 157), (202, 207), (55, 258), (105, 308), (156, 359)],
+    ],
+)
+def test_other_reports_that_fall_behind_are_not_of_an_output_that_holds_audio(
+    reports: list[tuple[int, int]],
+) -> None:
+    """Only a player that drops back to next to nothing after a while shows what its output holds."""
+    loop = SyncLoop(RATE, FRAME_SIZE, START_US, start_jump_ms=1.0, told_us=START_US)
+
+    _replay(loop, reports)
+
+    assert not loop.output_shown
 
 
 # ---------------------------------------------------------------- SyncLoop: clock jumps

@@ -6,6 +6,7 @@ Used for retrieval of synchronized lyrics.
 
 from __future__ import annotations
 
+import asyncio
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,12 +18,14 @@ from music_assistant_models.media_items import MediaItemMetadata, Track
 
 from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.provider_proxy import wait_for_background_share
 from music_assistant.helpers.throttle_retry import (
     ThrottlerManager,
     parse_retry_after,
     throttle_with_retries,
 )
 from music_assistant.models.metadata_provider import MetadataProvider
+from music_assistant.providers.lrclib.lyricsfile import parse_lyricsfile
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -69,10 +72,8 @@ class LrclibProvider(MetadataProvider):
         # Only use strict throttling if using the default API
         # Background scans get a single attempt: metadata enrichment retries the track later.
         if self.api_url == DEFAULT_API_URL:
-            self.throttler = ThrottlerManager(
-                rate_limit=1, period=30, low_priority_retry_attempts=1
-            )
-            self.logger.debug("Using default API with standard throttling (1 request per 30s)")
+            self.throttler = ThrottlerManager(rate_limit=1, period=2, low_priority_retry_attempts=1)
+            self.logger.debug("Using default API with standard throttling (1 request per 2s)")
         else:
             # Less strict throttling for custom API endpoint
             self.throttler = ThrottlerManager(rate_limit=1, period=1, low_priority_retry_attempts=1)
@@ -82,7 +83,7 @@ class LrclibProvider(MetadataProvider):
 
     async def get_track_metadata(self, track: Track) -> MediaItemMetadata | None:
         """Retrieve synchronized lyrics for a track."""
-        if track.metadata and track.metadata.lrc_lyrics:
+        if track.metadata and (track.metadata.lrc_lyrics or track.metadata.word_lyrics):
             self.logger.debug(
                 "Synchronized lyrics already exist for %s, skipping LRCLIB lookup for this track.",
                 track.name,
@@ -119,12 +120,15 @@ class LrclibProvider(MetadataProvider):
         self.logger.debug("Searching lyrics (sync-ed preferred) with params: %s", search_params)
 
         if data := await self._get_data(**search_params):
-            synced_lyrics = data.get("syncedLyrics")
-
-            if synced_lyrics:
-                metadata = MediaItemMetadata()
+            metadata = MediaItemMetadata()
+            if synced_lyrics := data.get("syncedLyrics"):
                 metadata.lrc_lyrics = synced_lyrics
-
+            if data.get("hasWordSync") and (lyricsfile := data.get("lyricsfile")):
+                if word_lyrics := await asyncio.to_thread(
+                    parse_lyricsfile, lyricsfile, self.logger
+                ):
+                    metadata.word_lyrics = [word_lyrics]
+            if metadata.lrc_lyrics or metadata.word_lyrics:
                 self.logger.debug("Found synchronized lyrics for %s by %s", track.name, artist_name)
                 return metadata
 
@@ -157,6 +161,7 @@ class LrclibProvider(MetadataProvider):
 
     @use_cache(3600 * 24 * 14)  # Cache for 14 days
     @throttle_with_retries
+    @wait_for_background_share
     async def _get_data(self, /, **params: Any) -> dict[str, Any] | None:
         """Get data from LRCLib API with throttling and retries."""
         headers = {"User-Agent": MASS_USER_AGENT}

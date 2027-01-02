@@ -1,0 +1,9 @@
+{
+  "type": "audio_analysis",
+  "domain": "unsupported_analysis",
+  "name": "Unsupported analysis",
+  "description": "Analysis provider that runs on no machine, for the boot test of the analysis worker.",
+  "codeowners": ["@music-assistant"],
+  "multi_instance": false,
+  "builtin": false
+}

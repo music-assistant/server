@@ -14,12 +14,13 @@ order is verified end-to-end.
 
 from __future__ import annotations
 
+import random
 from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import ArtistType, MediaType, QueueOption
+from music_assistant_models.enums import ArtistType, MediaType, PlayerType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
@@ -38,13 +39,13 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import (
     ORDERED_MEDIA_TYPES,
     ArtistOrder,
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 # the album the user starts, in its own track order
 ALBUM_TRACKS = ["t1", "t2", "t3", "t4"]
@@ -162,11 +163,11 @@ def _controller(**queue_kwargs: Any) -> Any:
 
     :param queue_kwargs: Overrides for the queue this controller is set up with.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
@@ -179,7 +180,9 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
     ctrl._managed_pool.fill = AsyncMock(
-        side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
+        side_effect=lambda *_args, **_kwargs: [
+            ResolvedItem(_track(item_id)) for item_id in ALBUM_TRACKS
+        ]
     )
     ctrl._managed_pool.blend = AsyncMock(return_value=[])
     ctrl._smart_shuffle = Mock()
@@ -212,7 +215,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl._media_resolver._album_tracks_in_turn = AsyncMock(
         side_effect=lambda *_args: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
-    ctrl._media_resolver._shuffled_artist_tracks = AsyncMock(
+    ctrl._media_resolver._selected_artist_tracks = AsyncMock(
         side_effect=lambda *_args: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
     ctrl._media_resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")
@@ -226,6 +229,17 @@ def _controller(**queue_kwargs: Any) -> Any:
     )
     ctrl._queue_data = {"q1": PlayerQueueData(queue=queue)}
     return ctrl
+
+
+def _resolve_ranked_artist(ctrl: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the real media resolver play an artist outside the library, with four top tracks."""
+    # a shuffle by the resolver would show up as a reversed batch
+    monkeypatch.setattr(random, "shuffle", list.reverse)
+    ctrl.mass.music.artists.get_library_item_by_prov_id = AsyncMock(return_value=None)
+    ctrl.mass.music.artists.top_tracks = AsyncMock(
+        return_value=[_track(item_id) for item_id in ALBUM_TRACKS]
+    )
+    ctrl._media_resolver = MediaResolver(ctrl)
 
 
 def _queue(ctrl: Any) -> PlayerQueue:
@@ -425,7 +439,7 @@ async def test_an_artist_added_to_a_dynamic_queue_is_not_looked_up() -> None:
 
 
 async def test_an_artist_without_albums_keeps_the_queue_shuffle() -> None:
-    """An artist with no albums to play gets shuffled tracks, so the queue's shuffle stays on."""
+    """An artist with no albums to play gets its tracks, so the queue's shuffle stays on."""
     ctrl = _controller(shuffle_enabled=True)
     ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
     ctrl._media_resolver._artist_albums = AsyncMock(return_value=[])
@@ -446,7 +460,7 @@ async def test_an_artist_played_as_shuffled_tracks_keeps_the_queue_shuffle() -> 
 
 
 async def test_an_artist_played_as_top_tracks_keeps_the_queue_shuffle() -> None:
-    """The top tracks selection plays shuffled tracks under an album order too."""
+    """The top tracks selection plays tracks under an album order too."""
     ctrl = _controller(shuffle_enabled=True)
     ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
     ctrl._media_resolver.mass.config.get_raw_core_config_value = Mock(return_value="top_tracks")
@@ -454,6 +468,57 @@ async def test_an_artist_played_as_top_tracks_keeps_the_queue_shuffle() -> None:
     await ctrl.play_media("q1", _artist(), QueueOption.REPLACE)
 
     assert _queue(ctrl).shuffle_enabled is True
+
+
+@pytest.mark.parametrize("option", START_OPTIONS)
+async def test_an_artists_top_tracks_play_in_rank_order_without_shuffle(
+    option: QueueOption, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the queue's shuffle off, an artist's top tracks are queued as they are ranked."""
+    ctrl = _controller(shuffle_enabled=False)
+    _resolve_ranked_artist(ctrl, monkeypatch)
+
+    await ctrl.play_media("q1", _artist(), option)
+
+    assert _queue(ctrl).shuffle_enabled is False
+    assert _played_order(ctrl) == ALBUM_TRACKS
+
+
+@pytest.mark.parametrize(
+    ("queue_shuffle", "requested"), [(True, None), (False, True)], ids=["queue", "request"]
+)
+async def test_shuffle_mixes_an_artists_top_tracks(
+    queue_shuffle: bool, requested: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shuffle, set or asked for, mixes the top tracks; switching it off restores the ranking."""
+    ctrl = _controller(shuffle_enabled=queue_shuffle)
+    _resolve_ranked_artist(ctrl, monkeypatch)
+
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE, shuffle=requested)
+
+    assert _queue(ctrl).shuffle_enabled is True
+    assert _played_order(ctrl) == ["t4", "t3", "t2", "t1"]
+
+    # the first track plays, so only the tracks behind it are put back in order
+    _queue(ctrl).current_index = 0
+    await ctrl.set_shuffle("q1", False)
+    assert _played_order(ctrl) == ["t4", "t1", "t2", "t3"]
+
+
+async def test_switching_shuffle_on_and_off_restores_the_ranking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shuffle switched on and off again leaves the upcoming top tracks in rank order."""
+    ctrl = _controller(shuffle_enabled=False)
+    _resolve_ranked_artist(ctrl, monkeypatch)
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE)
+    _queue(ctrl).current_index = 0
+
+    await ctrl.set_shuffle("q1", True)
+    assert _played_order(ctrl) == ["t1", "t4", "t3", "t2"]
+
+    await ctrl.set_shuffle("q1", False)
+    assert _played_order(ctrl) == ALBUM_TRACKS
 
 
 @pytest.mark.parametrize("artist_type", [ArtistType.AUTHOR, ArtistType.NARRATOR])

@@ -41,6 +41,9 @@ class ChromecastProvider(PlayerProvider):
 
     protocol_priority: ClassVar[int | None] = 30
     mz_mgr: MultizoneManager | None = None
+    # the browser holds on to the zeroconf instance for the network of the players
+    reload_on_streams_network_change = True
+
     browser: CastBrowser | None = None
     _discover_lock: threading.Lock
 
@@ -68,7 +71,7 @@ class ChromecastProvider(PlayerProvider):
                 remove_callback=self._on_chromecast_removed,
                 update_callback=self._on_chromecast_discovered,
             ),
-            self.mass.discovery.aiozc.zeroconf,
+            self.mass.discovery.player_aiozc.zeroconf,
             known_hosts=manual_ip_config,
         )
         self._discovery_running = False
@@ -131,6 +134,20 @@ class ChromecastProvider(PlayerProvider):
         # so realign pychromecast's logger here
         if f"values/{CONF_LOG_LEVEL}" in changed_keys:
             self._set_pychromecast_log_level()
+
+    def get_cast_info(self, device_id: str) -> CastInfo | ChromecastInfo | None:
+        """
+        Return what is known about a Cast device on the network, None if it was never seen.
+
+        :param device_id: The UUID of the device, which needs no player of its own.
+        """
+        # a group can list its members by an id without dashes
+        uuid = UUID(device_id)
+        if isinstance(castplayer := self.get_protocol(str(uuid)), ChromecastPlayer):
+            return castplayer.cast_info
+        # a disabled player and the speakers of a stereo pair are only known to the discovery
+        assert self.browser is not None  # for type checking
+        return self.browser.devices.get(uuid)
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this provider to include in diagnostics reports."""
@@ -237,7 +254,7 @@ class ChromecastProvider(PlayerProvider):
             self.logger.debug("Discovered new chromecast %s", disc_info)
 
             cast_info = ChromecastInfo.from_cast_info(disc_info)
-            cast_info.fill_out_missing_chromecast_info(self.mass.discovery.aiozc.zeroconf)
+            cast_info.fill_out_missing_chromecast_info(self.mass.discovery.player_aiozc.zeroconf)
             if cast_info.is_dynamic_group:
                 self.logger.debug("Discovered a dynamic cast group which will be ignored.")
                 return
@@ -311,7 +328,8 @@ class ChromecastProvider(PlayerProvider):
             castplayer.last_multichannel_check = time.monotonic()
             cast_info = ChromecastInfo.from_cast_info(disc_info)
             await asyncio.to_thread(
-                cast_info.fill_out_missing_chromecast_info, self.mass.discovery.aiozc.zeroconf
+                cast_info.fill_out_missing_chromecast_info,
+                self.mass.discovery.player_aiozc.zeroconf,
             )
             if cast_info.is_multichannel_child and self.get_protocol(protocol_id):
                 self.logger.info(

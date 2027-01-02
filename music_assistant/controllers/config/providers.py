@@ -12,6 +12,7 @@ from music_assistant_models.auth import Scope, UserRole, UserSummary
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
+    ConfigValueOption,
     ConfigValueType,
     ProviderAccess,
     ProviderConfig,
@@ -43,6 +44,7 @@ from music_assistant.constants import (
     CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
     CONF_ENTRY_LIBRARY_SYNC_RADIOS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
+    CONF_ENTRY_TAKE_OVER_PLAYBACK,
     CONF_PLAYER_PROTOCOLS,
     CONF_PROVIDERS,
     DEFAULT_PROVIDER_CONFIG_ENTRIES,
@@ -56,7 +58,7 @@ from music_assistant.controllers.config.helpers import (
     _unavailable_provider_config,
     _with_translation_owner,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.provider_access import (
     source_access,
@@ -292,7 +294,7 @@ class ProviderConfigMixin:
             return []
         if isinstance(result, ConfigActionResult):
             result.translation_owner = result.translation_owner or f"provider.{provider.domain}"
-            return without_insecure_open_url(provider, result)
+            return checked_action_result(provider, result)
         return self._wrap_provider_config_entries(provider, result)
 
     def seed_stored_config_values(self, config: ProviderConfig) -> None:
@@ -785,10 +787,18 @@ class ProviderConfigMixin:
         await self.mass.load_provider_config(config)
 
     async def _update_provider_config(
-        self, instance_id: str, values: dict[str, ConfigValueType]
+        self,
+        instance_id: str,
+        values: dict[str, ConfigValueType],
+        also_offer: dict[str, ConfigValueOption] | None = None,
     ) -> ProviderConfig:
-        """Update ProviderConfig."""
+        """Update ProviderConfig, also accepting the choices in also_offer for their entries."""
         config = await self.get_provider_config(instance_id)
+        for key, option in (also_offer or {}).items():
+            entry = config.values.get(key)
+            # an entry without options takes any value already
+            if entry and entry.options and option.value not in {o.value for o in entry.options}:
+                entry.options = [*entry.options, option]
         conf_key = f"{CONF_PROVIDERS}/{config.instance_id}"
         stored_values = (self.get(conf_key) or {}).get("values", {})
         changed_keys = config.update(values)
@@ -1058,8 +1068,15 @@ class ProviderConfigMixin:
         extra_entries = self._build_sync_entries(
             provider.manifest, provider.supported_features, provider
         )
+        # only for an account that plays on one player at a time
+        take_over_entries = (
+            [CONF_ENTRY_TAKE_OVER_PLAYBACK]
+            if isinstance(provider, MusicProvider) and provider.max_concurrent_streams == 1
+            else []
+        )
         all_entries = [
             *DEFAULT_PROVIDER_CONFIG_ENTRIES,
+            *take_over_entries,
             *extra_entries,
             *provider_entries,
         ]

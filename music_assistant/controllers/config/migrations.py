@@ -6,11 +6,13 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeIs
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     CrossfadeMode,
+    IdentifierType,
+    ProviderType,
     TaskScheduleType,
     VolumeNormalizationMode,
 )
@@ -20,8 +22,10 @@ from music_assistant.constants import (
     CONF_AI,
     CONF_AI_DEFAULT_ENGINES_MIGRATED,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_ANALYSIS_SPEED,
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
+    CONF_BIND_IP,
     CONF_CACHED_ARP_MAC,
     CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_CORE,
@@ -30,20 +34,26 @@ from music_assistant.constants import (
     CONF_DEFAULT_IMAGE_ENGINE,
     CONF_DEFAULT_SPEECH_ENGINE,
     CONF_DEFAULT_TEXT_ENGINE,
+    CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_ENABLE_ICY_METADATA,
     CONF_ENABLED,
     CONF_ICON,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
+    CONF_PLAYER_DSP_PRESETS,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
@@ -60,12 +70,16 @@ from music_assistant.constants import (
     CONF_SMART_FADES_MODE,
     CONF_SYNC_ADJUST,
     CONF_UNDERLYING_PLAYER_ID,
+    CONF_VALUE_ALL_NETWORKS,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
+    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     MIN_CROSSFADE_DURATION,
     SAME_AS_PLAYBACK_QUALITY,
+    WILDCARD_BIND_IPS,
+    AnalysisSpeed,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -75,9 +89,11 @@ from music_assistant.controllers.config.player_split import (
     migrate_player_split,
     remove_player_records_of_older_versions,
 )
+from music_assistant.controllers.metadata.constants import MISSING_METADATA_SCAN_TASK_ID
 from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQUEUE_SELECT_ARTIST
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
+from music_assistant.helpers.upnp import get_sonos_zone
 from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.providers.filesystem_local.constants import (
     CONF_FILE_NAMES_REREAD_DUE,
@@ -97,9 +113,6 @@ LOGGER = logging.getLogger(__name__)
 # removed automatic-player-selection sentinel of the connected-player plugins, only
 # referenced by their migration
 LEGACY_PLAYER_ID_AUTO = "__auto__"
-
-# shared prefix of the removed per-player Bose SoundTouch preset keys
-LEGACY_BOSE_PRESET_KEY_PREFIX = "preset_"
 
 # removed MSX Bridge provider config keys, only referenced by their migration
 LEGACY_MSX_BRIDGE_KEYS = ("enable_player_grouping", "enable_sendspin_bridge")
@@ -160,6 +173,27 @@ LEGACY_CLICK_ACTION_KEYS = (
     "default_click_action_radio",
     "default_click_action_podcast_episode",
 )
+
+# removed web server setting for creating a user at a Home Assistant sign-in, only referenced by
+# its migration
+LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY = "auth_allow_self_registration"
+
+# removed discovery setting for a UPnP search by broadcast, only referenced by its migration
+LEGACY_UPNP_NETWORK_SCAN_KEY = "upnp_network_scan"
+
+# removed discovery setting for the interfaces mDNS runs on, only referenced by its migration
+LEGACY_ZEROCONF_INTERFACES_KEY = "zeroconf_interfaces"
+
+# removed setting for the number of tracks the background scan analyzes at once, only referenced
+# by its migration
+LEGACY_BACKGROUND_SCAN_CONCURRENCY_KEY = "background_scan_concurrency"
+
+# removed network settings of single providers by provider domain, only referenced by their
+# migration
+LEGACY_PROVIDER_NETWORK_KEYS = {
+    "lifx_entertainment": "broadcast_address",
+    "vban_receiver": CONF_BIND_IP,
+}
 
 # removed setting of the Local files sources for a track without an album artist tag and the
 # values that built albums another way than the rule that took its place, only referenced by
@@ -600,7 +634,6 @@ PROVIDER_SETUP_FLOW_KEYS: dict[str, tuple[str, ...]] = {
     "tidal": ("auth_token", "refresh_token", "expiry_time", "user_id"),
     "tunein": ("username",),
     "vban_receiver": (
-        "bind_ip",
         "bind_port",
         "sender_host",
         "vban_stream_name",
@@ -667,7 +700,7 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # provider key whose config had already been removed (e.g. removing an unsupported provider
     # while a load/retry was still in flight), leaving an entry with only a last_error and no
     # 'domain'. Such stubs are dead data and crash get_provider_configs on startup.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     all_provider_configs = data.get(CONF_PROVIDERS, {})
     if isinstance(all_provider_configs, dict):
         orphaned = [
@@ -681,34 +714,29 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
             changed = True
 
     # Move queue-scoped settings (crossfade duration, volume normalization) from the per-player
-    # config to the new per-queue config (queue_id == player_id, so the id maps 1:1).
-    # TODO: remove after 2.11 release
+    # config to the new per-queue config, under the player id: the queue of the player moves
+    # them to its own id when the player registers.
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_queue_settings(data):
         changed = True
 
     # Promote local_audio attribution stubs to regular players and fold the settings of
     # their (now obsolete) universal player wrappers back onto them.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_local_audio_attribution_stubs(data):
         changed = True
 
     # Give Apple TVs paired before native power control existed the current
     # default ("native") instead of the stale "none" that hid their power button.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_airplay_apple_power_control(data):
         changed = True
 
         # Move player-owned credential/pairing keys (AirPlay creds, Fully Kiosk / MPD password)
     # from the player config `values` into the player's encrypted `setup_data`, so those reads
     # switch to Player.get_setup_value now that pairing/credentials are owned by the setup flows.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_setup_data(data):
-        changed = True
-
-    # Drop the per-player Bose SoundTouch preset mappings; presets are now mapped once on
-    # the provider config and shared by all its speakers.
-    # TODO: remove after 2.11 release
-    if _migrate_bose_soundtouch_presets(data):
         changed = True
 
     # Rewrite stored player icons from legacy values (mdi-* names and pre-1.0 picker
@@ -745,6 +773,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # artists; the provider heals and clears the marker on its next album sync.
     # TODO: remove after 2.13 release
     if _migrate_emby_album_artists_heal(data):
+        changed = True
+
+    # Mark each music provider instance so the music controller moves its library sync tasks
+    # still on the former 12 hour default to 24 hours once it loads, if it is a streaming provider.
+    # TODO: remove after 2.13 release
+    if _migrate_library_sync_schedule(data):
         changed = True
 
     # Drop the nicovideo mail/password/MFA credentials, which are no longer used since the
@@ -920,6 +954,54 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # a shorter crossfade was never played.
     # TODO: remove after 2.13 release
     if _migrate_crossfade_duration_minimum(data):
+        changed = True
+
+    # Move the DSP input and output gains, which no longer play, into Gain filters, once.
+    # TODO: remove after 2.13 release
+    if _migrate_dsp_gains(data):
+        changed = True
+
+    # Give stored DSP configs and presets the Safety Limiter a new config starts with, once.
+    # TODO: remove after 2.13 release
+    if _migrate_dsp_default_limiter(data):
+        changed = True
+
+    # Give every stored Sonos speaker the zone of its chassis, which rules out the output of
+    # another zone while the speaker is away. It reads the split tree, so it runs after the split.
+    # TODO: remove after 2.13 release
+    if _migrate_sonos_zones(data):
+        changed = True
+
+    # Move the web server setting for creating a user at a Home Assistant sign-in to the option
+    # of that sign-in method.
+    # TODO: remove after 2.13 release
+    if _migrate_self_registration_to_hass_auth(data):
+        changed = True
+
+    # Drop the stored value of the removed network scan of the UPnP discovery.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_upnp_network_scan(data):
+        changed = True
+
+    # Move the mDNS interface setting of the discovery to the network setting that took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_zeroconf_interfaces_to_player_network(data):
+        changed = True
+
+    # Move the missing metadata scan from its former daily default to hourly.
+    # TODO: remove after 2.13 release
+    if _migrate_missing_metadata_scan_hourly(data):
+        changed = True
+
+    # Drop the stored values of the removed network settings of the VBAN receiver and LIFX.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_provider_network_settings(data):
+        changed = True
+
+    # Move a stored number of tracks the background scan analyzes at once to the analysis speed
+    # setting that took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_background_scan_concurrency_to_analysis_speed(data):
         changed = True
 
     return changed
@@ -1770,41 +1852,6 @@ def _migrate_msx_bridge_settings(data: dict[str, Any]) -> bool:
     return changed
 
 
-def _migrate_bose_soundtouch_presets(data: dict[str, Any]) -> bool:
-    """
-    Remove the per-player Bose SoundTouch preset mappings.
-
-    The physical preset buttons are now mapped once on the provider config, so the same
-    button plays the same content on every speaker. The old per-player values are dropped
-    rather than promoted: several speakers can hold conflicting mappings and there is no
-    correct winner, so the user maps the buttons once more on the provider.
-    """
-    all_player_configs = data.get(CONF_PLAYERS, {})
-    if not isinstance(all_player_configs, dict):
-        return False
-    changed = False
-    for player_id, player_cfg in all_player_configs.items():
-        if not isinstance(player_cfg, dict):
-            continue
-        if str(player_cfg.get("provider", "")).split("--", 1)[0] != "bose_soundtouch":
-            continue
-        values = player_cfg.get("values")
-        if not isinstance(values, dict):
-            continue
-        preset_keys = [key for key in values if key.startswith(LEGACY_BOSE_PRESET_KEY_PREFIX)]
-        if not preset_keys:
-            continue
-        for key in preset_keys:
-            del values[key]
-        LOGGER.info(
-            "Removed the per-player preset mappings for Bose SoundTouch player %s; "
-            "map the preset buttons on the provider settings instead",
-            player_id,
-        )
-        changed = True
-    return changed
-
-
 _PLAYER_SETUP_DATA_KEYS: dict[str, tuple[str, ...]] = {
     "airplay": (
         "raop_credentials",
@@ -1948,6 +1995,41 @@ def _migrate_apple_music_sync_schedule(data: dict[str, Any]) -> bool:
     return True
 
 
+def _migrate_missing_metadata_scan_hourly(data: dict[str, Any]) -> bool:
+    """
+    Move the missing metadata scan from its former daily default to hourly, once.
+
+    The tasks controller stores the full schedule of every scheduled task, so a changed default
+    never reaches existing installs. Guarded by CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED so a
+    daily schedule the user picks afterwards is kept. Returns True when the settings were
+    modified, including the first run's marker.
+    """
+    if data.get(CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED):
+        return False
+    core_cfg = data.get(CONF_CORE)
+    tasks_cfg = core_cfg.get("tasks") if isinstance(core_cfg, dict) else None
+    task_states = tasks_cfg.get(TASK_STATE_CONFIG_KEY) if isinstance(tasks_cfg, dict) else None
+    state = (
+        task_states.get(MISSING_METADATA_SCAN_TASK_ID) if isinstance(task_states, dict) else None
+    )
+    schedule = state.get("schedule") if isinstance(state, dict) else None
+    every = schedule.get("every") if isinstance(schedule, dict) else None
+    if (
+        isinstance(schedule, dict)
+        and schedule.get("type") == TaskScheduleType.DAILY.value
+        # the former default ran every day, a longer interval is the user's choice
+        and not (isinstance(every, int) and every > 1)
+    ):
+        schedule["type"] = TaskScheduleType.HOURLY.value
+        schedule["every"] = 1
+        schedule.pop("hour", None)
+        schedule.pop("minute", None)
+        LOGGER.info("Moved the missing metadata scan to an hourly schedule")
+    # claim the marker even when nothing moved, so a daily schedule picked later is kept
+    data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] = True
+    return True
+
+
 def _migrate_emby_album_artists_heal(data: dict[str, Any]) -> bool:
     """Mark each Emby provider instance for a one-time album artist heal, once."""
     if data.get(CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED):
@@ -1968,6 +2050,42 @@ def _migrate_emby_album_artists_heal(data: dict[str, Any]) -> bool:
         return False
     LOGGER.info("Scheduled an album artist heal for %d Emby provider(s)", marked)
     data[CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED] = True
+    return True
+
+
+def _migrate_library_sync_schedule(data: dict[str, Any]) -> bool:
+    """
+    Mark each music provider instance for a move of its library sync schedule, once.
+
+    The tasks controller stores the full schedule of every scheduled task, so a changed default
+    never reaches existing installs. Whether a provider streams is only known once it loads,
+    so the music controller acts on the marker and clears it. Guarded by
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED so a 12 hour schedule the user picks afterwards is kept.
+    Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS, {})
+    if not isinstance(all_provider_configs, dict):
+        all_provider_configs = {}
+    marked = 0
+    for provider_cfg in all_provider_configs.values():
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("type") != ProviderType.MUSIC.value
+            # its own migration already moved the former default, so 12 hours is a user's choice
+            or provider_cfg.get("domain") == "apple_music"
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_LIBRARY_SYNC_SCHEDULE_PENDING] = True
+        marked += 1
+    if marked:
+        LOGGER.info("Scheduled a library sync schedule check for %d music provider(s)", marked)
+    # claim the marker even when nothing was marked, so a provider added later keeps its schedule
+    data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] = True
     return True
 
 
@@ -2800,3 +2918,244 @@ def _engine_provider_enabled(uid: str, all_provider_configs: dict[str, Any]) -> 
     instance_id, separator, _engine_id = uid.partition("/")
     provider_cfg = all_provider_configs.get(instance_id) if separator else None
     return isinstance(provider_cfg, dict) and bool(provider_cfg.get("enabled", True))
+
+
+def _migrate_dsp_gains(data: dict[str, Any]) -> bool:
+    """
+    Move the DSP input and output gains of player configs and presets into Gain filters, once.
+
+    Each config gets a Gain filter at the start, also for an input gain of 0 dB, like a new
+    DSP config. Guarded by CONF_DSP_GAINS_MIGRATED, which every install gets, so a 0 dB Gain
+    filter the user removes afterwards stays removed. Returns True when the settings were
+    modified, including the first run's marker.
+    """
+    if data.get(CONF_DSP_GAINS_MIGRATED):
+        return False
+    data[CONF_DSP_GAINS_MIGRATED] = True
+    dsp_configs = data.get(CONF_PLAYER_DSP)
+    presets = data.get(CONF_PLAYER_DSP_PRESETS)
+    stored = list(dsp_configs.values()) if isinstance(dsp_configs, dict) else []
+    if isinstance(presets, dict):
+        stored += [preset.get("config") for preset in presets.values() if isinstance(preset, dict)]
+    moved = sum(
+        _move_dsp_gains_to_filters(dsp_config)
+        for dsp_config in stored
+        if isinstance(dsp_config, dict)
+    )
+    if moved:
+        LOGGER.info("Added Gain filters to %d DSP config(s)", moved)
+    return True
+
+
+def _move_dsp_gains_to_filters(dsp_config: dict[str, Any]) -> bool:
+    """
+    Replace the input and output gain of a DSP config dict by Gain filters.
+
+    The input gain goes to the start of the filters, also at 0 dB. The output gain goes to the
+    end, ahead of a last Safety Limiter, and adds no filter at 0 dB. Returns True when the
+    config changed.
+    """
+    filters = dsp_config.get("filters", [])
+    if not isinstance(filters, list):
+        return False
+    changed = False
+    input_gain = dsp_config.get("input_gain", 0.0)
+    if _is_gain(input_gain):
+        filters.insert(0, {"type": "gain", "enabled": True, "gain": float(input_gain)})
+        dsp_config["input_gain"] = 0.0
+        changed = True
+    output_gain = dsp_config.get("output_gain")
+    if _is_gain(output_gain) and output_gain != 0:
+        index = len(filters)
+        if (
+            filters
+            and isinstance(filters[-1], dict)
+            and filters[-1].get("type") == "safety_limiter"
+        ):
+            index -= 1
+        filters.insert(index, {"type": "gain", "enabled": True, "gain": float(output_gain)})
+        dsp_config["output_gain"] = 0.0
+        changed = True
+    if changed:
+        dsp_config["filters"] = filters
+    return changed
+
+
+def _migrate_dsp_default_limiter(data: dict[str, Any]) -> bool:
+    """
+    Add a Safety Limiter to the end of stored player DSP configs and presets that have none, once.
+
+    Guarded by CONF_DSP_LIMITER_MIGRATED, which every install gets, so a Safety Limiter the
+    user removes afterwards stays removed. Returns True when the settings were modified,
+    including the first run's marker.
+    """
+    if data.get(CONF_DSP_LIMITER_MIGRATED):
+        return False
+    data[CONF_DSP_LIMITER_MIGRATED] = True
+    dsp_configs = data.get(CONF_PLAYER_DSP)
+    presets = data.get(CONF_PLAYER_DSP_PRESETS)
+    stored = list(dsp_configs.values()) if isinstance(dsp_configs, dict) else []
+    if isinstance(presets, dict):
+        stored += [preset.get("config") for preset in presets.values() if isinstance(preset, dict)]
+    added = 0
+    for dsp_config in stored:
+        if not isinstance(dsp_config, dict):
+            continue
+        filters = dsp_config.setdefault("filters", [])
+        if not isinstance(filters, list) or any(
+            isinstance(dsp_filter, dict) and dsp_filter.get("type") == "safety_limiter"
+            for dsp_filter in filters
+        ):
+            continue
+        filters.append({"type": "safety_limiter", "enabled": True})
+        added += 1
+    if added:
+        LOGGER.info("Added a Safety Limiter to %d DSP config(s)", added)
+    return True
+
+
+def _migrate_sonos_zones(data: dict[str, Any]) -> bool:
+    """
+    Store the zone of every stored Sonos speaker that has none.
+
+    Returns True when the settings were modified.
+    """
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    if not isinstance(protocols, dict):
+        return False
+    changed = False
+    for protocol_id, record in protocols.items():
+        if _provider_domain(data, record) not in ("sonos", "sonos_s1"):
+            continue
+        # the id of a Sonos protocol is its UUID, also when the split stored no identifiers
+        if not (zone := get_sonos_zone(protocol_id)):
+            continue
+        if not isinstance(values := record.get("values"), dict):
+            values = record["values"] = {}
+        if not isinstance(identifiers := values.get(CONF_PROTOCOL_IDENTIFIERS), list):
+            identifiers = values[CONF_PROTOCOL_IDENTIFIERS] = []
+        if any(
+            isinstance(item, list) and item[:1] == [IdentifierType.ZONE] for item in identifiers
+        ):
+            continue
+        identifiers.append([IdentifierType.ZONE.value, zone])
+        changed = True
+    return changed
+
+
+def _migrate_self_registration_to_hass_auth(data: dict[str, Any]) -> bool:
+    """Move a switched off web server self-registration to the Home Assistant sign-in method."""
+    core_cfg = data.get(CONF_CORE)
+    webserver_cfg = core_cfg.get("webserver") if isinstance(core_cfg, dict) else None
+    webserver_values = webserver_cfg.get("values") if isinstance(webserver_cfg, dict) else None
+    if (
+        not isinstance(webserver_values, dict)
+        or LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY not in webserver_values
+    ):
+        return False
+    all_provider_configs = data.setdefault(CONF_PROVIDERS, {})
+    if not isinstance(all_provider_configs, dict):
+        return False
+    # creating users is on by default, so only a stored off has to be kept
+    if webserver_values.pop(LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY) is not False:
+        return True
+    hass_auth_cfg = all_provider_configs.get("hass_auth")
+    if not isinstance(hass_auth_cfg, dict):
+        # the startup only creates the config of a builtin provider that has none, so the
+        # value is stored in the config it would create
+        hass_auth_cfg = all_provider_configs["hass_auth"] = {
+            "type": ProviderType.AUTH.value,
+            "domain": "hass_auth",
+            "instance_id": "hass_auth",
+            "name": "Home Assistant",
+            "enabled": True,
+        }
+    if not isinstance(values := hass_auth_cfg.get("values"), dict):
+        values = hass_auth_cfg["values"] = {}
+    values["create_users"] = False
+    LOGGER.info("Moved the self-registration setting to the Home Assistant sign-in method")
+    return True
+
+
+def _migrate_drop_upnp_network_scan(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed UPnP network scan from the discovery config."""
+    core_cfg = data.get(CONF_CORE)
+    discovery_cfg = core_cfg.get("discovery") if isinstance(core_cfg, dict) else None
+    values = discovery_cfg.get("values") if isinstance(discovery_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_UPNP_NETWORK_SCAN_KEY not in values:
+        return False
+    del values[LEGACY_UPNP_NETWORK_SCAN_KEY]
+    LOGGER.info("Dropped the removed UPnP network scan setting from the discovery configuration")
+    return True
+
+
+def _migrate_zeroconf_interfaces_to_player_network(data: dict[str, Any]) -> bool:
+    """Move the choice to run mDNS on all interfaces to the network of the players."""
+    if not isinstance(core_cfg := data.get(CONF_CORE), dict):
+        return False
+    discovery_cfg = core_cfg.get("discovery")
+    values = discovery_cfg.get("values") if isinstance(discovery_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_ZEROCONF_INTERFACES_KEY not in values:
+        return False
+    if values.pop(LEGACY_ZEROCONF_INTERFACES_KEY) != "all":
+        return True
+    if not isinstance(streams_cfg := core_cfg.get("streams"), dict):
+        streams_cfg = core_cfg["streams"] = {"domain": "streams"}
+    if not isinstance(streams_values := streams_cfg.get("values"), dict):
+        streams_values = streams_cfg["values"] = {}
+    # a network the user picked says where the players are, so it wins
+    if streams_values.get(CONF_BIND_IP) in (None, "", *WILDCARD_BIND_IPS):
+        streams_values[CONF_BIND_IP] = CONF_VALUE_ALL_NETWORKS
+        LOGGER.info("Moved the mDNS interface setting to the network of the players")
+    return True
+
+
+def _migrate_drop_provider_network_settings(data: dict[str, Any]) -> bool:
+    """Drop the stored values of the removed network settings from the provider configs."""
+    if not isinstance(provider_configs := data.get(CONF_PROVIDERS), dict):
+        return False
+    changed = False
+    for provider_cfg in provider_configs.values():
+        if not isinstance(provider_cfg, dict):
+            continue
+        if not (key := LEGACY_PROVIDER_NETWORK_KEYS.get(str(provider_cfg.get("domain")))):
+            continue
+        # it lives in the values until the setup data is moved out of them
+        for section in ("values", "setup_data"):
+            stored = provider_cfg.get(section)
+            if isinstance(stored, dict) and key in stored:
+                del stored[key]
+                changed = True
+    if changed:
+        LOGGER.info("Dropped the removed network settings from the provider configurations")
+    return changed
+
+
+def _migrate_background_scan_concurrency_to_analysis_speed(data: dict[str, Any]) -> bool:
+    """Move a stored number of tracks at once that differs from the default to an analysis speed."""
+    core_cfg = data.get(CONF_CORE)
+    streams_cfg = core_cfg.get("streams") if isinstance(core_cfg, dict) else None
+    values = streams_cfg.get("values") if isinstance(streams_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_BACKGROUND_SCAN_CONCURRENCY_KEY not in values:
+        return False
+    concurrency = values.pop(LEGACY_BACKGROUND_SCAN_CONCURRENCY_KEY)
+    speed: AnalysisSpeed | None = None
+    if isinstance(concurrency, int | float) and not isinstance(concurrency, bool):
+        if concurrency > DEFAULT_BACKGROUND_SCAN_CONCURRENCY:
+            speed = AnalysisSpeed.FAST
+        elif concurrency < DEFAULT_BACKGROUND_SCAN_CONCURRENCY:
+            speed = AnalysisSpeed.SLOW
+    if speed is None or values.get(CONF_ANALYSIS_SPEED) is not None:
+        LOGGER.info("Dropped the removed background analysis concurrency setting")
+        return True
+    values[CONF_ANALYSIS_SPEED] = speed.value
+    LOGGER.info(
+        "Moved the background analysis concurrency of %s to the analysis speed %s",
+        concurrency,
+        speed.value,
+    )
+    return True
+
+
+def _is_gain(value: Any) -> TypeIs[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)

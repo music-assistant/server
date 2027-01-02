@@ -20,6 +20,7 @@ from wiim.exceptions import (
 from music_assistant.constants import PlaybackQuality
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.wiim import player as wiim_player
 from music_assistant.providers.wiim.constants import (
     INPUT_MODE_SOURCES,
@@ -512,7 +513,7 @@ def test_a_wiim_player_fetches_files(mock_provider: MagicMock, mock_wiim_device:
     """A WiiM player is built around files, so it gets a track as a file where that is possible."""
     player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
 
-    assert player.fetches_files is True
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
 
 
 def test_a_wiim_player_seeks_in_a_file_by_itself(
@@ -1322,6 +1323,79 @@ class TestStalePositionOnNewStream:
         assert player._attr_elapsed_time_last_updated > 1000.0
 
 
+class TestPositionOnNextStream:
+    """The stream enqueued on the device starts at its own position."""
+
+    FIRST_URL = "http://192.168.1.80:8097/single/abc/queue/first/uuid:test.flac"
+    NEXT_URL = "http://192.168.1.80:8097/single/abc/queue/next/uuid:test.flac"
+
+    def _play_first(self, provider: MagicMock, device: MagicMock) -> WiimPlayer:
+        """Return a player whose device is 58 s into the first stream."""
+        provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        provider.mass.streams.publish_ip = "192.168.1.80"
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+        device.play_mode = SOURCE_NETWORK
+        device.playing_status = PlayingStatus.PLAYING
+        device.event_data = {}
+        self._load(device, self.FIRST_URL, position=58)
+        player._update_ma_state_from_sdk_cache()
+        player._attr_elapsed_time = 58
+        player._attr_elapsed_time_last_updated = 1000.0
+        return player
+
+    @staticmethod
+    def _load(device: MagicMock, uri: str, position: int) -> None:
+        device.current_media = MagicMock(uri=uri, title="Song", duration=60, position=position)
+
+    async def test_the_next_stream_is_published_at_its_start(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The event that names the next stream does not show it at the previous position."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+        published: list[tuple[str | None, float | None]] = []
+
+        def _publish(**_kwargs: Any) -> None:
+            media = player._attr_current_media
+            published.append((media.uri if media else None, player._attr_elapsed_time))
+
+        player.update_state = MagicMock(side_effect=_publish)  # type: ignore[misc,method-assign]
+        self._load(mock_wiim_device, self.NEXT_URL, position=58)
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+
+        assert published == [(self.NEXT_URL, 0)]
+        assert player._attr_elapsed_time_last_updated is not None
+        assert player._attr_elapsed_time_last_updated > 1000.0
+
+    async def test_an_event_of_the_same_stream_keeps_the_position(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A pause or a seek of the stream that plays does not start its position over."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+
+        assert player._attr_elapsed_time == 58
+        assert player._attr_elapsed_time_last_updated == 1000.0
+
+    async def test_a_session_of_an_app_keeps_its_position(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A stream that is not ours can start anywhere, so its position is left to the read."""
+        player = self._play_first(mock_provider, mock_wiim_device)
+
+        self._load(mock_wiim_device, "http://192.168.1.99/app.flac", position=120)
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        assert player._attr_elapsed_time == 58
+
+        await player._sync_position()
+
+        assert player._attr_elapsed_time == 120
+
+
 class TestPollRefreshesTransportState:
     """Polling must correct state the device stopped pushing events for."""
 
@@ -1406,6 +1480,105 @@ class TestPollRefreshesTransportState:
         await player.play_media(PlayerMedia(uri="library://track/1", title="Short Track"))
 
         assert player.poll_interval == 5
+
+
+class TestPauseOfAnAppSession:
+    """A pause an event reports for a session an app runs is checked with a poll at once."""
+
+    def _make_player(
+        self,
+        provider: MagicMock,
+        device: MagicMock,
+        state: PlaybackState,
+        polled_status: PlayingStatus,
+    ) -> WiimPlayer:
+        """
+        Return a player whose device reports an app session as paused in an event.
+
+        :param provider: The mocked WiiM provider.
+        :param device: The mocked SDK device.
+        :param state: The playback state of the player before the event.
+        :param polled_status: The playing status the device answers a poll with.
+        """
+        device.play_mode = SOURCE_NETWORK
+        device.current_media = None
+        device.playing_status = PlayingStatus.PAUSED
+        device.event_data = {"TransportState": "PAUSED_PLAYBACK"}
+        device._player_properties = {"mode": "5", "vendor": "CAST"}
+
+        async def _report_polled_status() -> None:
+            device.playing_status = polled_status
+
+        device.async_update_http_status = AsyncMock(side_effect=_report_polled_status)
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+        player._attr_playback_state = state
+
+        def _schedule(coro: Any, **_kwargs: Any) -> Any:
+            # only the status poll runs for real, the position sync needs a live device
+            if coro.__name__ == "_refresh_device_status":
+                return asyncio.get_running_loop().create_task(coro)
+            coro.close()
+            return MagicMock()
+
+        provider.mass.create_task = _schedule
+        return player
+
+    @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.IDLE])
+    async def test_a_stopped_session_goes_idle_at_once(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, state: PlaybackState
+    ) -> None:
+        """A Cast session reported as paused after its stop goes idle: the poll says stopped."""
+        player = self._make_player(mock_provider, mock_wiim_device, state, PlayingStatus.STOPPED)
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.IDLE
+        mock_wiim_device.async_update_http_status.assert_awaited_once()
+
+    async def test_a_pause_the_poll_confirms_stays(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A session its app holds paused stays paused when the poll says so too."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PLAYING, PlayingStatus.PAUSED
+        )
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.PAUSED
+        assert player._attr_active_source == SOURCE_EXTERNAL
+
+    async def test_a_pause_of_a_loaded_stream_needs_no_poll(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device that pauses the stream it loaded reports that pause truthfully."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PLAYING, PlayingStatus.STOPPED
+        )
+        mock_wiim_device.current_media = MagicMock(uri="http://192.168.1.80:8097/single/x.flac")
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.PAUSED
+        mock_wiim_device.async_update_http_status.assert_not_awaited()
+
+    async def test_a_repeated_pause_report_needs_no_poll(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A paused player is not polled again for every event that repeats the pause."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PAUSED, PlayingStatus.STOPPED
+        )
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        mock_wiim_device.async_update_http_status.assert_not_awaited()
 
 
 class TestSetMembersDelegation:
@@ -2082,6 +2255,43 @@ class TestCommandSourceOverride:
         await player.select_source("optical")
 
         assert player._attr_active_source == "optical"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("play_mode", "source", "starts_it"),
+        [
+            ("Line In", "line_in", True),
+            (SOURCE_NETWORK, "line_in", False),
+            ("Optical In", "line_in", False),
+            ("Bluetooth", "bluetooth", False),
+        ],
+    )
+    async def test_select_source_starts_an_input_the_device_stopped_on(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        play_mode: str,
+        source: str,
+        starts_it: bool,
+    ) -> None:
+        """Picking the input a stopped device is still on starts that input again."""
+        mock_wiim_device.play_mode = play_mode
+        mock_wiim_device.playing_status = PlayingStatus.STOPPED
+
+        async def _switch(mode: str) -> None:
+            mock_wiim_device.play_mode = mode
+
+        mock_wiim_device.async_set_play_mode.side_effect = _switch
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+
+        await player.select_source(source)
+
+        mock_wiim_device.async_set_play_mode.assert_awaited_once()
+        assert mock_wiim_device.async_play.await_count == int(starts_it)
 
 
 class TestExternalSessionFromThePolledStatus:

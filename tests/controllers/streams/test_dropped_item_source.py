@@ -19,6 +19,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller, pass_live_dsp_through
 from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
@@ -112,7 +113,7 @@ class _Harness:
 
         player = MagicMock()
         player.stop_called = False
-        player.requires_content_length = False
+        player.playback_quirks = set()
 
         self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
         self.ctrl.logger = Mock()
@@ -132,6 +133,7 @@ class _Harness:
         self.ctrl.audio.get_queue_item_stream.side_effect = _source
         self.ctrl.audio.fade_into_pending.return_value = False
         self.ctrl.serves_as_file.return_value = False
+        pass_live_dsp_through(self.ctrl.audio)
 
     def start(
         self, item_id: str, method: str = "GET", session_id: str = SESSION_ID
@@ -191,7 +193,7 @@ class _Harness:
 
 def _queues_controller(queue_data: PlayerQueueData) -> PlayerQueuesController:
     """Build a bare queue controller that holds the given queue and two providers."""
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.logger = MagicMock()
     queues._queue_data = {QUEUE_ID: queue_data}
     limited = MagicMock(spec=MusicProvider)
@@ -345,6 +347,37 @@ async def test_asking_for_the_playing_track_after_the_next_one_frees_a_slot_only
     else:
         harness.release.assert_awaited_once_with(QUEUE_ID, "upcoming")
         _buffer(upcoming).clear.assert_awaited_once()
+    player.drop()
+    await stream
+    await harness.settle()
+
+
+@pytest.mark.parametrize(
+    ("first_second_held", "frees_slot"),
+    [(29, False), (30, True)],
+    ids=["holds-its-start", "start-dropped"],
+)
+async def test_asking_again_for_a_track_started_partway_frees_a_slot_only_when_needed(
+    first_second_held: int, frees_slot: bool
+) -> None:
+    """The stream of a track started partway begins there, so its buffer needs nothing before it."""
+    playing, upcoming = _item("playing", LIMITED), _item("upcoming", LIMITED)
+    harness = _Harness(playing, upcoming)
+    assert playing.streamdetails is not None
+    playing.streamdetails.seek_position = 29
+    pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE)
+    audio_buffer = AudioBuffer(pcm_format, is_realtime=True)
+    audio_buffer._discarded_chunks = first_second_held
+    await audio_buffer._put(bytes(pcm_format.pcm_sample_size))
+    await audio_buffer._set_eof()
+    playing.streamdetails.buffer = audio_buffer
+    # the old leader of the group fetched the next track before the new one asks
+    harness.queue_data.last_served_item_id = "upcoming"
+
+    stream, player = harness.start("playing")
+    await player.next_write()
+
+    assert _buffer(upcoming).clear.await_count == frees_slot
     player.drop()
     await stream
     await harness.settle()

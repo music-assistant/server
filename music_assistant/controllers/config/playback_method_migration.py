@@ -9,10 +9,9 @@ the playback method of those players once, so they keep playing as they did: for
 player itself, and for the queue of every sync group that lists the player as a member. A player
 that is offline at the upgrade is covered as well: only stored data is read.
 
-A Bluesound player played one continuous stream only, and now plays track by track by default,
-which has no crossfade or audio overlay. A second step stores the continuous stream for a
-Bluesound player whose queue (or the queue of a sync group it is a member of) has crossfade or the
-audio overlay on, unless a playback method is stored for it already.
+A second step stores the continuous stream, which is its default as well, for a Bluesound player
+whose queue (or the queue of a sync group it is a member of) has crossfade or the audio overlay on,
+unless a playback method is stored for it already.
 
 Unlike the `settings.json` migrations in `migrations.py`, it needs the cached queues, so it runs
 from `MusicAssistant.start()` once the cache is set up - and before the providers load, so every
@@ -88,10 +87,12 @@ async def migrate_crossfade_overlay_playback_method(mass: MusicAssistant) -> Non
                 player_id := record.get("player_id"), str
             ):
                 continue
-            queue_ids = (player_id, *groups_by_member.get(player_id, ()))
+            states = [
+                _queue_state(mass, queue_states, owner_id)
+                for owner_id in (player_id, *groups_by_member.get(player_id, ()))
+            ]
             if not any(
-                _plays_continuous_stream(record, queue_states.get(queue_id), crossfade_default)
-                for queue_id in queue_ids
+                _plays_continuous_stream(record, state, crossfade_default) for state in states
             ):
                 continue
             values = record.get("values")
@@ -152,11 +153,14 @@ async def migrate_bluesound_playback_method(mass: MusicAssistant) -> None:
             values = dict(values) if isinstance(values, dict) else {}
             if CONF_PLAYBACK_METHOD in values:
                 continue
-            queue_ids = (player_id, *groups_by_member.get(player_id, ()))
+            states = [
+                _queue_state(mass, queue_states, owner_id)
+                for owner_id in (player_id, *groups_by_member.get(player_id, ()))
+            ]
             if not any(
-                _plays_continuous_stream(record, queue_states.get(queue_id), crossfade_default)
-                or _crossfade_on(queue_states.get(queue_id), crossfade_default)
-                for queue_id in queue_ids
+                _plays_continuous_stream(record, state, crossfade_default)
+                or _crossfade_on(state, crossfade_default)
+                for state in states
             ):
                 continue
             values[CONF_PLAYBACK_METHOD] = PlaybackMethod.CONTINUOUS.value
@@ -175,6 +179,22 @@ async def migrate_bluesound_playback_method(mass: MusicAssistant) -> None:
         LOGGER.exception("Unable to keep the continuous stream for Bluesound players")
         return
     mass.config.set(CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED, True, immediate=True)
+
+
+def _queue_state(mass: MusicAssistant, queue_states: dict[str, Any], player_id: str) -> Any:
+    """
+    Return the cached state of the queue of a player, if there is one.
+
+    It is stored under the id of the queue, or under the player id by a version from before
+    the queue had an id of its own.
+
+    :param mass: The MusicAssistant instance, with its queues controller set up.
+    :param queue_states: The cached queue states, by the key they are stored under.
+    :param player_id: The id of the player.
+    """
+    return queue_states.get(mass.player_queues.queue_id_for(player_id)) or queue_states.get(
+        player_id
+    )
 
 
 def _plays_continuous_stream(

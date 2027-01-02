@@ -30,6 +30,7 @@ async def test_play_media_on_the_attached_stream_detaches_until_the_new_run_star
     provider.get_snapcast_media_stream = AsyncMock(return_value=ma_stream)
     provider.ensure_player_owned_group = AsyncMock(return_value=group)
     player = SnapCastPlayer.__new__(SnapCastPlayer)
+    player.mass = MagicMock()
     player._protocol_id = "player_1"
     player._player = None
     player._provider = provider

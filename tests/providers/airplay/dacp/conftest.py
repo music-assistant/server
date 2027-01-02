@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import PlaybackState
 
+from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.provider import AirPlayProvider
 
 _PLAYER_CMDS = (
@@ -88,6 +90,7 @@ def make_player(  # noqa: PLR0913
     synced_to: str | None = None,
     transitioning: bool = False,
     stream_connected: bool = True,
+    stream_started: bool = True,
     prevent_playback: bool = False,
     has_session: bool = True,
     has_stream: bool = True,
@@ -106,6 +109,7 @@ def make_player(  # noqa: PLR0913
     :param synced_to: Protocol id of the sync leader when synced, else None.
     :param transitioning: Value of player._transitioning.
     :param stream_connected: Whether the stream reports connected.
+    :param stream_started: Whether a connected stream has started playback.
     :param prevent_playback: Initial stream.prevent_playback flag.
     :param has_session: Whether the stream has an active session.
     :param has_stream: Whether the player has a stream at all.
@@ -125,6 +129,7 @@ def make_player(  # noqa: PLR0913
     player.playback_state = state
     player.device_info.manufacturer = manufacturer
     player.ignore_volume_reports = manufacturer.lower() == "apple"
+    player.level_from_airplay_volume = partial(AirPlayPlayer.level_from_airplay_volume, player)
     player.volume_muted = False
     player.volume_level = 50
     if has_stream:
@@ -133,6 +138,7 @@ def make_player(  # noqa: PLR0913
         stream.running = True
         stream.start_pending = False
         stream.connected = stream_connected
+        stream.started = stream_connected and stream_started
         stream.prevent_playback = prevent_playback
         stream.session = MagicMock() if has_session else None
         stream.stop = AsyncMock()
