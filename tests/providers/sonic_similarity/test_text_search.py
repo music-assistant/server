@@ -9,6 +9,12 @@ import numpy as np
 import pytest
 from music_assistant_models.errors import MusicAssistantError
 
+from music_assistant.providers.sonic_similarity.clap_index import (
+    CLAP_EMBEDDING_DIM,
+    ClapIndex,
+    load_format_directions,
+    remove_format_directions,
+)
 from music_assistant.providers.sonic_similarity.similarity import ScoredCandidate
 from tests.providers.sonic_similarity.conftest import make_track
 
@@ -44,6 +50,12 @@ def _unit_vector(*components: float) -> np.ndarray:
     vec = np.zeros((1024,), dtype=np.float32)
     vec[: len(components)] = components
     return vec
+
+
+def _music(seed: int) -> np.ndarray:
+    """Return a deterministic unit-length embedding."""
+    vec = np.random.default_rng(seed).standard_normal(CLAP_EMBEDDING_DIM).astype(np.float32)
+    return vec / np.linalg.norm(vec)
 
 
 class TestGetTextEncoder:
@@ -242,6 +254,26 @@ class TestHandleTextSearch:
             {"provider": "spotify", "item_id": "track_a", "distance": 0.1},
             {"provider": "tidal", "item_id": "track_b", "distance": 0.2},
         ]
+
+    @pytest.mark.asyncio
+    async def test_real_index_returns_the_track_nearest_to_the_text(
+        self, make_plugin: Callable[..., Any], mock_mass: MagicMock
+    ) -> None:
+        """A text ranks tracks by their music, and its distance leaves the format directions out."""
+        plugin = make_plugin(clap_enabled=True)
+        plugin._clap_index = ClapIndex(mock_mass, plugin.logger)
+        await plugin._clap_index.load()
+        format_cue = 2 * load_format_directions()[0]
+        match = _music(1) + 0.3 * _music(3)
+        await plugin._clap_index.add("spotify", "match", match)
+        await plugin._clap_index.add("tidal", "same_format", _music(2) + format_cue)
+        plugin._load_text_encoder = lambda: _make_mock_encoder(_music(1) + format_cue)
+
+        result = await plugin._handle_text_search("disco", limit=2)
+
+        assert [item["item_id"] for item in result["items"]] == ["match", "same_format"]
+        expected = 1 - float(remove_format_directions(_music(1)) @ remove_format_directions(match))
+        assert result["items"][0]["distance"] == pytest.approx(expected, abs=2e-3)
 
     @pytest.mark.asyncio
     async def test_happy_path_resolve_true_adds_name_and_artist(

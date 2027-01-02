@@ -160,6 +160,27 @@ def compute_clap_target_starts(
     return [first + i * (last - first) // (effective_n - 1) for i in range(effective_n)]
 
 
+def embed_clap_window(model: Any, window_audio: np.ndarray, source_sr: int) -> Any:
+    """
+    Return the CLAP audio embedding of one mono window, normalized to -26 LUFS for the model.
+
+    :param model: Loaded CLAP model.
+    :param window_audio: Mono float32 audio at source_sr; it is not changed.
+    :param source_sr: Sample rate of window_audio.
+    :returns: Tensor of shape (1, 1024).
+    """
+    import torch  # noqa: PLC0415
+
+    # The DSP path must retain the original levels. Silence and windows shorter
+    # than one R128 gating block have no measurable integrated loudness.
+    meter = pyloudnorm.Meter(source_sr, filter_class="DeMan")
+    if len(window_audio) >= meter.block_size * source_sr:
+        loudness = float(meter.integrated_loudness(window_audio.astype(np.float64)))
+        if np.isfinite(loudness):
+            window_audio = window_audio * 10 ** ((CLAP_TARGET_LUFS - loudness) / 20)
+    return model.get_audio_embeddings_from_tensor([torch.from_numpy(window_audio)], source_sr)
+
+
 def _dispatch_clap_chunk(
     session: SonicSessionData,
     decoded_audio: np.ndarray,
@@ -679,21 +700,11 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         :param source_sr: Sample rate of window_audio.
         :returns: (1024-dim embedding, similarity logit row), or None if the model is unloaded.
         """
-        import torch  # noqa: PLC0415
-
         model = self._clap_model
         text_embeddings = self._clap_text_embeddings
         if model is None or text_embeddings is None:
             return None
-        # The DSP path must retain the original levels. Silence and windows shorter
-        # than one R128 gating block have no measurable integrated loudness.
-        meter = pyloudnorm.Meter(source_sr, filter_class="DeMan")
-        if len(window_audio) >= meter.block_size * source_sr:
-            loudness = float(meter.integrated_loudness(window_audio.astype(np.float64)))
-            if np.isfinite(loudness):
-                window_audio = window_audio * 10 ** ((CLAP_TARGET_LUFS - loudness) / 20)
-        window_tensor = torch.from_numpy(window_audio)
-        audio_embs = model.get_audio_embeddings_from_tensor([window_tensor], source_sr)
+        audio_embs = embed_clap_window(model, window_audio, source_sr)
         similarities = model.compute_similarity(audio_embs, text_embeddings)
         embedding = audio_embs[0].detach().cpu().numpy().astype(np.float32).reshape(-1)
         similarity_row = similarities[0].detach().cpu().numpy().astype(np.float32).reshape(-1)

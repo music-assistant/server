@@ -11,6 +11,11 @@ import pytest
 
 from music_assistant.controllers.streams.audio_analysis import _parse_row
 from music_assistant.providers.sonic_similarity import provider as provider_module
+from music_assistant.providers.sonic_similarity.clap_index import (
+    CLAP_EMBEDDING_DIM,
+    ClapIndex,
+    load_format_directions,
+)
 from music_assistant.providers.sonic_similarity.similarity import ScoredCandidate
 from tests.providers.sonic_similarity.conftest import make_analysis_row
 
@@ -82,6 +87,24 @@ class TestHandleSimilarClap:
         result = await plugin._handle_similar_clap("seed", limit=3)
         assert result["analyzed"] is True
         assert len(result["items"]) == 3
+
+    @pytest.mark.asyncio
+    async def test_same_music_comes_before_the_same_file_format(
+        self, make_plugin: Callable[..., Any], mock_mass: MagicMock
+    ) -> None:
+        """With a real index, a track that sounds alike beats one that only shares the format."""
+        plugin = make_plugin(clap_enabled=True)
+        plugin._clap_index = ClapIndex(mock_mass, plugin.logger)
+        await plugin._clap_index.load()
+        format_cue = 2 * load_format_directions()[0]
+        await plugin._clap_index.add("spotify", "seed", _music(1) + format_cue)
+        await plugin._clap_index.add("tidal", "same_music", _music(1) + 0.3 * _music(3))
+        await plugin._clap_index.add("spotify", "same_format", _music(2) + format_cue)
+
+        result = await plugin._handle_similar_clap("seed", seed_provider="spotify")
+
+        assert result["analyzed"] is True
+        assert [item["item_id"] for item in result["items"]] == ["same_music", "same_format"]
 
 
 class TestRebuildClapIndexFromDatabase:
@@ -266,3 +289,9 @@ class TestRebuildClapIndexFromDatabase:
         assert call_args[1] == "a"
         assert isinstance(call_args[2], np.ndarray)
         assert call_args[2].shape == (1024,)
+
+
+def _music(seed: int) -> np.ndarray:
+    """Return a deterministic unit-length embedding."""
+    vec = np.random.default_rng(seed).standard_normal(CLAP_EMBEDDING_DIM).astype(np.float32)
+    return vec / np.linalg.norm(vec)
