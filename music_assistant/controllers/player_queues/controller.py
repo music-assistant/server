@@ -713,14 +713,14 @@ class PlayerQueuesController(
         """
         Return whether smart shuffle is currently in effect for the queue.
 
-        A dynamic queue is always an orchestrated smart mix (the managed pool), so it always counts
-        as active; otherwise smart shuffle is active when shuffle is on and the per-queue
-        smart-shuffle setting is enabled.
+        A dynamic queue is an orchestrated smart mix (the managed pool) while its shuffle is on,
+        which it is unless it plays a playlist that keeps its own order; otherwise smart shuffle
+        is active when shuffle is on and the per-queue smart-shuffle setting is enabled.
 
         :param queue: The queue to evaluate.
         """
         if queue.is_dynamic:
-            return True
+            return queue.shuffle_enabled
         return queue.shuffle_enabled and self._smart_shuffle.is_enabled(queue.queue_id)
 
     @api_command(

@@ -169,7 +169,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   shuffle off with it. A dynamic queue is an always-on smart mix and forces shuffle on: *add* and
   *next* keep it on, and the options that can take the dynamic source away (*play*, *replace*,
   *replace next*) switch it off unless the command asks for shuffle, which `_enter_dynamic_mode`
-  turns back on if the new media leaves the queue dynamic.
+  turns back on if the new media leaves the queue dynamic. The exception is a queue whose only
+  source is a dynamic playlist that keeps its own order (`dynamic_playlist_keeps_order`, such as a
+  smart playlist that hands out complete albums): shuffle stays off, and each batch is appended as
+  the playlist gives it, without the recency gate, the mixing or the slot cap. Adding another
+  source ends that and turns shuffle back on.
 - **Shuffle only reorders the items it is meant to.** With the queue's shuffle on, *replace* and
   *replace next* shuffle their items, *play* shuffles only its own items (the upcoming items stay
   behind them in their order) and *add* mixes its items into the upcoming ones behind the

@@ -690,6 +690,39 @@ async def test_fill_keeps_the_picked_order_without_planned_fades(
 
 
 @pytest.mark.asyncio
+async def test_fill_appends_the_batch_of_an_ordered_playlist_as_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The only source ordering its own batches is neither gated, reordered nor cut to the slots."""
+    queues = MagicMock()
+    pool = ManagedPool(queues)
+    queue = MagicMock(queue_id="q1", current_index=None, smart_fades_active=True)
+    playlist = Playlist(
+        item_id="ordered", provider="library", name="Albums", provider_mappings=set()
+    )
+    playlist.is_dynamic = True
+    queue_data = SimpleNamespace(
+        queue=queue, userid=None, items=[], source_items=[playlist], keeps_order=False
+    )
+    queues.queue_data_or_none.return_value = queue_data
+    queues.recency_windows.return_value = RecencyWindows()
+    batch = [_track(f"t{i}") for i in range(30)]
+    queues.mass.music.recency.snapshot = AsyncMock(return_value=_snapshot({"t0": NOW - HOUR}))
+    queues.mass.music.playlists.keeps_track_order = AsyncMock(return_value=True)
+    pool._fetch_dynamic = AsyncMock(return_value=batch)  # type: ignore[method-assign]
+    order_tracks = AsyncMock()
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.managed_pool.order_tracks", order_tracks
+    )
+
+    result = await pool.fill("q1", is_initial=False)
+
+    assert _tracks(result) == batch
+    assert queue_data.keeps_order is True
+    order_tracks.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_reconcile_rotates_only_tracks_held_back() -> None:
     """A singleton's track within the gap rotates to the back; one heard this week keeps its place."""
     pool = ManagedPool(MagicMock())

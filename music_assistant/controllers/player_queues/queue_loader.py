@@ -776,7 +776,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         played = 0 if queue.current_index is None else queue.current_index + 1
         unplayed = max(len(queue_data.items) - played, 0)
         headroom = max(MANAGED_POOL_MAX - unplayed, 0)
-        queue_items = _mixed_in_items(queue_id, pool_tracks[:headroom], queue_data.userid)
+        if not queue_data.keeps_order:
+            # a playlist that keeps its order hands out complete albums, which are not cut
+            pool_tracks = pool_tracks[:headroom]
+        queue_items = _mixed_in_items(queue_id, pool_tracks, queue_data.userid)
         if not queue_items:
             return
         await self.load(
@@ -1559,7 +1562,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         and replaces it with a bounded, recency-orchestrated mix of all the queue's sources
         (finite sources materialized as TRACKS seeds, dynamic playlists as DYNAMIC seeds), so the
         queue stays a fixed-size mix instead of growing by each added source's own batch. Shuffle is
-        enabled implicitly: a dynamic queue is always a smart mix.
+        enabled implicitly: a dynamic queue is a smart mix, unless its only source is a dynamic
+        playlist whose batches keep their own order.
 
         :param queue_id: The queue to (re)build the dynamic pool for.
         :param option: The enqueue option that triggered the (re)build. PLAY/REPLACE start playback
@@ -1603,6 +1607,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             pool_tracks = await self._fill_rebuilt_pool(
                 queue_id, queue_data.items[:insert_at] + picks, start_playing
             )
+            if queue_data.keeps_order:
+                # a playlist that orders its own batches is played as it orders them
+                queue.shuffle_enabled = False
+                queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
             if option != QueueOption.REPLACE:
                 # the player may have moved on into the old tail during the fetch: what it holds,
                 # or has asked for and not received audio of yet, stays, so the pool goes in behind
@@ -1715,6 +1723,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         step_pending = queue_data.transitioning
         self._set_transitioning(queue_id, True)
         try:
+            queue = queue_data.queue
+            if queue_data.keeps_order and len({item.uri for item in queue_data.source_items}) > 1:
+                # an added source ends the ordered play of a playlist: the sources are mixed now
+                queue_data.keeps_order = False
+                queue.shuffle_enabled = True
+                queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
             tracks = await self._managed_pool.blend(queue_id, sources)
             queue_items = _mixed_in_items(queue_id, tracks, queue_data.userid)
             if not queue_items:

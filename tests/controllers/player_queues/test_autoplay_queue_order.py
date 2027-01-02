@@ -425,6 +425,7 @@ def _loader(*items: Any) -> Any:
             items=list(items),
             enqueued_media_items=[_track("seed")],
             source_items=[],
+            keeps_order=False,
             userid=None,
         )
     }
