@@ -197,6 +197,11 @@ warn_unused_ignores = true
 follow_imports = "skip"
 module = ["plexapi", "plexapi.*"]
 
+# aiomusiccast ships a py.typed marker, but most of its methods are unannotated.
+[[tool.mypy.overrides]]
+follow_imports = "skip"
+module = ["aiomusiccast", "aiomusiccast.*"]
+
 # Vendored third-party code, kept as-is.
 [[tool.mypy.overrides]]
 follow_imports = "skip"
