@@ -216,3 +216,28 @@ def test_reset_clears_claim_and_progress(session: PlaybackSession) -> None:
     assert session.progress_ms == 0
     assert not session.externally_paused
     assert session.stop_reason == StopReason.CLEARED
+
+
+def test_playback_clock(session: PlaybackSession, clock: _Clock) -> None:
+    """Only supplied audio advances playback, excluding startup, stalls and pauses."""
+    session.progress_ms = 30000
+    clock.now += 4
+    assert session.progress_ms == 30000
+    session.supply_audio(2000)
+    clock.now += 5
+    assert session.progress_ms == 32000
+    session.supply_audio(12000)
+    clock.now += 1
+    assert session.progress_ms == 33000
+    session.request_stop(StopReason.PAUSE)
+    clock.now += 10
+    assert session.progress_ms == 33000
+
+    session.begin_stream()
+    session.progress_ms = 7000
+    session.supply_audio(9000)
+    clock.now += 1
+    assert session.progress_ms == 8000
+    session.reset()
+    clock.now += 2
+    assert session.progress_ms == 0

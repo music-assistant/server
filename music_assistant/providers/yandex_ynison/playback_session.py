@@ -55,7 +55,7 @@ class PlaybackSession:
         """
         Create an idle session.
 
-        :param clock: Monotonic clock used for the echo grace window.
+        :param clock: Monotonic clock used for playback and the echo grace window.
         """
         self._clock = clock
         self._restart = asyncio.Event()
@@ -66,13 +66,39 @@ class PlaybackSession:
         self.track_id: str | None = None
         self.index = -1
         self.queue_length = -1
-        self.progress_ms = 0
+        self._position_ms = 0
+        self._started_at: float | None = None
+        self._buffered_ms = 0
         self.duration_ms = 0
         self.externally_paused = False
         self.restart_at_ms = 0
         self.restart_reason: RestartReason | None = None
         self.grace_until = 0.0
         self.stop_reason: StopReason | None = None
+
+    @property
+    def progress_ms(self) -> int:
+        """Estimate playback without counting buffered audio as already played."""
+        if self._started_at is None:
+            return self._position_ms
+        elapsed_ms = int((self._clock() - self._started_at) * 1000)
+        return self._position_ms + min(elapsed_ms, self._buffered_ms)
+
+    @progress_ms.setter
+    def progress_ms(self, position_ms: int) -> None:
+        self._position_ms = position_ms
+        self._started_at = None
+        self._buffered_ms = 0
+
+    def supply_audio(self, duration_ms: int) -> None:
+        """Record the cumulative audio duration supplied since the stream start."""
+        now = self._clock()
+        if self._started_at is None:
+            self._started_at = now
+        else:
+            # Exclude time spent waiting for more audio after an underrun.
+            self._started_at = max(self._started_at, now - self._buffered_ms / 1000)
+        self._buffered_ms = duration_ms
 
     def restart_requested(self) -> bool:
         """Return whether a restart is waiting to be consumed by the stream."""
@@ -213,6 +239,8 @@ class PlaybackSession:
 
         :param reason: Why the stream ends.
         """
+        self._position_ms = self.progress_ms
+        self._started_at = None
         self.stop_reason = reason
         self._update.set()
 

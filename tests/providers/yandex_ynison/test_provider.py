@@ -3832,6 +3832,85 @@ class TestEchoSuppression:
 
         assert not provider._playback.restart_requested()
 
+    async def test_radio_refill_between_grace_and_first_report(self) -> None:
+        """A near-zero update during a radio refill must not restart the current track."""
+        provider = _make_provider()
+        await self._prime_same_track(provider)
+        playback = provider._playback
+        now = 100.0
+        playback._clock = lambda: now
+        playback.request_restart(0, RestartReason.TRACK_CHANGE)
+        playback.consume_restart()
+        playback.progress_ms, _ = playback.take_start()
+        playback.supply_audio(15000)
+        now += 4
+        state = _make_ynison_state(
+            progress_ms=500, playable_list=[{"playable_id": "track1"}, {"playable_id": "track2"}]
+        )
+        state.player_state["player_queue"]["entity_type"] = "RADIO"
+        provider._ynison = _mock_ynison(state)
+
+        await provider._handle_ynison_state(state)
+
+        assert not playback.restart_requested()
+        assert playback.progress_ms == 4000
+
+    async def test_buffered_pcm_does_not_trigger_peer_seek(self) -> None:
+        """Ordinary peer updates stay in sync even when decoding runs ahead."""
+        provider = _make_provider()
+        await self._prime_same_track(provider)
+        client = _mock_ynison(_make_ynison_state(progress_ms=0))
+        provider._ynison = client
+        provider._yandex_provider = MagicMock()
+        now = 100.0
+        playback = provider._playback
+        playback._clock = lambda: now
+        playback.request_restart(0, RestartReason.TRACK_CHANGE)
+        offsets: list[int] = []
+
+        async def decode(
+            _track_id: str, *, seek_ms: int = 0, session_params: dict[str, Any] | None = None
+        ) -> Any:
+            del session_params
+            offsets.append(seek_ms)
+            yield bytes(44100 * 4 * 15)
+            if seek_ms:
+                playback.request_stop(StopReason.PAUSE)
+            for _ in range(10):
+                yield bytes(44100 * 4)
+
+        _stub_attr(provider, "_stream_track", decode)
+        with patch("music_assistant.providers.yandex_ynison.provider.time") as clock:
+            clock.monotonic.side_effect = playback._clock
+            clock.time.side_effect = playback._clock
+            stream = provider.get_audio_stream(MagicMock())
+            try:
+                await anext(stream)
+                for elapsed_ms in (1004, 2004, 3004, 4004, 5004, 6004):
+                    now = 100.0 + elapsed_ms / 1000
+                    await anext(stream)
+                    client.state = _make_ynison_state(progress_ms=elapsed_ms)
+                    await provider._handle_ynison_state(client.state)
+                    assert not playback.restart_requested(), elapsed_ms
+                    assert client.report_status.await_count == elapsed_ms // 5000
+
+                assert client.report_status.await_args.kwargs["progress_ms"] == pytest.approx(
+                    5004, abs=1
+                )
+                assert offsets == [0]
+                client.state = _make_ynison_state(progress_ms=60000)
+                await provider._handle_ynison_state(client.state)
+                assert playback.restart_requested()
+                await anext(stream)
+                assert offsets == [0, 60000]
+                assert playback.progress_ms == 60000
+                with pytest.raises(StopAsyncIteration):
+                    await anext(stream)
+                now += 4
+                assert playback.progress_ms == 60000
+            finally:
+                await stream.aclose()
+
     async def test_non_echo_triggers_seek(self) -> None:
         """last_update_is_echo=False with large drift triggers seek."""
         provider = _make_provider()
@@ -4000,32 +4079,13 @@ class TestSyncProgress:
         provider._playback.duration_ms = 200000
         provider._ynison = _mock_ynison()
 
-        # 5 seconds of 44100Hz/16bit/2ch audio
-        byte_rate = 44100 * 2 * 2
-        bytes_yielded = byte_rate * 5
-
-        await provider._sync_progress(0, bytes_yielded, "player1")
+        provider._playback.progress_ms = 5000
+        await provider._sync_progress("player1")
 
         # live progress lives on _stream_metadata, pushed through streamdetails
         assert provider._stream_metadata.elapsed_time == 5
         provider.mass.players.trigger_player_update.assert_called_with("player1")  # type: ignore[attr-defined]
         provider._ynison.report_status.assert_awaited_once()
-
-    async def test_with_seek_offset(self) -> None:
-        """Seek offset is added to byte-based progress."""
-        provider = _make_provider()
-        provider._playback.duration_ms = 200000
-        provider._ynison = _mock_ynison()
-
-        byte_rate = 44100 * 2 * 2
-        bytes_yielded = byte_rate * 2  # 2 seconds of audio
-        seek_ms = 30000
-
-        await provider._sync_progress(seek_ms, bytes_yielded, "player1")
-
-        # 30000ms + 2000ms = 32000ms → 32s
-        assert provider._stream_metadata.elapsed_time == 32
-        assert provider._playback.progress_ms == 32000
 
     async def test_progress_keeps_its_fraction(self) -> None:
         """Progress is published with its fraction of a second."""
@@ -4033,7 +4093,8 @@ class TestSyncProgress:
         provider._playback.duration_ms = 200000
         provider._ynison = _mock_ynison()
 
-        await provider._sync_progress(30250, 0, "player1")
+        provider._playback.progress_ms = 30250
+        await provider._sync_progress("player1")
 
         assert provider._stream_metadata.elapsed_time == 30.25
 
@@ -4043,7 +4104,7 @@ class TestSyncProgress:
         provider._playback.duration_ms = 200000
         provider._ynison = _mock_ynison()
 
-        await provider._sync_progress(0, 0, None)
+        await provider._sync_progress(None)
 
         provider.mass.players.trigger_player_update.assert_not_called()  # type: ignore[attr-defined]
 
@@ -5762,7 +5823,7 @@ class TestStrictModeDeliverySignal:
         mock_yn = _mock_ynison(state)
         provider._ynison = mock_yn
 
-        await provider._sync_progress(seek_ms=0, bytes_yielded=0, player_id=None)
+        await provider._sync_progress(player_id=None)
 
         mock_yn.report_status.assert_awaited_once()
         _args, kwargs = mock_yn.report_status.call_args

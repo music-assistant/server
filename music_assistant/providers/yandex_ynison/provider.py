@@ -550,17 +550,15 @@ class YandexYnisonProvider(PluginProvider):
                 # otherwise the linked provider's stream slot stays charged until GC.
                 async with aclosing(track_stream):
                     async for chunk in track_stream:
-                        yield chunk
+                        if playback.stop_requested() or playback.lost(token):
+                            break
                         bytes_yielded += len(chunk)
+                        playback.supply_audio(self._bytes_to_ms(bytes_yielded, session_fmt))
+                        yield chunk
                         now_mono = time.monotonic()
                         if now_mono - last_progress_sync >= _PROGRESS_SYNC_INTERVAL:
                             last_progress_sync = now_mono
-                            await self._sync_progress(
-                                seek_ms,
-                                bytes_yielded,
-                                playback.consumer_player_id,
-                                session_fmt,
-                            )
+                            await self._sync_progress(playback.consumer_player_id)
                         if (
                             playback.restart_requested()
                             or playback.stop_requested()
@@ -1364,7 +1362,7 @@ class YandexYnisonProvider(PluginProvider):
         if best_duration:
             meta.duration = best_duration / 1000
         # Only update elapsed from Ynison when NOT actively streaming —
-        # during streaming, _sync_progress provides byte-accurate progress.
+        # during streaming, _sync_progress reports the local playback estimate.
         if not self._playback.owner_player_id:
             progress = self._ynison.estimated_progress_ms() if self._ynison else state.progress_ms
             meta.elapsed_time = progress / 1000
@@ -1418,16 +1416,9 @@ class YandexYnisonProvider(PluginProvider):
             return 0
         return (byte_count * 1000) // bps
 
-    async def _sync_progress(
-        self,
-        seek_ms: int,
-        bytes_yielded: int,
-        player_id: str | None,
-        fmt: AudioFormat | None = None,
-    ) -> None:
-        """Push real playback progress to MA metadata and Ynison."""
-        elapsed_ms = seek_ms + self._bytes_to_ms(bytes_yielded, fmt)
-        self._playback.progress_ms = elapsed_ms
+    async def _sync_progress(self, player_id: str | None) -> None:
+        """Push the current playback position to MA metadata and Ynison."""
+        elapsed_ms = self._playback.progress_ms
         # Update MA metadata
         meta = self._stream_metadata
         if meta:
@@ -1628,7 +1619,7 @@ class YandexYnisonProvider(PluginProvider):
 
         - ``"ignore"`` — drift at or below ``threshold_ms``; no seek needed.
         - ``"queue_rebuild"`` — Ynison reports near-zero progress while we
-          are past 5s into the track; treat as a RADIO queue-rebuild echo,
+          are beyond the drift threshold; treat as a RADIO queue-rebuild echo,
           not a user seek (otherwise we'd yank playback to the start every
           time the rotor station refills the queue).
         - ``"seek"`` — genuine drift; honor it.
@@ -1640,7 +1631,7 @@ class YandexYnisonProvider(PluginProvider):
         drift = abs(ynison_ms - our_ms)
         if drift <= threshold_ms:
             return "ignore"
-        if ynison_ms < 1000 and our_ms > 5000:
+        if ynison_ms < 1000 and our_ms > threshold_ms:
             return "queue_rebuild"
         return "seek"
 
