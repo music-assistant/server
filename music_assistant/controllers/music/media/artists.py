@@ -9,7 +9,7 @@ import weakref
 from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 from urllib.parse import urlencode
 
 import aiohttp
@@ -111,6 +111,16 @@ if TYPE_CHECKING:
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
     from music_assistant.providers.musicbrainz.models import MusicBrainzReleaseLinks
+
+
+# the library albums and tracks that are removed along with a singer
+_REMOVED_ALBUM_IDS_QUERY: Final[str] = (
+    f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id"
+)
+_REMOVED_TRACK_IDS_QUERY: Final[str] = (
+    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({_REMOVED_ALBUM_IDS_QUERY}) "
+    f"UNION SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} WHERE artist_id = :artist_id"
+)
 
 
 class ArtistsController(MediaControllerBase[Artist]):
@@ -1618,16 +1628,9 @@ class ArtistsController(MediaControllerBase[Artist]):
         """
         # must select exactly what remove_item_from_library removes
         if item.artist_type == ArtistType.SINGER:
-            album_ids = (
-                f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id"
-            )
             item_ids_queries = {
-                MediaType.ALBUM: album_ids,
-                MediaType.TRACK: (
-                    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({album_ids}) "
-                    f"UNION SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} "
-                    "WHERE artist_id = :artist_id"
-                ),
+                MediaType.ALBUM: _REMOVED_ALBUM_IDS_QUERY,
+                MediaType.TRACK: _REMOVED_TRACK_IDS_QUERY,
             }
         else:
             item_ids_queries = {
@@ -1638,6 +1641,17 @@ class ArtistsController(MediaControllerBase[Artist]):
             }
         return await self._get_sources_by_library_item(
             item_ids_queries, {"artist_id": int(item.item_id)}
+        )
+
+    async def removal_takes_tracks_of(self, item_id: str | int, provider_instance: str) -> bool:
+        """
+        Return whether removing an artist also removes library tracks of the given music source.
+
+        :param item_id: The library item id of the artist that would be removed.
+        :param provider_instance: Instance id of the source that has the tracks in its library.
+        """
+        return await self._source_has_library_track(
+            provider_instance, _REMOVED_TRACK_IDS_QUERY, {"artist_id": int(item_id)}
         )
 
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:

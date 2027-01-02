@@ -121,6 +121,11 @@ if TYPE_CHECKING:
     )
 
 
+# the library tracks that are removed along with an album
+_REMOVED_TRACK_IDS_QUERY: Final[str] = (
+    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id = :album_id"
+)
+
 # on top of the fetch failures, a MusicBrainz lookup tolerates an HTTP status error: unlike
 # a music provider, MusicBrainz has no account whose failure must surface, and the evidence
 # it supplies is optional
@@ -459,12 +464,19 @@ class AlbumsController(MediaControllerBase[Album]):
         """
         # must select exactly what remove_item_from_library removes
         return await self._get_sources_by_library_item(
-            {
-                MediaType.TRACK: (
-                    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id = :album_id"
-                )
-            },
+            {MediaType.TRACK: _REMOVED_TRACK_IDS_QUERY},
             {"album_id": int(item.item_id)},
+        )
+
+    async def removal_takes_tracks_of(self, item_id: str | int, provider_instance: str) -> bool:
+        """
+        Return whether removing an album also removes library tracks of the given music source.
+
+        :param item_id: The library item id of the album that would be removed.
+        :param provider_instance: Instance id of the source that has the tracks in its library.
+        """
+        return await self._source_has_library_track(
+            provider_instance, _REMOVED_TRACK_IDS_QUERY, {"album_id": int(item_id)}
         )
 
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
