@@ -13,6 +13,7 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
     AlbumType,
+    ListingType,
     MediaType,
     ProviderSharing,
     ProviderType,
@@ -37,6 +38,7 @@ from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.controllers.cache.controller import CacheController
+from music_assistant.controllers.music.listing_cache import Listing, cached_listing
 from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.providers.smart_playlist import (
     SmartPlaylistProvider,
@@ -652,6 +654,109 @@ async def test_indirect_smart_playlist_source_cycle_is_rejected() -> None:
     cast("Any", plugin)._playlist_sample = recursive_sample
     with pytest.raises(InvalidDataError, match="cycle"):
         await plugin.get_playlist_tracks("one")
+
+
+@pytest.mark.asyncio
+async def test_smart_playlist_source_cycle_through_listing_cache_is_rejected() -> None:
+    """A fixed smart playlist that includes itself fails instead of awaiting its own listing."""
+    mass = MagicMock()
+    mass.cache.get = AsyncMock(return_value=None)
+    config = MagicMock(instance_id="smart_playlist")
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, MagicMock(domain="smart_playlist"), config, set())
+    plugin._rules_store = {
+        "one": SmartPlaylistRules(source_uris=["library://playlist/1"], is_dynamic=False)
+    }
+    playlist = Playlist(
+        item_id="1",
+        provider="library",
+        name="Self",
+        provider_mappings={
+            ProviderMapping(
+                item_id="one",
+                provider_domain="smart_playlist",
+                provider_instance="smart_playlist",
+                in_library=True,
+            )
+        },
+    )
+    mass.music.playlists.get_visible_library_item_by_prov_id = AsyncMock(return_value=playlist)
+    mass.music.playlists.visible_to_caller.return_value = True
+
+    async def assemble() -> Listing[Track]:
+        return Listing(await plugin.get_playlist_tracks("one"))
+
+    async def playlist_tracks(item_id: str, *_args: Any, **_kwargs: Any) -> list[Track]:
+        return await cached_listing(
+            mass,
+            ListingType.PLAYLIST_TRACKS,
+            f"library://playlist/{item_id}",
+            assemble,
+            item_type=Track,
+        )
+
+    mass.music.playlists.tracks = playlist_tracks
+
+    async def sample(*_args: Any) -> list[Track]:
+        return await plugin._tracks_for_source("library://playlist/1")
+
+    cast("Any", plugin)._playlist_sample = sample
+    with pytest.raises(SmartPlaylistCycleError):
+        await asyncio.wait_for(mass.music.playlists.tracks("1", "library"), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_entity_filters_match_artists_identified_by_service_domain() -> None:
+    """Artist rules also match tracks whose artists carry the service's domain."""
+    mass = MagicMock()
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, MagicMock(domain="smart_playlist"), config, set())
+
+    def service_track(item_id: str, artist_id: str) -> Track:
+        return Track(
+            item_id=item_id,
+            provider="apple_music--1",
+            name=item_id,
+            artists=UniqueList(
+                [
+                    ItemMapping(
+                        media_type=MediaType.ARTIST,
+                        item_id=artist_id,
+                        provider="apple_music",
+                        name=artist_id,
+                    )
+                ]
+            ),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=item_id,
+                    provider_instance="apple_music--1",
+                    provider_domain="apple_music",
+                )
+            },
+        )
+
+    excluded = service_track("t1", "a1")
+    other = service_track("t2", "a2")
+    artist = MagicMock(
+        item_id="10",
+        provider_mappings=[
+            ProviderMapping(
+                item_id="a1", provider_instance="apple_music--1", provider_domain="apple_music"
+            )
+        ],
+    )
+    mass.music.get_controller.return_value.get_library_items_by_query = AsyncMock(
+        return_value=[artist]
+    )
+    mass.music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[])
+    mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
+
+    excluding = SmartPlaylistRules(excluded_artist_ids=[10])
+    assert await plugin._filter_source_tracks([excluded, other], excluding, None) == [other]
+    including = SmartPlaylistRules(artist_ids=[10])
+    assert await plugin._filter_source_tracks([excluded, other], including, None) == [excluded]
 
 
 @pytest.mark.asyncio

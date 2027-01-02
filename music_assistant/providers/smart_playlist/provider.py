@@ -12,7 +12,6 @@ import asyncio
 import os
 import uuid as _uuid
 from collections.abc import Callable
-from contextvars import ContextVar
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from sqlite3 import IntegrityError, OperationalError
@@ -75,7 +74,10 @@ from music_assistant.providers.smart_playlist.helpers import (
     validate_rules,
     write_json,
 )
-from music_assistant.providers.smart_playlist.source_evaluator import SmartPlaylistCycleError
+from music_assistant.providers.smart_playlist.source_evaluator import (
+    SmartPlaylistCycleError,
+    evaluating_playlists,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -96,9 +98,6 @@ AI_QUERY_TIMEOUT_SECONDS = 60
 # a reply is persisted and served in every playlist listing, so a runaway one is discarded
 # in favour of the rules summary; the cap sits well above the sentence or two we ask for
 MAX_AI_DESCRIPTION_BYTES = 2048
-_evaluating_playlists: ContextVar[tuple[str, ...]] = ContextVar(
-    "smart_playlist_evaluating", default=()
-)
 
 SUPPORTED_FEATURES: set[ProviderFeature] = {
     ProviderFeature.BROWSE,
@@ -331,13 +330,13 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         resolved_id, rules = await self._resolve_rules_for_playlist_id(prov_playlist_id)
         if rules is None:
             return []
-        if resolved_id in _evaluating_playlists.get():
+        if resolved_id in evaluating_playlists.get():
             raise SmartPlaylistCycleError("Smart playlist sources contain a cycle")
-        token = _evaluating_playlists.set((*_evaluating_playlists.get(), resolved_id))
+        token = evaluating_playlists.set((*evaluating_playlists.get(), resolved_id))
         try:
             return await self._playlist_sample(resolved_id, rules)
         finally:
-            _evaluating_playlists.reset(token)
+            evaluating_playlists.reset(token)
 
     # --- API commands ---
 

@@ -6,6 +6,7 @@ import asyncio
 import random
 import time
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import replace
 
 from music_assistant_models.enums import (
@@ -48,6 +49,10 @@ SOURCE_FETCH_ERRORS: tuple[type[Exception], ...] = (
     ConnectionError,
     InsufficientPermissions,
     UnsupportedFeaturedException,
+)
+# the smart playlists whose tracks the current evaluation is building, to detect source cycles
+evaluating_playlists: ContextVar[tuple[str, ...]] = ContextVar(
+    "smart_playlist_evaluating", default=()
 )
 
 
@@ -198,6 +203,13 @@ class SourceEvaluator(PluginProvider):
             item = await self._source_library_playlist(
                 item_id, provider, preserve_source_order=preserve_source_order
             )
+            # a playlist still being built would wait on its own track listing forever
+            if any(
+                mapping.provider_instance == self.instance_id
+                and mapping.item_id in evaluating_playlists.get()
+                for mapping in item.provider_mappings
+            ):
+                raise SmartPlaylistCycleError("Smart playlist sources contain a cycle")
             items = await self.mass.music.playlists.tracks(
                 item.item_id, "library", allow_dynamic_tracks=item.is_dynamic, limit=0
             )
@@ -312,7 +324,12 @@ class SourceEvaluator(PluginProvider):
             keys: set[tuple[str, str]] = set()
             for item in items:
                 keys.add(("library", item.item_id))
-                keys.update((m.provider_instance, m.item_id) for m in item.provider_mappings)
+                # some services identify artists and albums by their domain, not the instance
+                keys.update(
+                    key
+                    for m in item.provider_mappings
+                    for key in ((m.provider_instance, m.item_id), (m.provider_domain, m.item_id))
+                )
             return keys, [item_id for item_id in ids if item_id not in missing_ids]
 
         (artist_keys, artist_ids), (album_keys, album_ids) = (
