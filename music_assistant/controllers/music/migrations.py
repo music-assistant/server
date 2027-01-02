@@ -2358,8 +2358,8 @@ async def _move_opensubsonic_episodes_to_instance(
     """
     Move the progress and plays of OpenSubsonic episodes from the domain to their instance.
 
-    Episodes of a podcast that several instances hold stay as they are: nothing tells which
-    instance they were played from.
+    When several instances hold the podcast, the stored image tells which one it was. Episodes
+    without an image then stay as they are.
     """
     try:
         if not {"provider_instance", "provider_item_id"} <= await _table_columns(
@@ -2371,19 +2371,25 @@ async def _move_opensubsonic_episodes_to_instance(
             DB_TABLE_PLAY_HISTORY,
             DB_TABLE_LISTENING_SESSIONS,
         ):
-            if not {"media_type", "item_id", "provider"} <= await _table_columns(database, table):
+            if not {"media_type", "item_id", "provider", "image"} <= await _table_columns(
+                database, table
+            ):
                 continue
             # an episode id is the podcast id and the episode's own id, joined by $!$
             await database.execute(
-                f"UPDATE OR IGNORE {table} SET provider = podcast.provider_instance FROM ("
-                "SELECT provider_item_id, MIN(provider_instance) AS provider_instance "
-                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-                "WHERE media_type = 'podcast' AND provider_domain = 'opensubsonic' "
-                "GROUP BY provider_item_id HAVING COUNT(DISTINCT provider_instance) = 1"
-                f") AS podcast WHERE {table}.provider = 'opensubsonic' "
+                f"UPDATE OR IGNORE {table} SET provider = podcast.provider_instance "
+                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} AS podcast "
+                f"WHERE {table}.provider = 'opensubsonic' "
                 f"AND {table}.media_type = 'podcast_episode' "
-                f"AND substr({table}.item_id, 1, instr({table}.item_id, '$!$') - 1) "
-                "= podcast.provider_item_id"
+                "AND podcast.media_type = 'podcast' AND podcast.provider_domain = 'opensubsonic' "
+                "AND podcast.provider_item_id "
+                f"= substr({table}.item_id, 1, instr({table}.item_id, '$!$') - 1) "
+                f"AND (podcast.provider_instance = CASE WHEN json_valid({table}.image) "
+                f"THEN json_extract({table}.image, '$.provider') END "
+                f"OR NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} AS other "
+                "WHERE other.media_type = 'podcast' AND other.provider_domain = 'opensubsonic' "
+                "AND other.provider_item_id = podcast.provider_item_id "
+                "AND other.provider_instance != podcast.provider_instance))"
             )
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.warning("Could not move the progress of OpenSubsonic episodes: %s", err)

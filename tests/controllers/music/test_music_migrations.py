@@ -1590,12 +1590,12 @@ async def test_migration_of_audible_descriptions_survives_missing_columns(
 async def test_migration_moves_opensubsonic_episodes_to_their_instance(
     database: DatabaseConnection,
 ) -> None:
-    """Episodes stored under the domain move to the one instance that holds their podcast."""
+    """Episodes stored under the domain move to the instance they were played from."""
     tables = (DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY, DB_TABLE_LISTENING_SESSIONS)
     for table in tables:
         await database.execute(
             f"CREATE TABLE {table} (item_id TEXT, provider TEXT, media_type TEXT, userid TEXT, "
-            "UNIQUE(item_id, provider, media_type, userid))"
+            "image json, UNIQUE(item_id, provider, media_type, userid))"
         )
     await database.execute(
         f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS} (media_type TEXT, item_id INTEGER, "
@@ -1617,16 +1617,21 @@ async def test_migration_moves_opensubsonic_episodes_to_their_instance(
                 "provider_item_id": podcast_id,
             },
         )
-    # (item id, provider, media type) -> provider after the migration
+    image_of_b = serialize_to_json(_image("thumb", "cover", "opensubsonic--b"))
+    image_of_removed = serialize_to_json(_image("thumb", "cover", "opensubsonic--removed"))
+    # (item id, provider, media type, image) -> provider after the migration
     expected = {
-        ("pd-1$!$pe-1", "opensubsonic", "podcast_episode"): "opensubsonic--a",
-        ("pd-shared$!$pe-2", "opensubsonic", "podcast_episode"): "opensubsonic",
-        ("pd-other$!$pe-3", "opensubsonic", "podcast_episode"): "opensubsonic",
-        ("pd-1", "opensubsonic", "track"): "opensubsonic",
-        ("pd-1$!$pe-4", "other", "podcast_episode"): "other",
+        ("pd-1$!$pe-1", "opensubsonic", "podcast_episode", None): "opensubsonic--a",
+        ("pd-1$!$pe-2", "opensubsonic", "podcast_episode", image_of_removed): "opensubsonic--a",
+        ("pd-shared$!$pe-3", "opensubsonic", "podcast_episode", image_of_b): "opensubsonic--b",
+        ("pd-shared$!$pe-4", "opensubsonic", "podcast_episode", None): "opensubsonic",
+        ("pd-shared$!$pe-5", "opensubsonic", "podcast_episode", "{broken"): "opensubsonic",
+        ("pd-other$!$pe-6", "opensubsonic", "podcast_episode", None): "opensubsonic",
+        ("pd-1", "opensubsonic", "track", None): "opensubsonic",
+        ("pd-1$!$pe-7", "other", "podcast_episode", None): "other",
     }
     for table in tables:
-        for item_id, provider, media_type in expected:
+        for item_id, provider, media_type, image in expected:
             await database.insert(
                 table,
                 {
@@ -1634,6 +1639,7 @@ async def test_migration_moves_opensubsonic_episodes_to_their_instance(
                     "provider": provider,
                     "media_type": media_type,
                     "userid": "user_1",
+                    "image": image,
                 },
             )
     logger = MagicMock()
