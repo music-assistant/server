@@ -380,6 +380,12 @@ derives the current index and item, and recomputes elapsed time (bridging media-
 stream-time). It diffs the incoming state against the previous-state snapshot to detect transitions
 — a track played to completion on idle, the end of the queue — and emits queue and time events.
 
+A live stream whose provider updates its own now-playing info (`stream_metadata_update_callback`)
+is refreshed on that provider's interval while the queue plays it, whatever the player reports: the
+track of a station is its own clock, so a player that reports no position for the stream cannot
+freeze it. A refresh that changes what clients show emits a queue update, which also carries the
+change to the player's own media.
+
 **Flow mode** is the special case here: instead of one stream per track, the whole queue is a
 single continuous stream of concatenated items, so the player's cumulative stream index and
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
@@ -390,13 +396,19 @@ player after a restart of Home Assistant: the queue then counts on from the posi
 the player is not paused.
 
 Outside flow mode the player reports the time of its play of the current item, which is added to
-the position that play started at (`current_play_start`). A track that repeats itself shares its
+the position that play started at (`current_play_start`). A next item that its player already
+fetched, with the fade out of the item before it, starts where that fade left it, also when the
+queue loads it again (`StreamsController.start_after_fade`). A track that repeats itself shares its
 stream details between its plays, and the next play loads (or a fade into it starts) while the
 play before it runs on: the queue keeps the start of that play (`running_play`) until the player
 counts back from its last seconds, or reports a time past the end of the track. After a seek
 within that play, the queue waits for the player to report the position the seek went to, 10
 seconds at most, before it takes a report for that count back: until then a report can still be
 from before the seek.
+
+The position of a queue is good to about a second: it counts from the moment the player was asked to
+play, and only follows a report that is more than a second off. What has to match the sound asks for
+where the player itself says it is in the item that plays (`reported_position`).
 
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is
@@ -587,17 +599,25 @@ and is longer than its buffer keeps is therefore not covered. So a queue that mo
 track, skips, seeks or replaces its tracks does not lose its stream to a queue that asks in that
 moment.
 
+A source paced by playback (`AudioBuffer.paced_by_playback`) keeps its slot for about as long as
+its item plays: a realtime source, and a source whose buffer filled up, which from then on only goes
+on as fast as its audio is read (a track longer than the buffer, or the next track prepared ahead of
+time). A start on another queue that such playback stands in the way of is refused at once rather
+than waiting its budget out. A source that still fills its buffer either gives its slot back within
+seconds or fills up, so a start waits in line for one of the two.
+
 A reservation refuses nobody: to every other taker the slot is only busy that much longer. A preview
 waits within its budget. A track that needs the slot as its last resort (a start on another queue, a
 track prepared ahead of time) while it is open who keeps the slot (it is reserved for another queue,
-or another queue's realtime source has it and no audio yet) waits in the provider's line, in the
-order it asked, within its budget. It looks again each time a source takes a slot or a holder gets
-its first audio: once a realtime source of another queue holds the slot with audio the start is
-refused, naming the player to a user who may control it, and the source of a queue that gives its
-slot up (a paused one, or one that borrows the account, see below) hands it over once it got its
-audio, as at any other moment. A source that is being given up holds nothing here. When the slot
-comes free for the start it stays reserved for its queue, so its source takes it next, unless the
-queue no longer wants that track or its consumer is gone: then it goes on to whoever waits next.
+another queue's realtime source has it and no audio yet, or another queue's source still fills its
+buffer) waits in the provider's line, in the order it asked, within its budget. It looks again each
+time a source takes a slot or a holder gets its first audio or fills its buffer up: once a source of
+another queue that is paced by playback holds the slot with audio the start is refused, naming the
+player to a user who may control it, and the source of a queue that gives its slot up (a paused
+one, or one that borrows the account, see below) hands it over once it got its audio, as at any
+other moment. A source that is being given up holds nothing here. When the slot comes free for the
+start it stays reserved for its queue, so its source takes it next, unless the queue no longer wants
+that track or its consumer is gone: then it goes on to whoever waits next.
 
 Nothing is reserved after the last track of a queue, when the tracks the queue goes on with come
 from another provider, for a source that loads ahead of playback, for a queue that is paused or was
@@ -628,12 +648,28 @@ starts the queue again there rather than unpausing the player.
 
 The owner of a streaming account goes first. When playback for the user who owns the account finds
 no free slot of it, and a queue that plays it for someone else (another user, a guest, or anonymous
-playback) holds the slot with a source that delivers at playback pace, that queue gives way, whether
+playback) holds the slot with a source paced by playback, that queue gives way, whether
 or not the owner may control its player. It is stopped, and once the slot is kept for the owner's
 queue it resumes where it was on another source its own playback user may use that has a free
 slot; without one it stays stopped at its position. A play command of the owner is not refused over
 such a queue. Playback for the owner on another player never gives way, and preparing the next
 track ahead of time never makes a queue give way.
+
+An account that allows one stream at a time has a take-over setting (`take_over_playback`, off
+by default, shown only for such an account). With it off, a start is refused while another queue's
+source paced by playback holds the slot, and the apps ask the user whether to stop that player.
+With it on, a start that a command asked for (an app, the API, Home Assistant, a player's own
+buttons) stops that queue instead, when the user who starts may control its player (for a
+player's own buttons, the user the queue plays for); otherwise it is refused as before. Anonymous
+playback, such as a Music Quiz round, never stops another player.
+This is the last resort: another account of the item that has a free slot plays it first, and the
+holder must have audio before it is stopped. The stopped queue keeps its items and position, and is
+not resumed on another source. A play command is not refused early over such a queue. Playback the
+server continues by itself (`continues_playback`: the next track of a queue that played out, a
+restart that applies a changed setting or follows a stall, a next or previous step, the resume after
+an announcement, a voice request, a calibration, a room correction measurement or a regroup) and a
+player that fetches the stream of the next track never stop another queue: a command that regroups
+players asks for no start.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the
@@ -674,7 +710,8 @@ Two refill paths share the same "running low" trigger:
   (genre-biased, least-played), a chosen playlist, similar artists, or an automatic mode that tries
   similar first and falls back to the library mix. The similar artists mode plays an artist similar
   to the last track's artist that has no track in the queue yet, the same way as playing that
-  artist. The mode is set per queue or follows the global one, and the playlist comes from the
+  artist, with its tracks mixed unless it plays its albums. The mode is set per queue or follows
+  the global one, and the playlist comes from the
   same level as the mode. `autoplay.py` resolves the mode and fetches the library, playlist and
   similar-artist candidates; `queue_loader.py` dispatches on it and fetches the similar tracks. A
   batch of the similar, library, playlist or automatic mode is recency-gated like the pool; the
@@ -739,9 +776,10 @@ the next episode/book → appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
 
-When Smart crossfade is active, Smart Shuffle uses the analysis Smart Fades already has to improve
-the order of upcoming tracks. There is no separate setting for it. Recency stays in charge and no
-new tracks are selected.
+When Smart crossfade is active and plans its transitions from the analysis of the tracks
+(`StreamsController.plans_smart_fades()`), Smart Shuffle uses the analysis Smart Fades already has
+to improve the order of upcoming tracks. There is no separate setting for it. Recency stays in
+charge and no new tracks are selected.
 
 On a queue without dynamic sources, MA leaves the current/buffered part of the queue alone and
 reorders only the future part it already considers safe to move, one batch of
@@ -841,7 +879,20 @@ and items played on their own):
 - A track the managed pool mixes in records the source it was picked from, pinned by the rules
   above (an album to the copy it lists); a track added as a source has no origin.
 - An audiobook or podcast episode played on its own is pinned to the copy it was started from, so
-  its progress and resume stay on that account. A single track played on its own has no origin.
+  its progress and resume stay on that account. A single track played on its own has no origin,
+  unless the play request asks for its copy.
+
+**A copy the play request asks for.** With `pin_source` on `play_media`, a track, a radio station
+or an album plays from the copy the request names. Without it, a provider uri only says which
+item to play. The copy is read from the request itself (`QueueLoader._played_copy`), as the library
+item the request resolves to names none; a request for a library item therefore asks for no copy.
+The queue item is pinned to it, on the account that serves the playback user, and marked
+`source_pinned` in its `extra_attributes`. That mark makes the pin hold in every source mode and
+against the upgrade threshold, where the pin of a container is a preference. The other copies stay
+behind it, for when its source is unavailable or has no free stream slot. Playlists, artists,
+genres, podcasts and folders ignore the argument. The managed pool does not carry it either: media
+that is only added as a source of a dynamic queue, or that the pool picks up when its queue turns
+dynamic, is mixed in from the automatic choice. A play-next item is inserted literally and keeps it.
 
 A track played from an album, or from the album's own folder, plays as part of that album: it
 uses the album loudness, and it is not crossfaded into the next track played from the same album
@@ -856,15 +907,42 @@ Controller for the album's `playback_listing` (which entry each source lists for
 keeps the sources the playback user may play from, and lets `select_container_source` (in the
 streams controller's `stream_sources.py`) choose one: local sources first in the prefer-local
 mode, then the playback user's own accounts, then a source that lists every library track, then
+the source with the most copies whose channels fit what the player of the queue plays, then
 quality. Assembling the listing links a library track without a copy on one of the album's
 streaming services to that service's track with the same ISRC, or the same position and title.
+A source can list more than one copy of a track: a library album that is a stereo and a 5.1 folder
+on one file source, or an album folder with a FLAC and an MP3 file of each track. It then counts
+with, and plays, the copy of each track that ranks first in the stream source selection (see the
+streams README): the channels that fit the player of the queue, then the quality. Only the copies
+the source lists for this album take part. An album played without its sources' listings (when only
+its library tracks are to play) plays the copy with the lowest item id.
 Each track is pinned to the chosen source's entry; a track that source lacks plays as the
 album lists it. When every track is to be ranked on its own (the `best_quality_per_track` mode) no
 source is chosen and nothing is pinned, and a track outside the library plays the best entry any
 of the album's sources lists. The source is chosen at enqueue time, so a changed source mode
 applies to the albums queued after it; only `best_quality_per_track` also reaches the albums
 already queued, as it ignores their pins at playback. The upgrade threshold is applied at
-playback, so it reaches them as well.
+playback, so it reaches them as well. Neither reaches an album whose version was asked for.
+
+**Album version.** A play request that asks for a copy of an album plays that version of it: the
+album mapping with that item id, on the named instance or on another account of the same streaming
+service. One instance can hold several versions of an album, such as a stereo and a 5.1 folder whose
+files are linked to the same library tracks, so the instance alone does not name one. The playback
+listing then holds the album's library tracks and that version's tracklist, with that version as
+its only source (`playback_listing(version=...)`), which makes it the album source in every mode, and
+its entries the only copies to pin. A library track that is not linked to the version's entry, as it
+is linked to another version on the same service, plays from that entry: the queue item is the
+library track with the entry's copy next to its own, which stay behind it for when the version can
+not be played. The item keeps that copy when the library track is loaded again to play it
+(`with_requested_copy`). Nothing of that is stored, the library keeps the two versions apart. The
+entry is that track when its provider id or ISRC says so, else when it has the track's title, at the
+track's position or as the only one of that title. A position alone does not say so, as another
+edition can order its tracks differently. The version plays in its own order: a library track it has
+is listed at the version's disc and track number. Every track the version has is marked
+`source_pinned`; a library track it lacks plays as the album lists it, unpinned and unmarked, and a
+track outside the library that only another source lists is left out. A version with nothing to play
+(its mapping or provider is gone, or the playback user may not use it) is ignored, and the album
+chooses its source as above.
 
 An album with nothing to play whose own sources give it, or every track it lists, as unplayable
 (a catalogue album on a free account, a region-blocked album) is linked to the same album on
@@ -898,10 +976,25 @@ track is not double-counted on the end-of-queue idle transition.
 A play counts for the user of its queue item: the user whose request put it there, or the user a
 refill ran as. Every progress report goes to the music provider that streamed the item (never to
 another account of the same service). A report that counts as a play, while the item plays and
-once it ended, also goes to every scrobbler plugin and out as a `MEDIA_ITEM_PLAYED` event; a
-report after a stream error, of an item under 5 seconds that did not play to its end, or on
-resuming from idle or a pause does not. The controller also computes and applies resume positions
-for audiobooks and podcast episodes; a finished one starts over from the beginning.
+once it ended, also goes out as a `MEDIA_ITEM_PLAYED` event; a report after a stream error, of an
+item under 5 seconds that did not play to its end, or on resuming from idle or a pause does not.
+The scrobbler plugins also receive the reports that do not count as a play, so a track is
+announced as now playing on its start rather than at the completion threshold, and its playback
+ending is reported before that threshold. A track whose stream failed is never announced as
+playing, but the end of its playback is still reported: a display already showing it is told it
+stopped rather than left on the failed track until something else plays. While an item is hidden
+(`set_shown_as`), the scrobbler plugins hear of it only once it no longer plays and counts as fully
+played. The controller also computes and applies resume positions for audiobooks and podcast
+episodes; a finished one starts over from the beginning.
+
+Listening time is wall-clock time, kept only for audiobooks, podcasts and radio
+(`listening_session`). A session runs while the queue plays one book, one station, or episodes of
+one podcast, for one user, and counts only items whose audio reached the player. A session
+ends at every full UTC hour, so the statistics count its time in the hour it played in. It is
+written to `listening_sessions` every report interval and when it ends, once it holds a second of
+playing. A gap between two player updates counts for at most the report interval plus 5 seconds,
+so an offline player or a clock set back adds no time. The session moves with the queue to another
+player.
 
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.
@@ -1003,7 +1096,8 @@ the global value.
 | `autoplay_mode` | global and per queue | `auto` | `autoplay.py` |
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
-| `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
+| `crossfade_mode` | global and per queue | smart crossfade where it uses the analysis of the tracks, else standard | the Streams Controller |
+| `smart_crossfade_style` | global and per queue | `automatic` | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
@@ -1013,12 +1107,14 @@ its library tracks with the top tracks as fallback (`prefer_library`), or the tr
 albums; an album plays all of its tracks or only its library tracks. Like the artist setting,
 the album setting applies only to an album the user added to the library: any other album, such as
 one stored when it was opened from an artist's discography, plays all of its tracks. An album in
-the library none of whose tracks are in it fails with its own message. An artist plays its tracks
-shuffled, or its library albums in random or release order. An album played on its own goes
+the library none of whose tracks are in it fails with its own message. An artist plays its tracks,
+or its library albums in random or release order. Top tracks are queued in the order the music
+service ranks them, and only the queue's shuffle mixes them, as for a playlist. Tracks from the
+library have no rank, so they are queued in random order. An album played on its own goes
 through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
 Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing
 (`albums.tracks`, following the album selection), and each plays the best copy of that track.
-The album orders leave out singles. They fall back to shuffled tracks for the top tracks selection
+The album orders leave out singles. They fall back to playing tracks for the top tracks selection
 or an artist without library albums. An artist that is not in the library plays its top tracks.
 Playing an artist never lists or expands the albums a provider has of it, as that costs a request
 per release.
@@ -1032,7 +1128,8 @@ each user picks it in the client, which keeps it in that user's preferences.
 The on/off state of Autoplay and crossfade per queue is no config entry but a runtime command
 (`player_queues/autoplay`, `player_queues/crossfade`) saved with the queue; a queue that pinned none
 follows the global setting. A per-queue change of the crossfade mode or of volume normalization
-restarts that queue's playback; a global change applies from the next track.
+restarts that queue's playback; a global change, and any change of the smart crossfade style, applies
+from the next track.
 
 Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
 fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol

@@ -241,7 +241,7 @@ class CueSheetHandler:
             raise InvalidDataError(msg)
         cue_path, track_number = parsed
 
-        # audio format + duration were persisted at sync time; reuse them here
+        # audio format was persisted at sync time; reuse it here
         provider = self.provider
         library_track = await provider.mass.music.tracks.get_library_item_by_prov_id(
             item_id, provider.instance_id
@@ -283,7 +283,9 @@ class CueSheetHandler:
             audio_format=output_format,
             media_type=MediaType.TRACK,
             stream_type=StreamType.CUSTOM,
-            duration=library_track.duration,
+            duration=await self._get_track_duration(
+                cue_track, cue_sheet, audio_relative_path, library_track
+            ),
             can_seek=True,
             allow_seek=True,
             data={
@@ -455,6 +457,7 @@ class CueSheetHandler:
             bit_depth=tags.bits_per_sample,
             channels=tags.channels,
             bit_rate=tags.bit_rate,
+            spatial_format=tags.spatial_format,
         )
 
     @staticmethod
@@ -577,3 +580,33 @@ class CueSheetHandler:
         if cue_track.explicit is not None:
             track.metadata.explicit = cue_track.explicit
         return track
+
+    async def _get_track_duration(
+        self,
+        cue_track: CueTrack,
+        cue_sheet: CueSheet,
+        audio_relative_path: str,
+        library_track: Track,
+    ) -> float:
+        """
+        Return the length (in seconds) of a track's segment in the audio file.
+
+        :param cue_track: The track to get the length of.
+        :param cue_sheet: The CUE sheet that holds the track.
+        :param audio_relative_path: Provider-relative path of the sheet's audio file.
+        :param library_track: The library track the CUE track belongs to.
+        """
+        later_starts = [
+            track.start_position
+            for track in cue_sheet.tracks
+            if track.start_position > cue_track.start_position
+        ]
+        if later_starts:
+            return min(later_starts) - cue_track.start_position
+        if len(library_track.provider_mappings) > 1:
+            # a merged track has the length of one of its sources, which can be another file
+            audio_item = await self.provider.resolve(audio_relative_path)
+            file_duration = await self.provider._get_file_duration(audio_item)
+            if file_duration is not None:
+                return file_duration - cue_track.start_position
+        return library_track.duration

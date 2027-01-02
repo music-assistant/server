@@ -446,9 +446,7 @@ class PlayerQueuesController(
         Return the per-queue config entries.
 
         The autoplay_mode select disables the 'similar' option when no provider can supply
-        similar tracks. The crossfade_mode select's options and default depend on whether smart
-        fades are available: the smart option is disabled (shown but not selectable) and the
-        default falls back to standard crossfade when smart fades can't be used on this server.
+        similar tracks.
 
         :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
             Only populated when serving the entries to the UI; the parse path can omit it.
@@ -851,7 +849,7 @@ class PlayerQueuesController(
         """
         Configure the audio overlay for the given queue.
 
-        The audio overlay mixes a looping sound effect (e.g. rain or white noise)
+        The audio overlay mixes a sound effect (e.g. rain or white noise)
         into the queue's audio stream. Changes take effect immediately: if the
         queue is playing, playback is restarted from the current position.
 
@@ -997,6 +995,7 @@ class PlayerQueuesController(
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
         start_position: float | None = None,
+        pin_source: bool = False,
     ) -> None:
         """
         Play media item(s) on the given queue.
@@ -1023,6 +1022,14 @@ class PlayerQueuesController(
         :param start_position: Position in seconds to start an audiobook or episode at, e.g. a
             bookmark, instead of its resume position; for a podcast, the episode it resolves
             to. The stored progress itself is left untouched.
+        :param pin_source: Play the copy a track or album uri (or item) of a music provider names,
+            instead of the one Music Assistant picks by the source selection settings; another
+            copy only plays when that one can not. For an album it holds for every track that
+            version of the album has; a library track it does not have plays as without this,
+            and a track that only another source of the album lists is left out. A library
+            uri names no copy and is played as without this, and so is any playlist, artist,
+            genre, podcast or folder. Media added to a dynamic queue is mixed in from the copies
+            Music Assistant picks, unless it is added to play next.
         :raises InvalidDataError: When the sort key is unknown, an album or playlist does
             not offer the sort field, or a start position does not fit a single audiobook,
             podcast or episode, or comes with a chapter of an audiobook.
@@ -1095,6 +1102,7 @@ class PlayerQueuesController(
                 sort_direction,
                 shuffle,
                 start_position,
+                pin_source,
             )
 
     @api_command(
@@ -1996,16 +2004,19 @@ class PlayerQueuesController(
                     if current_item and current_index is not None
                     else None
                 )
+            position_in_current_item = queue.current_item is not None
         else:
+            playing_item_id = self._parse_player_current_item_id(queue_id, player)
+            position_in_current_item = (
+                queue.current_item is not None
+                and playing_item_id == queue.current_item.queue_item_id
+            )
+            if playing_item_id is not None and not position_in_current_item:
+                # A normal player can report the next track's position before the queue moved
+                # to that track: the queue takes both with the player update that follows.
+                return
             elapsed_time = player_elapsed
         self._set_position_from_player(queue, elapsed_time)
-        # In flow mode the position was mapped to its item above; a normal player can
-        # report the next track's position before the queue moved to that track.
-        position_in_current_item = queue.current_item is not None and (
-            queue.flow_mode
-            or self._parse_player_current_item_id(queue_id, player)
-            == queue.current_item.queue_item_id
-        )
         if position_in_current_item and self._position_is_reliable(player):
             # The corrected position is where the item really is, also when it is behind
             # positions saved from the clock estimate; resuming from those would skip
@@ -2187,6 +2198,15 @@ class PlayerQueuesController(
             self.update_items(queue_id, self._queue_data[queue_id].items)
         if next_item is None:
             raise QueueEmpty("No more (playable) tracks left in the queue.")
+
+        if (
+            next_item.streamdetails is not None
+            and (protocol := self.get_playback_protocol(queue_id)) is not None
+            and (start := self.mass.streams.start_after_fade(protocol, next_item)) is not None
+        ):
+            # a player that fetches ahead has the item already, with a part of it in the end of
+            # the item before
+            next_item.streamdetails.seek_position = start
 
         # carry playback_speed forward across consecutive audiobook/podcast items
         current_item = self.get_item(queue_id, current_item_id)
@@ -3984,6 +4004,8 @@ class PlayerQueuesController(
         attempts = 0
         refilled = False
         loaded_item: QueueItem | None = None
+        last_err: MediaNotFoundError | AudioError | None = None
+        msg = "No playable item found to start playback"
         while attempts < _MAX_LOAD_ATTEMPTS:
             queue_item = self.get_item(queue_id, index)
             if not queue_item:
@@ -4030,7 +4052,7 @@ class PlayerQueuesController(
                         self.logger.error("%s", load_err)
                         await self._end_failed_start(queue_data)
                         raise
-                    err = load_err
+                    err = last_err = load_err
                     attempts += 1
                     # Only MediaNotFoundError (item unreachable) is persistent;
                     # keep AudioError items available so a retry can resurface
@@ -4045,15 +4067,9 @@ class PlayerQueuesController(
                 # the refilled items get their own budget
                 attempts = 0
             if next_index is None:
-                # Surface an AudioError's own (actionable) message;
-                # MediaNotFoundError gets the generic wording.
-                if isinstance(err, AudioError) and str(err):
-                    msg = str(err)
-                else:
-                    msg = f"Playback failed for {queue_item.name} - no more tracks available"
-                self.logger.error(msg)
-                await self._end_failed_start(queue_data)
-                raise MediaNotFoundError(msg) from err
+                msg = f"Playback failed for {queue_item.name} - no more tracks available"
+                self.logger.error("%s", last_err if isinstance(last_err, AudioError) else msg)
+                break
             self.logger.warning(
                 "Skipping unplayable item %s: %s",
                 queue_item.name,
@@ -4064,7 +4080,11 @@ class PlayerQueuesController(
             queue.index_in_buffer = index
         if loaded_item is None:
             await self._end_failed_start(queue_data)
-            raise MediaNotFoundError("No playable item found to start playback")
+            # Surface an AudioError itself, with its own (actionable) message;
+            # MediaNotFoundError gets the generic wording.
+            if isinstance(last_err, AudioError):
+                raise last_err
+            raise MediaNotFoundError(msg) from last_err
         return index, loaded_item
 
     def _make_start_item_current(

@@ -128,6 +128,7 @@ from .constants import (
     CACHE_CATEGORY_ALBUM_INFO,
     CACHE_CATEGORY_ARTIST_INFO,
     CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
+    CACHE_CATEGORY_FILE_DURATIONS,
     CACHE_CATEGORY_FOLDER_IMAGES,
     CACHE_CATEGORY_LOOSE_CHAPTERS,
     CACHE_CATEGORY_LYRICS_FILES,
@@ -441,6 +442,11 @@ class LocalFileSystemProvider(MusicProvider):
     def is_streaming_provider(self) -> bool:
         """Return True if the provider is a streaming provider."""
         return False
+
+    @property
+    def allow_file_download(self) -> bool:
+        """Return True if the audio of this provider may be copied out of Music Assistant."""
+        return True
 
     @property
     def provides_ratings(self) -> bool:
@@ -4160,6 +4166,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4286,6 +4293,8 @@ class LocalFileSystemProvider(MusicProvider):
         # the actual file location - just change the file extension
         if lrc_lyrics := await self._read_lyrics_file(file_item):
             track.metadata.lrc_lyrics = lrc_lyrics
+            if word_lyrics := lyrics.parse_enhanced_lrc(lrc_lyrics):
+                track.metadata.word_lyrics = [word_lyrics]
         elif syn_lyrics := tags.synchronized_lyrics:
             track.metadata.lrc_lyrics = lyrics.convert_to_lrc_lyrics(syn_lyrics)
 
@@ -4612,6 +4621,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum if embedded_chapters else None,
                     in_library=True,
@@ -4729,6 +4739,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4860,6 +4871,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -5252,6 +5264,12 @@ class LocalFileSystemProvider(MusicProvider):
 
         prov_mapping = next(x for x in library_item.provider_mappings if x.item_id == item_id)
         file_item = await self.resolve(item_id)
+        duration = library_item.duration
+        if len(library_item.provider_mappings) > 1:
+            # a merged track has the length of one of its sources, which can be another file
+            file_duration = await self._get_file_duration(file_item)
+            if file_duration is not None:
+                duration = file_duration
 
         return StreamDetails(
             provider=self.instance_id,
@@ -5259,13 +5277,41 @@ class LocalFileSystemProvider(MusicProvider):
             audio_format=prov_mapping.audio_format,
             media_type=MediaType.TRACK,
             stream_type=StreamType.LOCAL_FILE,
-            duration=library_item.duration,
+            duration=duration,
             size=file_item.file_size,
             data=file_item,
             path=file_item.absolute_path,
             can_seek=True,
             allow_seek=True,
         )
+
+    async def _get_file_duration(self, file_item: FileSystemItem) -> float | None:
+        """Return the (cached) length of an audio file, or None when it can't be read from it."""
+        cached_duration: float | None = await self.cache.get(
+            file_item.relative_path,
+            provider=self.instance_id,
+            checksum=file_item.checksum,
+            category=CACHE_CATEGORY_FILE_DURATIONS,
+        )
+        if cached_duration is not None:
+            return cached_duration
+        try:
+            tags = await self._parse_tags(file_item)
+        except InvalidDataError:
+            # ffmpeg can still play a file whose tags are refused, such as oversized ones; the
+            # error is not logged, as it can hold the credentials of a network share
+            self.logger.debug("Could not read the length of %s", file_item.relative_path)
+            return None
+        if tags.duration is not None:
+            await self.cache.set(
+                file_item.relative_path,
+                tags.duration,
+                expiration=3600 * 24 * 365,  # File timestamp checksum handles invalidation
+                provider=self.instance_id,
+                checksum=file_item.checksum,
+                category=CACHE_CATEGORY_FILE_DURATIONS,
+            )
+        return tags.duration
 
     async def _get_stream_details_for_podcast_episode(self, item_id: str) -> StreamDetails:
         """Return the streamdetails for a podcast episode."""
@@ -5282,6 +5328,7 @@ class LocalFileSystemProvider(MusicProvider):
                 bit_depth=tags.bits_per_sample,
                 channels=tags.channels,
                 bit_rate=tags.bit_rate,
+                spatial_format=tags.spatial_format,
             ),
             media_type=MediaType.PODCAST_EPISODE,
             stream_type=StreamType.LOCAL_FILE,

@@ -35,11 +35,14 @@ from music_assistant_models.media_items import (
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import ATTR_SOURCE_PINNED
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import (
+    CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
     NO_TRACK_MATCH_EXPIRATION,
 )
+from music_assistant.controllers.streams.stream_sources import StreamSourceMode
 from music_assistant.models.music_provider import MusicProvider
 from tests.common import set_music_source_access
 
@@ -127,6 +130,7 @@ def _mass(
                 for provider in providers
             },
         )
+    mass.streams.audio.queue_channel_count.return_value = 2
     mass.streams.get_config_value.side_effect = lambda key, *_args, **_kwargs: (
         upgrade if key == CONF_UPGRADE_BELOW_QUALITY else -17
     )
@@ -590,3 +594,49 @@ async def test_an_audiobook_or_episode_keeps_its_pin_below_the_upgrade_quality(
     assert streamdetails.provider == started
     providers[1].get_stream_details.assert_not_awaited()
     mass.music.tracks.match_provider.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("mode", "upgrade"),
+    [
+        (StreamSourceMode.BEST_QUALITY_PER_TRACK, "off"),
+        (StreamSourceMode.BEST_QUALITY, "lossless"),
+        (StreamSourceMode.BEST_QUALITY_PER_TRACK, "lossless"),
+    ],
+)
+@pytest.mark.parametrize("asked_for", [True, False])
+async def test_only_a_copy_the_play_request_asked_for_keeps_its_pin(
+    mode: StreamSourceMode, upgrade: str, asked_for: bool
+) -> None:
+    """A pin an album made gives way to a better copy, one the play request made does not."""
+    spotify, tidal = _mapping(SPOTIFY, SPOTIFY_ID, OGG), _mapping(TIDAL, TIDAL_ID, FLAC)
+    mass = _mass([_provider(SPOTIFY), _provider(TIDAL)])
+    settings = {CONF_STREAM_SOURCE_MODE: mode, CONF_UPGRADE_BELOW_QUALITY: upgrade}
+    mass.streams.get_config_value.side_effect = lambda key, *_args, **_kwargs: settings.get(
+        key, -17
+    )
+    queue_item = _queue_item(spotify, tidal, pinned=spotify)
+    if asked_for:
+        queue_item.extra_attributes[ATTR_SOURCE_PINNED] = True
+
+    streamdetails = await StreamsAudio(mass).get_stream_details(queue_item)
+
+    assert streamdetails.provider == (SPOTIFY if asked_for else TIDAL)
+    mass.music.tracks.match_provider.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", ["busy", "not loaded"])
+async def test_another_copy_plays_when_the_one_asked_for_can_not(reason: str) -> None:
+    """The other copies stay behind the one asked for, for when its source can not play it."""
+    spotify, tidal = _mapping(SPOTIFY, SPOTIFY_ID, OGG), _mapping(TIDAL, TIDAL_ID, FLAC)
+    providers = (
+        [_provider(TIDAL)] if reason == "not loaded" else [_provider(SPOTIFY), _provider(TIDAL)]
+    )
+    queue_item = _queue_item(spotify, tidal, pinned=spotify)
+    queue_item.extra_attributes[ATTR_SOURCE_PINNED] = True
+
+    streamdetails = await StreamsAudio(_mass(providers)).get_stream_details(
+        queue_item, excluded_provider_instances={SPOTIFY} if reason == "busy" else None
+    )
+
+    assert streamdetails.provider == TIDAL

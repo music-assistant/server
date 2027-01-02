@@ -43,7 +43,12 @@ class AuthProvider(Provider):
 
     @property
     def sign_in_method_id(self) -> str:
-        """Return the id clients use to start a sign-in with this provider."""
+        """
+        Return the id clients use to start a sign-in with this provider.
+
+        A provider with an id of the server itself ("builtin", "password" or "passkey") is not
+        offered.
+        """
         return self.instance_id
 
     @property

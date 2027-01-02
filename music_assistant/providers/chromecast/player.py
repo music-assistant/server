@@ -44,6 +44,7 @@ from pychromecast.socket_client import (
 )
 
 from music_assistant.constants import (
+    CONF_SAMPLE_RATES,
     MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
     IcyMetadata,
@@ -74,12 +75,15 @@ from .constants import (
     MASS_APP_ID,
     SECTION_START_TOLERANCE,
     SENDSPIN_CAST_APP_ID,
+    STREAMED_HIRES_FLAC_MODELS,
 )
 from .helpers import (
     CastStatusListener,
     ChromecastInfo,
     disconnect_cast,
     is_google_device,
+    is_samsung_device,
+    plays_flac_as_hls,
 )
 from .receiver_commands import MassCastCommandController
 
@@ -110,6 +114,8 @@ class ChromecastPlayer(PlayerProtocol):
     _playing_own_session: bool = False
     # the stream of a universal group the device was handed last, left once another app has it
     _group_stream: PlayerMedia | None = None
+    # whether the receiver was handed an HLS stream since its playback was last started
+    _handed_hls: bool = False
     # Cast reports the running app accurately, and only a foreign app is listed as source
     _attr_trusts_reported_source = True
     _unsub_queue_time: Callable[[], None] | None = None
@@ -211,11 +217,15 @@ class ChromecastPlayer(PlayerProtocol):
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return the codecs a receiver plays, with FLAC as an HLS stream in 16 bit up to 48 kHz."""
+        """Return the codecs a receiver plays, with FLAC as HLS or as a plain stream."""
+        if not self._plays_flac_as_hls():
+            return super().playable_formats
         # FLAC has no size before it is encoded: as HLS a track declares its length, so a
-        # receiver pauses, resumes and seeks in it. Over HLS, FLAC in 24 bit stalls on a receiver
+        # receiver pauses, resumes and seeks in it. Over HLS, a Chromecast Audio stays silent on
+        # FLAC in 24 bit
+        bit_depths = (16, 24) if is_samsung_device(self.cast_info) else (16,)
         return [
-            PlayableFormat(ContentType.FLAC, (44100, 48000), (16,), (Delivery.HLS,))
+            PlayableFormat(ContentType.FLAC, (44100, 48000), bit_depths, (Delivery.HLS,))
             if fmt.codec == ContentType.FLAC
             else fmt
             for fmt in super().playable_formats
@@ -235,6 +245,13 @@ class ChromecastPlayer(PlayerProtocol):
     def default_live_source_quality(self) -> PlaybackQuality:
         """Return the uncompressed level, which plays a live source with the shortest delay."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def needs_short_hls_segments(self) -> bool:
+        """Return True: a Chromecast Audio has no room for long segments and then stays silent."""
+        # it holds about 2 MB and wants about 10 seconds of audio before it plays, which two
+        # segments of 10 seconds of loud FLAC exceed
+        return True
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""
@@ -339,7 +356,10 @@ class ChromecastPlayer(PlayerProtocol):
         """Handle PLAY MEDIA on given player."""
         # an app the device is taken back from can still report itself until our app runs
         self._group_stream = None
+        # a new playback gets a url of its own, for the members a group has now
+        self._handed_hls = False
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        self._handed_hls = _is_hls(stream_url)
         queuedata: dict[str, Any] = {
             "type": "LOAD",
             "media": self._create_cc_media_item(media, stream_url),
@@ -354,6 +374,7 @@ class ChromecastPlayer(PlayerProtocol):
         # send queue info to the CC
         media_controller = self.cc.media_controller
         await asyncio.to_thread(media_controller.send_message, data=queuedata, inc_session_id=True)
+        self.flow_meta_checksum = None
         # a queue that plays as one stream carries a queue item, and is no stream of a group
         if (
             media.media_type == MediaType.FLOW_STREAM
@@ -373,6 +394,8 @@ class ChromecastPlayer(PlayerProtocol):
         next_item_id = None
         status = self.cc.media_controller.status
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        if _is_hls(stream_url):
+            self._handed_hls = True
         # lookup position of current track in cast queue
         cast_current_item_id = getattr(status, "current_item_id", 0)
         cast_queue_items = getattr(status, "items", [])
@@ -880,6 +903,9 @@ class ChromecastPlayer(PlayerProtocol):
         self._update_current_media(status, status.player_is_idle)
         self._update_multichannel_group_members()
         self.update_state()
+        if self._playing_own_session and self.flow_meta_checksum is None:
+            # the receiver has yet to be told which track the stream it loaded plays
+            self.on_player_media_updated()
 
     def _in_app_track_change(self, status: MediaStatus) -> bool:
         """
@@ -1194,7 +1220,7 @@ class ChromecastPlayer(PlayerProtocol):
         provider = cast("ChromecastProvider", self.provider)
         assert provider.mz_mgr is not None  # for type checking
         self.cc = pychromecast.get_chromecast_from_cast_info(
-            self.cast_info.to_cast_info(), self.mass.discovery.aiozc.zeroconf
+            self.cast_info.to_cast_info(), self.mass.discovery.player_aiozc.zeroconf
         )
         self.status_listener = CastStatusListener(self, provider.mz_mgr)
         # the groups it is a member of may have changed while it was detached
@@ -1335,6 +1361,36 @@ class ChromecastPlayer(PlayerProtocol):
             self.mass.create_task(queue_command(queue.queue_id))
 
         self.mass.loop.call_soon_threadsafe(dispatch)
+
+    def _plays_flac_as_hls(self) -> bool:
+        """Return whether FLAC goes out as HLS, to receivers that are all known to play it so."""
+        # a stereo pair is made of Google's own speakers
+        if not self.cast_info.is_audio_group or self.cast_info.is_multichannel_group:
+            return plays_flac_as_hls(self.cast_info) and not self._streams_hires_flac()
+        # the group asks for every next segment of the stream it was handed, also when a speaker
+        # of another brand is listed since, which can be before it reports that it plays
+        if self._handed_hls:
+            return True
+        # a group can hold speakers of any brand, and any of them may be the one that fetches
+        provider = cast("ChromecastProvider", self.provider)
+        members = self.mz_controller.members if self.mz_controller is not None else []
+        return bool(members) and all(
+            (cast_info := provider.get_cast_info(member)) is not None
+            and plays_flac_as_hls(cast_info)
+            for member in members
+        )
+
+    def _streams_hires_flac(self) -> bool:
+        """Return whether a single player streams FLAC for the hi-res rates its user selected."""
+        if (
+            self.cast_info.is_audio_group
+            or self.cast_info.model_name not in STREAMED_HIRES_FLAC_MODELS
+        ):
+            return False
+        # read from the config: get_supported_sample_rates depends on the playable formats
+        selected = cast("list[str]", self.config.get_value(CONF_SAMPLE_RATES) or [])
+        safe = cast("list[str]", CONF_ENTRY_SAMPLE_RATES_CAST.default_value)
+        return not set(selected).issubset(safe)
 
     def _is_own_session(self, status: MediaStatus) -> bool:
         """Return whether the running receiver app plays a Music Assistant session."""

@@ -213,7 +213,9 @@ async with websockets.connect("ws://192.168.1.100:8927/sendspin") as ws:
 
 Sendspin players support:
 
-- **Volume control** - Set volume level (0-100) and mute
+- **Volume control** - Set volume level (0-100) and mute. With "Allow older Sendspin devices and
+  apps" off, a Sendspin client offers "Smooth volume transitions". A bridge offers it when the
+  protocol it rides on does (see [Volume](#volume))
 - **Synchronized playback** - Sample-accurate sync across grouped players
 - **Per-player DSP** - Individual equalizer settings per device
 - **5.1 and 7.1** - A client that lists such formats plays 5.1 and 7.1 sources in its layout, see [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout)
@@ -263,7 +265,7 @@ device plays to. A line-in gives the times its audio is due, for the same delay 
 - **A source that hands its audio over late.** A line-in has its audio at its play time and not
   before (`LiveTiming.max_lead`), while the players need it ahead of that. All its audio then
   plays later by the lead the players need plus a margin (`_LIVE_SOURCE_MARGIN_US`), which
-  covers a short stall of the server.
+  covers a stall of the server of up to about 0.2 seconds.
 - **Following the source.** The first audio is sent for its play time and the rest follows
   without a gap. A play time more than 20 ms off (a seek, a pause, a dropout) is a break: the
   players play a gap up to it, or the audio that repeats is skipped. Silence the server
@@ -382,6 +384,51 @@ would start more than 2 seconds after the pause, once the last audio of the queu
 (up to about 30 seconds before it plays), while an announcement is mixed in, and for a live
 source such as Spotify Connect or a line-in, which ends its audio itself when it pauses.
 
+## Skipping
+
+A skip to another item of the same queue (next, previous, a tap on a queue item, play now)
+crossfades into that item when "Smooth transitions" is on and the player plays its queue track
+by track, queued on the player: a playback method a Sendspin player offers once "Allow older
+Sendspin devices and apps" is off. The session plays on and keeps its stream: it cuts its audio
+at the first audio the players can take anew, as for an announcement, and from there the item
+that played fades out over 0.3 seconds while the new item fades in (`SkipCrossfade`,
+`skip_crossfade.py`). The two curves add up to the full level, so two loud items do not clip.
+The item that played fades out with the audio the session had produced of it beyond the cut, so
+its source is not opened again; when less of it is left there, before the end of the item, the
+crossfade is shorter. The player shows the new item at once, and its position from where that
+item starts. The session takes over the queue session the queue started for the item, so the
+items after it are handed over as before. The queue opens that session before it loads the item,
+which ends the stream the session reads; the session keeps the audio it has until the skip
+arrives.
+
+The new item plays at the cut when its first audio is there in time for the commit that places
+it there. When it comes later, the item that played fades out to silence, and the new item
+starts at the end of the crossfade. So does an item that ends or fails without audio.
+
+A seek, a previous that restarts the item and media from another queue or source cut the audio.
+A skip cuts it too when the setting is off, when the player plays its queue as one continuous
+stream (the queue starts that stream anew for any item), when a player of the group takes no
+timed clear, when the group has a bridged player, when the crossfade would start more than
+2 seconds after the skip or the players take no cut in time, while an announcement, the fade of
+a pause or another crossfade plays, once the last audio of the queue was sent (about 5 seconds
+before it plays out), for an item pulled in a 5.1 or 7.1 layout, and for a live source.
+
+## Volume
+
+A volume command sets the volume of the client itself: the server sends the level and the client
+applies it the moment it arrives (the spec asks for a short ramp against clicks). The audio sent
+ahead never carries it. A client reports each level back, and that report is the level the player
+shows.
+
+With "Allow older Sendspin devices and apps" off, a Sendspin player declares `SMOOTH_VOLUME`, so
+the players controller can glide a user's volume change on it as a series of levels (see
+[Smooth Volume Transitions](../../controllers/players/README.md#smooth-volume-transitions)). A
+bridged output passes each level on to the protocol it rides on, so it declares `SMOOTH_VOLUME`
+when that protocol does, whatever that setting is, and glides while that protocol can
+(`can_glide_volume`). A multi-channel player sends each level of a glide to all of its speakers. A
+change made with a Sendspin controller (a Sendspin app, or the controls of a device) does not go
+through the players controller, so it does not glide.
+
 ## Files
 
 | File | Description |
@@ -392,6 +439,7 @@ source such as Spotify Connect or a line-in, which ends its audio itself when it
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
 | `pause_fade.py` | The fade out of a pause, placed in the session audio like an announcement |
+| `skip_crossfade.py` | The crossfade of a skip into another item, placed in the session audio like an announcement |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
 | `calibration.py` | Speaker calibration: the calibration track and the `sendspin/calibration/` API commands |
 | `calibration_session.py` | A calibration session: grouping, isolating and restoring the speakers, and the offset to static delay maths |
@@ -463,6 +511,7 @@ To bridge another protocol to Sendspin:
 2. Call `register_external_player()` with an `on_stream_start` callback
 3. Create a custom `Role` subclass to receive audio via `on_audio_chunk()`
 4. Register the id of the protocol it rides on with `register_bridge_underlying_protocol()` before the client is registered
+5. Set `follows_underlying_quality` on the role when the bridge sends its audio on in the playback quality of the protocol it rides on, as the AirPlay and squeezelite bridges do: the troubleshooter then offers the quality settings of that protocol
 
 See the [AirPlay Sendspin Bridge](../airplay/sendspin_bridge.py) for a complete implementation example.
 
@@ -522,6 +571,17 @@ has what differs.
   of 5.1 and 7.1 it has (`pull_channel_count()`), and the stereo audio is the core's mix-down
   of each chunk. An item of one or two channels is pulled in stereo. A chunk carries both, so
   the two stay aligned through the queue, the history, a join and an announcement.
+- **The level of the pulled audio.** With volume normalization an item plays at the gain of its
+  stereo mix, whose fold turns every channel down: 7.66 dB for 5.1 and 9.89 dB for 7.1. Members
+  with a layout do not fold it, so the session turns the pulled audio down by as much
+  (`StreamsAudio.pulled_level_offset()`, asked with the first audio of each item) once the
+  stereo audio is made of it, and every member of a group plays the item equally loud. The
+  setting of the queue decides, not that of a member. An item whose gain does not follow from a
+  loudness (normalization off, a fixed gain) keeps the level it is pulled at, and so does a
+  live input. A chunk holds whether its pulled audio was turned down (`_PulledAudio`): a member
+  that folds the audio into a layout with fewer channels gets it louder by the scale of that
+  fold, so it ends at the same level. A continuous stream of 5.1 or 7.1 has the level of each
+  item from the streams controller.
 - **What a member plays.** A member with a layout has a pipeline of its own, as a member with
   DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
   places it by its "Stereo upmix" setting (the front speakers by default), ahead of its own
@@ -565,15 +625,16 @@ has what differs.
 - **A live input** is one source, so it is pulled as an item of its channels is, also where a
   queue plays as a continuous stream: a 5.1 or 7.1 input in its layout while a member has
   one. It is opened once, and no member that joins starts it again.
-- **A radio station** is a stream of its own on a continuous player too: the session asks the
-  streams controller whether an item plays in the flow stream (`plays_as_flow()`), so a
+- **A radio station** is a stream of its own on a continuous player too: the session checks
+  per item whether it plays in the flow stream (`plays_as_flow()`), so a
   station is pulled as an item and a member that joins starts it again only as it would an
   item. No item is pulled in more channels than the streams controller buffers it in for the
   player (`SendspinPlayer.pull_channel_count(None)`), so a 5.1 or 7.1 station on a continuous
   player plays in the channels of its continuous stream: the layout its members share, or
   the stereo mix in a group of members with and without one.
 - **An announcement** is mixed into the stereo audio and, on a 5.1 or 7.1 item, also into the
-  pulled audio: the clip on the front pair, the music ducked on every channel.
+  pulled audio: the clip on the front pair, the music ducked on every channel. It is mixed in
+  after the pulled audio was turned down, so the clip keeps its own level.
 - **When a stream starts again.** A member with a layout that joins plays at once, whatever
   plays. A second after a join in a group with a layout, or after the layout of a member that
   plays changed, the session looks whether its stream has to start again
@@ -603,13 +664,17 @@ Limits that are accepted:
 - A member that joins hears what was sent ahead of an item pulled in another layout than the
   session pulls now as that audio converted by the core: a stereo stretch on its front pair
   whatever its "Stereo upmix" setting, a 5.1 or 7.1 stretch as its stereo mix.
+- The level of a member with a layout steps at the end of a crossfade between two items that are
+  turned down by a different amount, and loud peaks of an item that is turned up are limited more
+  than on another protocol (see Volume Normalization in the streams controller's README).
 - A member with a layout that joins once all audio of the last item of a queue was sent, in
   the seconds that are left of it, hears nothing until the next start: a join is finished
   with the next chunk the session sends. A member with DSP has the same.
 - A member with a layout that joins a live input that was opened in stereo plays it in
   stereo, placed by its "Stereo upmix" setting, until the input starts again.
-- A fixed sync group that has no leader yet when it starts opens its first 5.1 or 7.1 item
-  twice: the first time in stereo, before its members are grouped.
+- A sync group that is not formed yet can open its first 5.1 or 7.1 item twice when the member
+  that is to lead it still follows a player outside the group: the first time in the channel
+  count of the group that member is still in.
 
 ## Multi-channel players
 
@@ -809,7 +874,8 @@ for.
   (`get_ffmpeg_layout_filter()` of the core): a stereo item placed by the "Stereo upmix" setting
   of the set (the front speakers by default), a 5.1 or 7.1 item with each channel the set has
   no speaker for mixed into the ones it has, as the center of a 5.1 item on the front pair of a
-  4.0 set. Then the output plan of the set runs on that stream (see the streams controller's
+  4.0 set. With volume normalization that fold leaves the item at the level of its stereo mix.
+  Then the output plan of the set runs on that stream (see the streams controller's
   README): the bass rule of a set, the DSP of the set, the pick of the channels of this
   speaker and, for the subwoofer, a limiter last. A speaker on the LFE and another channel
   gets that plan twice, for its LFE and for its other channel, joined behind the limiter of

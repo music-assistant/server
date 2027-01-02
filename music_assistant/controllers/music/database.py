@@ -34,6 +34,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PLAYLISTS,
@@ -41,6 +42,7 @@ from music_assistant.constants import (
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RADIOS,
     DB_TABLE_SETTINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
     MEDIA_ITEM_DB_TABLES,
@@ -358,6 +360,21 @@ class MusicDatabaseSetupMixin:
             );"""
         )
         await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_LISTENING_SESSIONS}(
+                [id] INTEGER PRIMARY KEY AUTOINCREMENT,
+                [item_id] TEXT NOT NULL,
+                [provider] TEXT NOT NULL,
+                [media_type] TEXT NOT NULL,
+                [userid] TEXT NOT NULL,
+                [queue_id] TEXT NOT NULL,
+                [timestamp] REAL NOT NULL,
+                [seconds] INTEGER NOT NULL,
+                [name] TEXT NOT NULL,
+                [image] json,
+                UNIQUE(userid, queue_id, timestamp)
+            );"""
+        )
+        await self.database.execute(
             f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_FAVORITES}(
                 [user_id] TEXT NOT NULL,
                 [media_type] TEXT NOT NULL,
@@ -365,6 +382,17 @@ class MusicDatabaseSetupMixin:
                 [favorite] BOOLEAN,
                 [timestamp] INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, media_type, item_id));"""
+        )
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_STATISTICS_HIDDEN_TRACKS}(
+                [user_id] TEXT NOT NULL,
+                [media_type] TEXT NOT NULL,
+                [provider] TEXT NOT NULL,
+                [item_id] TEXT NOT NULL,
+                [name] TEXT NOT NULL,
+                [image] json,
+                [hidden_at] INTEGER NOT NULL,
+                UNIQUE(user_id, media_type, provider, item_id));"""
         )
         await self.database.execute(
             f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_BOOKMARKS}(
@@ -794,6 +822,10 @@ class MusicDatabaseSetupMixin:
         await self.database.execute(
             f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAY_HISTORY}_user_timestamp_cov_idx "
             f"on {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id,duration);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_LISTENING_SESSIONS}_user_timestamp_idx "
+            f"on {DB_TABLE_LISTENING_SESSIONS}(userid,timestamp,media_type);"
         )
         await self.database.commit()
 

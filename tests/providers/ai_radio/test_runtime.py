@@ -7,17 +7,19 @@ import datetime
 import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import ProviderFeature, ProviderType
+from music_assistant_models.enums import ImageType, ProviderFeature, ProviderType
 from music_assistant_models.errors import (
     MediaNotFoundError,
     MusicAssistantError,
     ResourceTemporarilyUnavailable,
 )
+from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.helpers.datetime import now as host_now
 from music_assistant.models.plugin import AIEngine, PluginProvider, TTSEngine
@@ -31,7 +33,7 @@ from music_assistant.providers.ai_radio.constants import (
     CONF_WEATHER_PROVIDER,
     TTS_PRONUNCIATION_INSTRUCTIONS,
 )
-from music_assistant.providers.ai_radio.models import PlannedSection, Slot
+from music_assistant.providers.ai_radio.models import DJQueueState, PlannedSection, Slot
 from music_assistant.providers.ai_radio.runtime import AIRadioRuntimeMixin
 from tests.common import use_ai_controller
 
@@ -57,6 +59,8 @@ class DummyRuntime(ProviderEventRecorder, AIRadioRuntimeMixin):
         """Initialize minimal state for runtime tests."""
         self.logger = logging.getLogger("tests.ai_radio.runtime")
         self._sections: dict[str, dict[str, Any]] = {}
+        self._stations: dict[str, dict[str, Any]] = {}
+        self._dj_queues: dict[str, DJQueueState] = {}
         self.config = cast("Any", StubConfig())
         self.instance_id = "ai_radio_test"
         self.domain = "ai_radio"
@@ -103,6 +107,8 @@ def _create_ai_plugin(instance_id: str, *engine_ids: str) -> MagicMock:
             AIEngine(id=engine_id, name=engine_id, provider=provider) for engine_id in engine_ids
         ]
     )
+    # a plugin that can not search the web itself, as in the base class
+    provider.ai_query_with_web_search = partial(PluginProvider.ai_query_with_web_search, provider)
     return provider
 
 
@@ -617,8 +623,15 @@ async def test_generate_text_fails_the_section_when_the_engine_stalls(
     assert error.value.translation_key == "text_engine_timeout"
 
 
-async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() -> None:
-    """The configured engine is asked, with the deadline of a clip and not in the background."""
+@pytest.mark.parametrize("web_mode", ["disabled", "allow", "force"])
+async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits(
+    web_mode: str,
+) -> None:
+    """
+    The configured engine is asked, with the deadline of a clip and not in the background.
+
+    It is told whether the section may or must be answered with a web search.
+    """
     plugin = _create_ai_plugin("hass_1", "ai_task.default", "ai_task.other")
     runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.other"})
     query = AsyncMock(return_value="section text")
@@ -632,10 +645,10 @@ async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() 
         ),
     )
 
-    await runtime._generate_text(instructions="test", prompt="prompt", web_mode="disabled")
+    await runtime._generate_text(instructions="test", prompt="prompt", web_mode=web_mode)
 
     _, engine = plugin.get_ai_engines.return_value
-    query.assert_awaited_once_with(ANY, timeout=180, engine=engine)
+    query.assert_awaited_once_with(ANY, timeout=180, engine=engine, web_search=web_mode)
 
 
 async def test_generate_text_asks_for_the_system_locale_language() -> None:
@@ -1176,6 +1189,61 @@ def test_clip_item_carries_host_id() -> None:
 
     assert item.extra_attributes[ATTR_HOST_ID] == "rick"
     assert item.extra_attributes[ATTR_SESSION_ID] == "sess"
+
+
+def _transition_section() -> PlannedSection:
+    """Create a planned song transition clip."""
+    return PlannedSection(
+        order=0,
+        clip_id="sess_000",
+        section_id="Song_Transition",
+        section_name="Song Transition",
+        when="between_songs",
+        insert_at_index=1,
+        prompt="p",
+        max_chars=0,
+        web_search_mode="disabled",
+    )
+
+
+def test_clip_item_shows_the_picture_of_the_show_on_its_queue() -> None:
+    """A clip shows the uploaded picture of the show playing on its queue, read as it is now."""
+    runtime = DummyRuntime()
+    uploaded = MediaItemImage(
+        type=ImageType.THUMB,
+        path="custom_images/ai_radio.station_a.abc.png",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    # the DJ plans a show's clips with a program that names no station
+    program = {"id": "", "host_id": "rick"}
+    runtime._dj_queues = {
+        "queue-1": DJQueueState("queue-1", "rick", "sess", station_id="station_a")
+    }
+    runtime._stations = {"station_a": {"id": "station_a", "image": uploaded.to_dict()}}
+
+    item = runtime._section_to_clip_item("queue-1", "sess", program, _transition_section())
+
+    assert item.media_item is not None
+    assert item.media_item.metadata.images == [uploaded]
+
+
+def test_clip_item_without_a_station_picture_shows_the_ai_radio_cover() -> None:
+    """A clip of a show without an upload, or of a plain queue DJ, shows the AI Radio cover."""
+    runtime = DummyRuntime()
+    runtime._stations = {"station_a": {"id": "station_a"}}
+    runtime._dj_queues = {
+        "queue-1": DJQueueState("queue-1", "rick", "sess", station_id="station_a"),
+        "queue-2": DJQueueState("queue-2", "rick", "sess"),
+    }
+    program = {"id": "", "host_id": "rick"}
+
+    for queue_id in ("queue-1", "queue-2"):
+        item = runtime._section_to_clip_item(queue_id, "sess", program, _transition_section())
+        assert item.media_item is not None
+        images = item.media_item.metadata.images
+        assert images is not None
+        assert images[0].path.endswith("air.png")
 
 
 def test_clip_item_carries_weather_required_flag() -> None:

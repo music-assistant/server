@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
+from .atmos import is_atmos_edition
 from .constants import MEDIA_TAG_HIRES_LOSSLESS, SKIPPABLE_ITEM_ERRORS
 from .jsonapi import JsonApiDocument
 
@@ -86,6 +87,28 @@ def group_quality_variants(
         )
         for key in order
     ]
+
+
+def split_atmos_edition(group: list[Variant]) -> list[list[Variant]]:
+    """
+    Split the variants of one item into its stereo edition and its Dolby Atmos edition.
+
+    :param group: The variants of the item, in the order each edition keeps.
+    :return: The variants of the editions the item has, stereo first.
+    """
+    stereo: list[Variant] = []
+    atmos: list[Variant] = []
+    for variant in group:
+        (atmos if _is_atmos_variant(variant[1]) else stereo).append(variant)
+    return [edition for edition in (stereo, atmos) if edition]
+
+
+def _is_atmos_variant(resource: dict[str, Any]) -> bool:
+    """Return whether the resource is a Dolby Atmos edition, False if its attributes are malformed."""
+    try:
+        return is_atmos_edition((resource.get("attributes") or {}).get("mediaTags"))
+    except SKIPPABLE_ITEM_ERRORS:
+        return False
 
 
 def _safe_quality_rank(resource: dict[str, Any]) -> int:

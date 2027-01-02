@@ -12,6 +12,7 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import ItemMapping
 from music_assistant_models.media_items.metadata import MediaItemImage
 from music_assistant_models.statistics import (
+    DistributionItem,
     ListeningSummary,
     SeasonalWrap,
     TimeSeriesPoint,
@@ -22,6 +23,7 @@ from music_assistant.constants import DB_TABLE_PLAY_HISTORY, DB_TABLE_TRACKS
 from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LIMIT
 from music_assistant.controllers.statistics.queries import (
+    PLAY_HISTORY_EXCLUDED_CTE,
     PLAY_SECONDS,
     PLAYED_ITEM_KEY_COLUMNS,
     PLAYED_ITEM_MAPPING_JOIN,
@@ -96,7 +98,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
         genres = await self._get_genre_distribution(
             user_ids, start_timestamp, end_timestamp, MAX_STATISTICS_RESULT_LIMIT
         )
-        summary.top_genre = genres[0].name if genres else None
+        _set_top_genre(summary, genres)
 
         day_counts: dict[date, int] = {}
         async for local_time, count in self._iter_local_play_counts(
@@ -118,7 +120,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             decades=await self._get_decade_distribution(
                 user_ids, start_timestamp, end_timestamp, WRAP_DECADES
             ),
-            # every kind of play counts here, as in the heatmap of the statistics page
+            # every kind of play counts here
             listening_activity=await self._get_listening_activity(
                 user_ids, start_timestamp, end_timestamp, timezone
             ),
@@ -135,7 +137,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             previous_genres = await self._get_genre_distribution(
                 user_ids, previous_start_timestamp, start_timestamp, 1
             )
-            previous_summary.top_genre = previous_genres[0].name if previous_genres else None
+            _set_top_genre(previous_summary, previous_genres)
             wrap.previous_summary = previous_summary
             new_artist_keys = await self._get_new_artist_keys(
                 user_ids, start_timestamp, end_timestamp
@@ -158,7 +160,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
         # tracks and artists count as in their rankings; the history holds no album, so
         # albums only cover plays of library tracks
         query = f"""
-            WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}, {TRACK_ARTISTS_CTE}, played_items AS (
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}, {TRACK_ARTISTS_CTE}, played_items AS (
                 SELECT {PLAYED_ITEM_KEY_COLUMNS}, played_pairs.play_count, played_pairs.duration
                 FROM played_pairs
                 {PLAYED_ITEM_MAPPING_JOIN}
@@ -205,7 +207,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
     ) -> list[Mapping[str, Any]]:
         """Return every artist played in the range with plays and listening time, most first."""
         query = f"""
-            WITH {TRACK_ARTISTS_CTE}
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}
             SELECT
                 track_artists.item_id,
                 track_artists.provider,
@@ -248,7 +250,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             track_keys.append(f"(:track_item_id_{index}, :track_provider_{index})")
         # a track is identified as the track ranking resolves its plays
         query = f"""
-            WITH {TRACK_ARTISTS_CTE}, credits AS (
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}, credits AS (
                 SELECT
                     COALESCE(CAST(track_id AS TEXT), played_item_id) AS track_item_id,
                     CASE
@@ -289,7 +291,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
     ) -> set[tuple[str, str]]:
         """Return the artists first played in the range, as (item_id, provider)."""
         query = f"""
-            WITH {TRACK_ARTISTS_CTE}
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}
             SELECT item_id, provider
             FROM track_artists
             GROUP BY item_id, provider
@@ -358,6 +360,13 @@ def _longest_streak(days: Iterable[date]) -> int:
         longest = max(longest, current)
         previous = day
     return longest
+
+
+def _set_top_genre(summary: ListeningSummary, genres: list[DistributionItem]) -> None:
+    """Set the first of the ranked genres as the top genre, if there is one."""
+    if genres:
+        summary.top_genre = genres[0].name
+        summary.top_genre_translation_key = genres[0].translation_key
 
 
 def _artist_result(row: Mapping[str, Any]) -> TopItemResult:

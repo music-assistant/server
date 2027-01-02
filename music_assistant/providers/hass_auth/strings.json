@@ -1,5 +1,11 @@
 {
   "manifest": {
     "description": "Sign in to Music Assistant with your Home Assistant account."
+  },
+  "config_entries": {
+    "create_users": {
+      "label": "Create users",
+      "description": "Give everyone who signs in with Home Assistant and has no Music Assistant user yet a new one. When this is off, only someone whose Home Assistant account is linked to a user, or has the same username as one, can sign in with Home Assistant. Someone who opens Music Assistant from the Home Assistant sidebar gets a user either way."
+    }
   }
 }

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from music_assistant_models.enums import ExternalID
+from music_assistant_models.helpers import create_safe_string
 
 from music_assistant.helpers.external_ids import is_valid_isrc, normalize_external_id
 
@@ -27,6 +28,9 @@ class AlbumListing:
     # by instance: its own entry of a track that is listed as another source's entry, by the
     # track's uri
     own_entries: dict[str, dict[str, Track]] = field(default_factory=dict)
+    # by instance: every item id it lists a track under that the track is mapped under on that
+    # instance, by the track's uri
+    copy_ids: dict[str, dict[str, set[str]]] = field(default_factory=dict)
 
 
 def select_album_tracks(library: list[Track], listings: Sequence[Sequence[Track]]) -> list[Track]:
@@ -56,6 +60,7 @@ def album_listing(
     that instance's own entry of the track; a library row a listing hands back counts under
     its own copies on that listing's instance. An instance that lists a track more than once
     lists it under an id the track is mapped under on that instance, else under the lowest.
+    The ids of all copies it lists of the track that way are kept next to it.
 
     :param library: The album's library rows.
     :param listings: The album's tracklists, each with the provider instance that served it.
@@ -64,20 +69,69 @@ def album_listing(
     slots = _place(entries)
     listed_ids: dict[str, dict[str, str]] = {}
     own_entries: dict[str, dict[str, Track]] = {}
+    copy_ids: dict[str, dict[str, set[str]]] = {}
     for instance, tracks in listings:
         for track in tracks:
             if track.provider == "library":
                 for mapping in track.provider_mappings:
                     if mapping.provider_instance == instance:
-                        _list(listed_ids, instance, track, mapping.item_id)
+                        _list(listed_ids, instance, track, mapping.item_id, copy_ids)
             elif (slot := slots.joined.get(id(track))) is not None:
                 listed = slots.tracks[slot]
-                _list(listed_ids, instance, listed, track.item_id)
+                _list(listed_ids, instance, listed, track.item_id, copy_ids)
                 if track is not listed and _same_track(track, listed, entries):
                     _keep_own_entry(own_entries, instance, listed, track)
             elif (row := _library_row(track, entries)) is not None:
-                _list(listed_ids, instance, row, track.item_id)
-    return AlbumListing([*library, *slots.listed()], listed_ids, own_entries)
+                _list(listed_ids, instance, row, track.item_id, copy_ids)
+    return AlbumListing([*library, *slots.listed()], listed_ids, own_entries, copy_ids)
+
+
+def version_listing(library: list[Track], instance: str, version: Sequence[Track]) -> AlbumListing:
+    """
+    Return the tracks of an album to play from one version of it, and the version's entry for each.
+
+    The tracks are the library rows, which stay listed when the version does not have them,
+    followed by the version's entries the library has no row for. The version's entry of a
+    library row is its own recording of that track, so a row it is not mapped to can still be
+    played from the version. An entry counts for the row its provider id or ISRC names, else
+    for the row of the same title at its position, else for the only row of that title. Such a
+    row is given the disc and track number of the version's entry, so the version keeps its order.
+
+    :param library: The album's library rows.
+    :param instance: The provider instance that served the version's tracklist.
+    :param version: The version's tracklist.
+    """
+    entries = _entries(library, [version])
+    # a title names a library row when one row and one entry of the version carry it
+    row_names = Counter(create_safe_string(row.name) for row in library)
+    entry_names = Counter(create_safe_string(track.name) for track in entries.providers)
+    rows_by_name: dict[str, Track] = {}
+    for row in library:
+        name = create_safe_string(row.name)
+        if row_names[name] == 1 and entry_names[name] == 1:
+            rows_by_name[name] = row
+    tracks = list(library)
+    listed_ids: dict[str, dict[str, str]] = {}
+    own_entries: dict[str, dict[str, Track]] = {}
+    copy_ids: dict[str, dict[str, set[str]]] = {}
+    for track in version:
+        if track.provider == "library":
+            for mapping in track.provider_mappings:
+                if mapping.provider_instance == instance:
+                    _list(listed_ids, instance, track, mapping.item_id, copy_ids)
+            continue
+        listed = _version_row(track, entries, rows_by_name)
+        if listed is None or listed.uri in listed_ids.get(instance, {}):
+            # a version is authoritative about itself: two of its entries stay two
+            listed = track
+            tracks.append(track)
+        else:
+            _keep_own_entry(own_entries, instance, listed, track)
+            if track.track_number:
+                # the version is played in its own order, not the library's
+                listed.disc_number, listed.track_number = track.disc_number, track.track_number
+        _list(listed_ids, instance, listed, track.item_id, copy_ids)
+    return AlbumListing(tracks, listed_ids, own_entries, copy_ids)
 
 
 def mapped_album_listing(tracks: list[Track]) -> AlbumListing:
@@ -85,7 +139,7 @@ def mapped_album_listing(tracks: list[Track]) -> AlbumListing:
     Return the tracks of an album, each listed by every instance it has a copy on.
 
     For an album whose listings are not at hand: an instance lists a track under the lowest
-    id it has a copy of it under.
+    id it has a copy of it under. Which of its other copies are of this album is not known.
 
     :param tracks: The album's tracks.
     """
@@ -420,17 +474,9 @@ def _library_row(track: Track, entries: _Entries) -> Track | None:
     :param track: A provider entry that got no slot of its own.
     :param entries: The album's entries, with their identifiers judged.
     """
+    if named := _identified_rows(track, entries):
+        return named.pop() if len(named) == 1 else None
     isrcs = entries.usable_isrcs[id(track)]
-    for named in (
-        {
-            entries.row_of_id[key]
-            for key in entries.usable_ids[id(track)]
-            if key in entries.row_of_id
-        },
-        {entries.row_of_isrc[isrc] for isrc in isrcs if isrc in entries.row_of_isrc},
-    ):
-        if named:
-            return named.pop() if len(named) == 1 else None
     title = entries.title_of[id(track)]
     if track.track_number:
         row = entries.row_of_position.get(_position(track))
@@ -442,6 +488,31 @@ def _library_row(track: Track, entries: _Entries) -> Track | None:
     if row is None or _contradict(isrcs, entries.row_isrcs[id(row)]):
         return None
     return row
+
+
+def _identified_rows(track: Track, entries: _Entries) -> set[Track]:
+    """Return the library rows a provider entry's ids name, else the ones its ISRCs name."""
+    return {
+        entries.row_of_id[key] for key in entries.usable_ids[id(track)] if key in entries.row_of_id
+    } or {
+        entries.row_of_isrc[isrc]
+        for isrc in entries.usable_isrcs[id(track)]
+        if isrc in entries.row_of_isrc
+    }
+
+
+def _version_row(track: Track, entries: _Entries, rows_by_name: dict[str, Track]) -> Track | None:
+    """Return the library row a version's entry is that version's recording of, else None."""
+    named = _identified_rows(track, entries)
+    if len(named) == 1:
+        return named.pop()
+    # another edition can carry another recording of a track, with an ISRC of its own, and
+    # order its tracks differently: only the title says which track an entry is
+    name = create_safe_string(track.name)
+    row = entries.row_of_position.get(_position(track)) if track.track_number else None
+    if row is not None and create_safe_string(row.name) == name:
+        return row
+    return rows_by_name.get(name)
 
 
 def _same_track(entry: Track, track: Track, entries: _Entries) -> bool:
@@ -459,7 +530,13 @@ def _same_track(entry: Track, track: Track, entries: _Entries) -> bool:
     )
 
 
-def _list(listed_ids: dict[str, dict[str, str]], instance: str, track: Track, item_id: str) -> None:
+def _list(
+    listed_ids: dict[str, dict[str, str]],
+    instance: str,
+    track: Track,
+    item_id: str,
+    copy_ids: dict[str, dict[str, set[str]]] | None = None,
+) -> None:
     """
     Record that an instance lists a track under an item id.
 
@@ -470,6 +547,8 @@ def _list(listed_ids: dict[str, dict[str, str]], instance: str, track: Track, it
     :param instance: The provider instance that lists the track.
     :param track: The track as the album lists it.
     :param item_id: The provider item id the instance lists it under.
+    :param copy_ids: Every id each instance lists that the track is mapped under, by the track's
+        uri, if those are to be kept as well.
     """
     listed = listed_ids.setdefault(instance, {})
     uri = cast("str", track.uri)
@@ -479,6 +558,8 @@ def _list(listed_ids: dict[str, dict[str, str]], instance: str, track: Track, it
         if mapping.provider_instance == instance
     }
     listed[uri] = min(item_id, listed.get(uri, item_id), key=lambda x: (x not in mapped, x))
+    if copy_ids is not None and item_id in mapped:
+        copy_ids.setdefault(instance, {}).setdefault(uri, set()).add(item_id)
 
 
 def _keep_own_entry(

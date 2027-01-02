@@ -32,6 +32,7 @@ from .constants import (
     AIRPLAY_LIVE_MEMBER_WRITE_GRACE,
     AIRPLAY_MEMBER_WRITE_GRACE,
     AIRPLAY_MEMBER_WRITE_GRACE_STEP,
+    AIRPLAY_RECONNECT_DELAY,
     AIRPLAY_REPLACEMENT_EOF_TIMEOUT,
     AIRPLAY_REPLACEMENT_POLL_INTERVAL,
     AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL,
@@ -1319,7 +1320,7 @@ class AirPlayStreamSession:
             elif stream := unreported_losses.get(player):
                 stream.handle_stream_loss(rejoin=True)
             else:
-                self._lose_set_speaker(player, rejoin=True)
+                self._lose_set_speaker(player)
         return has_running_clients
 
     async def _write_chunk_to_player(self, airplay_player: AirPlayPlayer, chunk: bytes) -> None:
@@ -1566,9 +1567,30 @@ class AirPlayStreamSession:
             raise
 
     async def _wait_for_connection(self, airplay_player: AirPlayPlayer) -> None:
-        """Wait for a member's stream to connect to its device."""
-        if airplay_player.stream:
-            await airplay_player.stream.wait_for_connection()
+        """
+        Wait for a member's stream to connect to its device.
+
+        A member that plays alone gets one new connection when the device reset the first.
+        """
+        if (stream := airplay_player.stream) is None:
+            return
+        try:
+            await stream.wait_for_connection()
+        except TimeoutError:
+            if len(self.sync_clients) > 1 or not stream.connection_reset:
+                raise
+            self.prov.logger.info(
+                "%s reset the connection while it was being set up, connecting once more",
+                airplay_player.display_name,
+            )
+            await self.stop_client(airplay_player, reason="connection reset")
+            await asyncio.sleep(AIRPLAY_RECONNECT_DELAY)
+            # the session can be stopped, or another stream take the player over, meanwhile
+            if airplay_player not in self.sync_clients or airplay_player.stream is not stream:
+                raise
+            await self._start_client(airplay_player, self.use_shared_ptp)
+            if airplay_player.stream:
+                await airplay_player.stream.wait_for_connection()
 
     async def _start_client(self, airplay_player: AirPlayPlayer, use_shared_ptp: bool) -> None:
         """
@@ -2075,10 +2097,13 @@ class AirPlayStreamSession:
             target.name,
             ", ".join(f"{name} {shift * 1000:.0f} ms" for name, shift in shifts),
         )
-        self.mass.create_task(
-            self.mass.players.cmd_resume(target.player_id),
-            task_id=f"airplay_stall_resync_{id(self)}",
-        )
+        # a task keeps the context it is created in: restarted by the server itself, so it
+        # takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            self.mass.create_task(
+                self.mass.players.cmd_resume(target.player_id),
+                task_id=f"airplay_stall_resync_{id(self)}",
+            )
 
     @property
     def _audible_clients(self) -> list[AirPlayPlayer]:
@@ -2113,22 +2138,29 @@ class AirPlayStreamSession:
         """
         Handle a late joiner that could not join.
 
+        A member of a group player is lined up to try again, as when it fails at a group start.
+
         :param airplay_player: The late joiner.
         :param returning: Whether it came back into the session its set plays in.
         """
+        stream = airplay_player.stream
+        if not airplay_player.renders_audio or stream is None or stream.session is not self:
+            return
+        owner = airplay_player.owner or airplay_player
+        # the group does not show the player yet, so this is the one its leader plays for
+        leader = self.prov.get_player(owner.synced_to) if owner.synced_to else None
+        group_id = owner.group_shared_with(leader) if leader else None
+        # an attempt that fails leaves the next one to the series it belongs to
+        rejoin = group_id is not None and not owner.rejoins_group(group_id)
         # a set plays on what is there, but a set that joins plays on all of its speakers
-        if not returning:
-            self._lose_set_speaker(airplay_player, rejoin=False)
+        if not returning and (rejoin or owner.speakers):
+            stream.handle_stream_loss(rejoin=rejoin, group_id=group_id)
 
-    def _lose_set_speaker(self, airplay_player: AirPlayPlayer, *, rejoin: bool) -> None:
+    def _lose_set_speaker(self, airplay_player: AirPlayPlayer) -> None:
         """
         Take the set of a speaker that was lost along, as when the stream of a speaker dies.
 
-        A set plays on all of its speakers or not at all, so it also fails as a whole when
-        one of its speakers cannot join, as its start does.
-
         :param airplay_player: The member that was lost.
-        :param rejoin: Whether the set may be lined up to join its group again.
         """
         # the Apple TV of a set never takes its set along; the HomePod that carries a pair is
         # one of its speakers
@@ -2138,7 +2170,7 @@ class AirPlayStreamSession:
         ):
             return
         if (stream := airplay_player.stream) is not None and stream.session is self:
-            stream.handle_stream_loss(rejoin=rejoin)
+            stream.handle_stream_loss(rejoin=True)
 
     def _admit_late_joiner(self, airplay_player: AirPlayPlayer) -> bool:
         """

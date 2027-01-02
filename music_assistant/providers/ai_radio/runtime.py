@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiohttp import ClientError, ClientTimeout
@@ -74,9 +74,11 @@ from .helpers import (
     is_empty_section,
     pick_weighted_choice,
     slugify,
+    station_custom_image,
     track_songinfo,
 )
 from .models import (
+    DJQueueState,
     PlannedSection,
     Slot,
 )
@@ -87,7 +89,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.plugin import AIEngine, TTSEngine
+    from music_assistant.models.plugin import AIEngine, TTSEngine, WebSearchMode
 
 
 # the sticky queue DJ re-plans on every queue change, so an uncached forecast lookup would
@@ -105,6 +107,8 @@ class AIRadioRuntimeMixin:
         mass: MusicAssistant
         config: ProviderConfig
         logger: logging.Logger
+        _stations: dict[str, dict[str, Any]]
+        _dj_queues: dict[str, DJQueueState]
 
         def get_setup_value(self, key: str, default: ConfigValueType = None) -> ConfigValueType:
             """Return a value collected by this provider's setup flow."""
@@ -495,9 +499,13 @@ class AIRadioRuntimeMixin:
                 )
             },
         )
+        # read live, so a picture uploaded mid-show shows on the next clip
+        state = self._dj_queues.get(queue_id)
+        station = self._stations.get(state.station_id) if state is not None else None
         clip.metadata.images = UniqueList(
             [
-                MediaItemImage(
+                station_custom_image(station)
+                or MediaItemImage(
                     type=ImageType.THUMB,
                     path=self._ai_radio_cover_image_path(),
                     provider="builtin",
@@ -932,7 +940,10 @@ class AIRadioRuntimeMixin:
             len(query),
         )
         response = await self.mass.ai.query_text_engine(
-            query, timeout=AI_QUERY_TIMEOUT_SECONDS, engine=engine
+            query,
+            timeout=AI_QUERY_TIMEOUT_SECONDS,
+            engine=engine,
+            web_search=cast("WebSearchMode", web_mode),
         )
         if not response or not str(response).strip():
             raise MusicAssistantError(

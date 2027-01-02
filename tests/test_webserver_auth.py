@@ -33,8 +33,10 @@ from music_assistant_models.translations import TRANSLATION_RESOLVER
 from music_assistant.constants import (
     CONF_PROVIDERS,
     DB_TABLE_BOOKMARKS,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     HOMEASSISTANT_SYSTEM_USER,
 )
 from music_assistant.controllers.config import ConfigController
@@ -68,6 +70,8 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_impersonated_user,
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
+    CREDENTIAL_MAX_LENGTH,
+    DEFAULT_DELAY_TIERS,
     PRUNE_THRESHOLD,
     AuthFailure,
     AuthResult,
@@ -388,6 +392,102 @@ async def test_authenticate_with_unknown_username_still_hashes_the_password(
         translation_key="login_failed",
     )
     hash_password.assert_awaited_once()
+
+
+async def test_password_sign_in_attempts_started_together_share_one_limit(
+    auth_manager: AuthenticationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test that every password sign-in counts from the moment it starts.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    builtin_provider = _builtin(auth_manager)
+    await builtin_provider.create_user_with_password("alice", "secure_password_123")
+    hash_password = AsyncMock(wraps=builtin_provider._hash_password)
+    monkeypatch.setattr(builtin_provider, "_hash_password", hash_password)
+
+    results = await asyncio.gather(
+        *(
+            builtin_provider.authenticate({"username": "alice", "password": f"wrong_{index}"})
+            for index in range(20)
+        ),
+        builtin_provider.authenticate({"username": "alice", "password": "secure_password_123"}),
+    )
+
+    allowed_attempts = DEFAULT_DELAY_TIERS[0][0]
+    evaluated = hash_password.await_count
+    assert evaluated == allowed_attempts, (
+        f"{evaluated} attempts evaluated, {allowed_attempts} allowed"
+    )
+    assert [result.translation_key for result in results] == (
+        ["login_failed"] * allowed_attempts + ["rate_limited"] * (21 - allowed_attempts)
+    )
+
+
+async def test_password_sign_in_after_the_delay_clears_the_count(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that the right password signs in once the delay is over and clears the count.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    builtin_provider = _builtin(auth_manager)
+    await builtin_provider.create_user_with_password("alice", "secure_password_123")
+    right = {"username": "alice", "password": "secure_password_123"}
+    allowed_attempts, delay = DEFAULT_DELAY_TIERS[0]
+
+    for _ in range(allowed_attempts):
+        result = await builtin_provider.authenticate({"username": "alice", "password": "wrong"})
+        assert result.translation_key == "login_failed"
+    assert (await builtin_provider.authenticate(right)).translation_key == "rate_limited"
+    assert builtin_provider._rate_limiter.get_attempt_count("alice") == allowed_attempts
+
+    later = utc() + timedelta(seconds=delay)
+    with patch(
+        "music_assistant.controllers.webserver.helpers.auth_providers.utc", return_value=later
+    ):
+        assert (await builtin_provider.authenticate(right)).success is True
+        assert builtin_provider._rate_limiter.get_attempt_count("alice") == 0
+
+
+@pytest.mark.parametrize(
+    ("username", "password"),
+    [
+        ("u" * (CREDENTIAL_MAX_LENGTH + 1), "some_password"),
+        ("alice", "p" * (CREDENTIAL_MAX_LENGTH + 1)),
+    ],
+    ids=["username", "password"],
+)
+async def test_password_sign_in_refuses_a_too_long_value(
+    auth_manager: AuthenticationManager,
+    caplog: pytest.LogCaptureFixture,
+    username: str,
+    password: str,
+) -> None:
+    """
+    Test that a too long username or password is answered as a wrong one, and not kept or logged.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param caplog: Pytest log capture fixture.
+    :param username: The username to sign in with.
+    :param password: The password to sign in with.
+    """
+    builtin_provider = _builtin(auth_manager)
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+
+    for _ in range(DEFAULT_DELAY_TIERS[0][0] + 1):
+        result = await builtin_provider.authenticate({"username": username, "password": password})
+        assert result == AuthResult(
+            success=False, error="Invalid username or password", translation_key="login_failed"
+        )
+
+    assert builtin_provider._rate_limiter._failed_attempts == {}
+    assert username not in caplog.text
+    assert password not in caplog.text
 
 
 async def test_password_hashing_runs_at_most_two_at_a_time(
@@ -1442,7 +1542,9 @@ async def test_delete_user_removes_dependent_rows(
     assert progress_delete.await_args_list == [
         call(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id}),
         call(DB_TABLE_PLAY_HISTORY, {"userid": user.user_id}),
+        call(DB_TABLE_LISTENING_SESSIONS, {"userid": user.user_id}),
         call(DB_TABLE_BOOKMARKS, {"user_id": user.user_id}),
+        call(DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}),
     ]
 
 
@@ -2304,7 +2406,7 @@ async def test_a_provider_that_needs_https_is_refused_without_an_https_external_
 
     assert err.value.translation_key == "https_external_url_required"
     oauth_provider.build_authorization_url.assert_not_awaited()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 async def test_login_page_behind_a_proxy_calls_back_on_the_external_url(
@@ -2406,7 +2508,7 @@ async def test_no_redirect_sign_in_over_ingress(
         "translation_key": "authentication_failed",
     }
     oauth_provider.build_authorization_url.assert_not_awaited()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 async def test_no_redirect_sign_in_over_ingress_http(
@@ -2420,7 +2522,7 @@ async def test_no_redirect_sign_in_over_ingress_http(
     assert response.status == 400
     assert response.text == "Sign-in with a redirect is not available over Ingress"
     oauth_provider.build_authorization_url.assert_not_awaited()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize("external_url", [None, "https://ma.example.com"])
@@ -2531,7 +2633,7 @@ async def test_get_auth_url_refuses_an_invalid_sign_in_request(
     assert result["authorization_url"] is None
     assert error in str(result["error"])
     oauth_provider.build_authorization_url.assert_not_called()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 async def test_exchange_signs_in_the_user_of_an_app_sign_in(
@@ -2613,7 +2715,7 @@ async def test_exchange_refuses_an_invalid_sign_in(
     assert result["translation_key"] == translation_key
     assert "access_token" not in result
     oauth_provider.complete_authorization.assert_not_awaited()
-    assert pending.state not in auth_manager.pending_logins._pending
+    assert pending.state not in auth_manager.pending_logins._pending._entries
 
 
 async def test_exchange_refuses_an_unknown_state(auth_manager: AuthenticationManager) -> None:

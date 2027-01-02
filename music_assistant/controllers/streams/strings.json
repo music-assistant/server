@@ -49,6 +49,14 @@
         "VERBOSE": "[%key:common::config_entries::log_level::options::VERBOSE%]"
       }
     },
+    "bind_ip": {
+      "label": "Network of your players and devices",
+      "description": "The network your speakers and other devices are on. Music Assistant looks for them there and sends them their music over it.\n\n- **Automatic**: every network this server is connected to, except those of Docker, virtual machines and VPNs. This fits almost everyone.\n- **One network**: only that network. Choose this if your server is on several networks and your speakers are on one of them.\n- **All networks**: every network, including those of Docker, virtual machines and VPNs.\n\nThis does not change on which network you can open Music Assistant.",
+      "options": {
+        "automatic": "Automatic",
+        "all": "All networks, including Docker and VPN"
+      }
+    },
     "publish_ip": {
       "label": "Published IP address",
       "description": "This IP address is communicated to players where to find this server.\nThe default \"auto\" automatically selects the server's primary IP address at startup.\nSet an explicit IP address if the auto-detected one cannot be reached by players on the local network (for example when running in Docker with bridged networking), otherwise audio streaming will not work."
@@ -97,10 +105,52 @@
       "label": "Fixed/fallback gain for tracks (dB)",
       "description": "Used for tracks, podcast episodes and audiobooks. Automatic also plays one at this gain when nothing is known about its loudness yet."
     },
-    "background_scan_concurrency": {
-      "label": "Background analysis concurrency",
-      "description": "Maximum number of tracks analyzed concurrently during the nightly background scan (1-16). Defaults to 1, or 2 on machines with 4 or more cores. Raise it for faster overnight scans at the cost of more CPU; analysis still never uses more than half the cores."
+    "analysis_speed": {
+      "label": "Analysis speed",
+      "description": "How fast the background scan analyzes your local music files. Playback always comes first: the scan slows down while music plays.",
+      "options": {
+        "slow": "Slow",
+        "balanced": "Balanced",
+        "fast": "Fast"
+      },
+      "option_descriptions": {
+        "slow": "Always work at a gentle pace that keeps the processor cool. A large music library takes many nights.",
+        "balanced": "Use about half of the processor while nothing plays, and the gentle pace of Slow while music plays.",
+        "fast": "Use the whole processor while nothing plays, and about a quarter of it while music plays. The processor can get warm."
+      }
+    },
+    "analysis_worker_request": {
+      "label": "**{0}** asks to be paired as an analysis worker, with code **{1}**. Approve it only when the page of the worker shows the same code."
+    },
+    "analysis_worker_approve": {
+      "label": "Approve {0}"
+    },
+    "analysis_worker_reject": {
+      "label": "Reject {0}"
+    },
+    "analysis_worker_connected": {
+      "label": "Analysis worker **{0}** is connected."
+    },
+    "analysis_worker_analyzing": {
+      "label": "Analysis worker **{0}** is analyzing."
+    },
+    "analysis_worker_not_connected": {
+      "label": "Analysis worker **{0}** is not connected."
+    },
+    "analysis_worker_update": {
+      "label": "Analysis worker **{0}** runs another version of Music Assistant than this server, so it cannot do part of the analysis. Update the worker."
+    },
+    "analysis_worker_remove": {
+      "label": "Remove {0}",
+      "description": "The worker no longer analyzes for this server, until you pair it again."
+    },
+    "analysis_on_worker_only": {
+      "label": "This server cannot analyze tracks for {0} itself. An analysis worker does that: it analyzes your local music files while it is connected, and other tracks as they play. A track that plays while no worker can take it is skipped, and analyzed on a later play when one can."
     }
+  },
+  "errors": {
+    "analysis_worker_gone": "The analysis worker is gone, so it was not paired. Send a new pair request from the worker.",
+    "analysis_worker_request_gone": "This pair request is gone. Open the settings again to see the requests that wait."
   },
   "manifest": {
     "name": "Streams",

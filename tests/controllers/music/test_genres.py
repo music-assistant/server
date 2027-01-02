@@ -59,6 +59,7 @@ from music_assistant.constants import (
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.music.media.genres import GenreController
+from music_assistant.helpers.api import run_api_command
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from tests.controllers.music.helpers import png_base64
@@ -373,24 +374,46 @@ class TestGenreCRUD:
         assert "HideEmptyFalseGenre" in names
 
     async def test_library_items_hide_empty_none_returns_default_genres(
-        self, genre_ctrl: GenreController
+        self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
         """
-        hide_empty=None (default) returns only default genres (translation_key IS NOT NULL).
+        hide_empty=None (default) returns only default genres in curated mode.
 
-        Default genres are seeded via restore_default_genres (translation_key IS NOT NULL).
-        Non-default genres created via _find_genres_for_alias mirror the library scan path
-        and store translation_key=NULL in the DB.
+        Even when a non-default genre has mapped media, hide_empty=None keeps the
+        default-only filter contract used by the UI's "Show only default genres" option.
         """
         await genre_ctrl.restore_default_genres()
         scanned_name = "ScannedNonDefaultGenreXyz"
-        await genre_ctrl._find_genres_for_alias(scanned_name, None)
+        mapped_ids = await genre_ctrl._find_genres_for_alias(scanned_name, None)
+        track = await _add_test_track(mass, "DefaultFilterTrack")
+        await genre_ctrl.add_media_mapping(mapped_ids[0], MediaType.TRACK, track.item_id)
 
         default_genre_name = DEFAULT_GENRE_MAPPING[0]["genre"]
         items = await genre_ctrl.library_items(hide_empty=None)
         names = {g.name for g in items}
         assert default_genre_name in names
         assert scanned_name not in names
+
+    async def test_library_search_finds_the_genres_with_media(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Library search, literal and with a typo, finds the default and tag genres with media."""
+        track = await _add_test_track(mass, "Searchwave Track")
+        default_genre = await genre_ctrl.add_item_to_library(_make_genre("Searchwave Default"))
+        await genre_ctrl.add_item_to_library(_make_genre("Searchwave Empty Default"))
+        [tag_id] = await genre_ctrl._find_genres_for_alias("Searchwave Tag", None)
+        await genre_ctrl._find_genres_for_alias("Searchwave Empty Tag", None)
+        [excluded_id] = await genre_ctrl._find_genres_for_alias("Searchwave Excluded", None)
+        for genre_id in (default_genre.item_id, tag_id, excluded_id):
+            await genre_ctrl.add_media_mapping(genre_id, MediaType.TRACK, track.item_id)
+        await mass.music.database.update(
+            DB_TABLE_GENRES, {"item_id": excluded_id}, {"is_excluded": 1}
+        )
+
+        literal = await genre_ctrl.search("Searchwave", "library")
+        assert {g.name for g in literal} == {"Searchwave Default", "Searchwave Tag"}
+        tolerant = await genre_ctrl.search_library_tolerant("Serchwave")
+        assert {g.name for g in tolerant} == {"Searchwave Default", "Searchwave Tag"}
 
     async def test_library_items_default_is_hide_empty_none(
         self, genre_ctrl: GenreController
@@ -3018,6 +3041,23 @@ class TestGlobalGenreExclusion:
         row = await mass.music.database.get_row(DB_TABLE_GENRES, {"item_id": genre_id})
         assert row is not None
         assert row["is_excluded"] == 1
+
+    async def test_the_remove_command_deletes_a_genre_for_an_admin(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A genre belongs to no music source, so no source stands in the way of removing it."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("GblExclCommand"))
+        assert genre.provider_mappings == set()
+        admin = User(user_id="admin", username="admin", role=UserRole.ADMIN)
+
+        with patch(
+            "music_assistant.controllers.music.controller.get_current_user", return_value=admin
+        ):
+            command = mass.command_handlers["music/genres/remove"]
+            await run_api_command(mass, command, {"item_id": genre.item_id})
+
+        with pytest.raises(MediaNotFoundError):
+            await genre_ctrl.get_library_item(genre.item_id)
 
     async def test_get_exclusions_lists_deleted_genre(
         self, mass: MusicAssistant, genre_ctrl: GenreController

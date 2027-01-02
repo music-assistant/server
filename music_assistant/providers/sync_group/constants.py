@@ -60,9 +60,11 @@ VOLUME_FEATURES_FROM_MEMBERS: Final[set[PlayerFeature]] = {
     PlayerFeature.VOLUME_MUTE,
 }
 
-# Transport features the group forwards to its sync leader, for a source the
-# leader plays itself (e.g. a device-native input or streaming service).
+# Features the group takes from its sync leader: transport for a source the
+# leader plays itself (e.g. a device-native input or streaming service), and
+# accurate timing for the playback position it reports.
 FEATURES_FROM_LEADER: Final[set[PlayerFeature]] = {
+    PlayerFeature.ACCURATE_TIME,
     PlayerFeature.PAUSE,
     PlayerFeature.SEEK,
     PlayerFeature.NEXT_PREVIOUS,

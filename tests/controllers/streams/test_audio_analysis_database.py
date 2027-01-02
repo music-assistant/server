@@ -117,7 +117,9 @@ async def _assert_analysis_unavailable(ctrl: AudioAnalysisController) -> None:
     assert await ctrl.get_extra_data_for_album_tracks(["t0"], "fs--a", "sonic_analysis") == []
     for operation in (
         ctrl.delete_audio_analysis("t0", "fs--a"),
+        ctrl.delete_supplied_loudness("fs--a"),
         ctrl.get_audio_analysis_count("sonic_analysis"),
+        ctrl.get_audio_analysis_count_and_latest_id("sonic_analysis"),
         ctrl.get_audio_analysis_version("t0", "fs--a", "sonic_analysis"),
         ctrl.get_coverage("sonic_analysis"),
         ctrl.get_failures(),
@@ -345,6 +347,40 @@ async def test_delete_measured_loudness_keeps_other_analysis(
 
 
 @pytest.mark.asyncio
+async def test_delete_supplied_loudness_keeps_other_analysis(ctrl: AudioAnalysisController) -> None:
+    """Only what the provider supplied goes, for all of its items."""
+    await ctrl.setup_database()
+    for item_id, provider, domain in (
+        ("t1", "tidal", "provider_loudness"),
+        ("t1", "tidal", "loudness_analysis"),
+        ("t1", "tidal", "smart_fades"),
+        ("t2", "tidal", "provider_loudness"),
+        ("t1", "qobuz", "provider_loudness"),
+    ):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": "track",
+                "item_id": item_id,
+                "provider": provider,
+                "aa_provider_domain": domain,
+                "header": "{}",
+                "payload": b"",
+                "analysis_version": 1,
+            },
+        )
+
+    await ctrl.delete_supplied_loudness("tidal")
+
+    rows = await ctrl.database.get_rows(AA_TABLE_ANALYSIS, limit=0)
+    assert sorted((r["item_id"], r["provider"], r["aa_provider_domain"]) for r in rows) == [
+        ("t1", "qobuz", "provider_loudness"),
+        ("t1", "tidal", "loudness_analysis"),
+        ("t1", "tidal", "smart_fades"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_candidate_queries_read_library_keys_through_temp_table(
     ctrl: AudioAnalysisController, library_db: DatabaseConnection
 ) -> None:
@@ -563,6 +599,54 @@ async def test_analysis_count_and_rows_hold_the_tracks_of_one_domain(
 
     assert count == 2
     assert sorted(row["item_id"] for row in rows) == ["t1", "t2"]
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_analysis_gets_a_new_id(
+    ctrl: AudioAnalysisController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Storing an analysis again changes its id and the latest id, but not the count."""
+    monkeypatch.setattr(audio_analysis_mod, "_ANALYSIS_ROWS_BATCH_SIZE", 2)
+    await ctrl.setup_database()
+    count_and_latest_id = ctrl.get_audio_analysis_count_and_latest_id
+    assert await count_and_latest_id(SONIC_ANALYSIS_DOMAIN) == (0, 0)
+    music_provider = MagicMock(spec=MusicProvider, is_streaming_provider=False)
+    music_provider.instance_id = "fs--a"
+    ctrl.mass.get_provider = MagicMock(return_value=music_provider)  # type: ignore[method-assign]
+
+    async def _store(item_id: str, domain: str = SONIC_ANALYSIS_DOMAIN) -> None:
+        await ctrl.set_audio_analysis(item_id, "fs--a", domain, AudioAnalysisData(bpm=120.0))
+
+    async def _ids() -> dict[str, int]:
+        return {
+            item_id: analysis_id
+            async for item_id, provider, analysis_id in ctrl.iter_audio_analysis_ids(
+                SONIC_ANALYSIS_DOMAIN
+            )
+            if provider == "fs--a"
+        }
+
+    for item_id in ("t1", "t2", "t3", "t4"):
+        await _store(item_id)
+    before = await _ids()
+    assert await count_and_latest_id(SONIC_ANALYSIS_DOMAIN) == (4, before["t4"])
+
+    await _store("t2")
+    await _store("t2", SMART_FADES_ANALYSIS_DOMAIN)
+
+    after = await _ids()
+    assert after["t2"] > before["t4"]
+    assert after == {**before, "t2": after["t2"]}
+    assert await count_and_latest_id(SONIC_ANALYSIS_DOMAIN) == (4, after["t2"])
+    wanted = [after["t1"], after["t2"], after["t4"]]
+    rows = [
+        row
+        async for row in ctrl.iter_audio_analysis_rows(SONIC_ANALYSIS_DOMAIN, analysis_ids=wanted)
+    ]
+    assert sorted(row["item_id"] for row in rows) == ["t1", "t2", "t4"]
+    assert [
+        row async for row in ctrl.iter_audio_analysis_rows(SONIC_ANALYSIS_DOMAIN, analysis_ids=[])
+    ] == []
 
 
 @pytest.mark.asyncio

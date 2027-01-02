@@ -31,10 +31,12 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
     CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
     CONF_VOLUME_NORMALIZATION,
+    SmartCrossfadeStyle,
 )
 from music_assistant.controllers.player_queues.autoplay import (
     AUTOPLAY_MODE_DEFAULT_VALUE,
@@ -133,14 +135,14 @@ def queue_config_entries(
     """
     Return the per-queue config entries.
 
-    Each headline setting (smart shuffle, autoplay mode, crossfade mode, volume normalization)
-    offers a "global" option — the default — that follows the matching queue-controller value.
+    Each headline setting (smart shuffle, autoplay mode, crossfade mode, smart crossfade style,
+    volume normalization) offers a "global" option — the default — that follows the matching
+    queue-controller value.
     The smart-shuffle recency windows and the crossfade duration are global-only and therefore not
     part of this per-queue schema.
 
     The autoplay_mode select disables the 'similar' option when no provider can supply similar
-    tracks. The crossfade_mode select's smart option is disabled (shown but not selectable) when
-    smart fades can't be used on this server.
+    tracks.
 
     :param mass: The MusicAssistant instance (read for provider/smart-fades availability).
     :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
@@ -402,17 +404,21 @@ def _autoplay_entries(
 
 
 def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigEntry]:
-    """Crossfade entries: the global on/off default, mode select and global-only duration."""
-    smart_fades_available = mass.streams.smart_fades_available
+    """Crossfade entries: the global on/off default, mode and style, and global-only duration."""
     mode_options = [
         ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE),
-        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE, disabled=not smart_fades_available),
+        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE),
+    ]
+    style_options = [
+        ConfigValueOption(SmartCrossfadeStyle.AUTOMATIC),
+        ConfigValueOption(SmartCrossfadeStyle.RADIO),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
+        style_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
     global_default = (
         CrossfadeMode.SMART_CROSSFADE.value
-        if smart_fades_available
+        if mass.streams.smart_fades_use_analysis
         else CrossfadeMode.STANDARD_CROSSFADE.value
     )
     entries: list[ConfigEntry] = []
@@ -435,6 +441,16 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
             category=CATEGORY_CROSSFADE,
             # per-queue override restarts just that queue; a global change applies on the next track
             requires_reload=per_queue,
+        ),
+        ConfigEntry(
+            key=CONF_SMART_CROSSFADE_STYLE,
+            type=ConfigEntryType.STRING,
+            options=style_options,
+            default_value=CONF_VALUE_GLOBAL if per_queue else SmartCrossfadeStyle.AUTOMATIC,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            # a queue that follows the global mode can have a style of its own
+            depends_on_value_not=CrossfadeMode.STANDARD_CROSSFADE,
         ),
     ]
     if not per_queue:

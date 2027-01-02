@@ -29,7 +29,14 @@ from music_assistant_models.enums import (
     SortField,
 )
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
-from music_assistant_models.media_items import Album, Artist, BrowseFolder, MediaItemMetadata, Track
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    BrowseFolder,
+    MediaItemLyrics,
+    MediaItemMetadata,
+    Track,
+)
 
 from music_assistant.constants import (
     CONF_LANGUAGE,
@@ -54,8 +61,7 @@ from music_assistant.controllers.tasks.context import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.images import cleanup_thumb_cache
-from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
-from music_assistant.helpers.throttle_retry import Throttler
+from music_assistant.helpers.lyrics import TrackLyrics, extract_lrc_lyrics, normalize_lrc_lyrics
 from music_assistant.helpers.util import try_parse_int
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.music_provider import MusicProvider
@@ -73,6 +79,7 @@ from .constants import (
     LOCALES,
     METADATA_LOOKUP_TASK_ID_PREFIX,
     METADATA_SCAN_BATCH_SIZE,
+    MISSING_METADATA_SCAN_BATCH_SIZE,
     MISSING_METADATA_SCAN_TASK_ID,
     MUSICBRAINZ_LINK_AWAY_MARGIN,
     MUSICBRAINZ_LINK_BATCH_SIZE,
@@ -176,7 +183,6 @@ class MetaDataController(
             "Music Assistant's core controller which handles all metadata for music."
         )
         self.manifest.icon = "book-information-variant"
-        self._throttler = Throttler(1, 30)
         # image-id bookkeeping, all bounded by _IMAGE_ID_LRU_MAX and sharing the
         # same key/id string objects so the combined footprint stays small:
         # - _image_id_forward: (provider, path) -> image_id memo so serializing a
@@ -374,67 +380,66 @@ class MetaDataController(
         :param force_refresh: Refresh the metadata even if it was refreshed recently.
         :return: The item, or None when the item given by its uri is no longer in the library.
         """
-        async with self._throttler:
-            # the refresh fills the household's library item from all its sources
-            with system_auth_context():
-                # an item given by its uri is read once it is its turn, as it may change meanwhile
-                async with self.cache.handle_refresh(force_refresh):
-                    if isinstance(item, str):
-                        try:
-                            retrieved_item = await self.mass.music.get_item_by_uri(item)
-                        except MediaNotFoundError:
-                            # a library item can be removed, or merged into another, while its
-                            # update waits
-                            if not item.startswith("library://"):
-                                raise
-                            self.logger.debug("%s was removed from the library, skipping", item)
-                            return None
-                        if isinstance(retrieved_item, BrowseFolder):
-                            raise TypeError("Cannot update metadata on a BrowseFolder item.")
-                        item = retrieved_item
+        # the refresh fills the household's library item from all its sources
+        with system_auth_context():
+            # an item given by its uri is read once it is its turn, as it may change meanwhile
+            async with self.cache.handle_refresh(force_refresh):
+                if isinstance(item, str):
+                    try:
+                        retrieved_item = await self.mass.music.get_item_by_uri(item)
+                    except MediaNotFoundError:
+                        # a library item can be removed, or merged into another, while its
+                        # update waits
+                        if not item.startswith("library://"):
+                            raise
+                        self.logger.debug("%s was removed from the library, skipping", item)
+                        return None
+                    if isinstance(retrieved_item, BrowseFolder):
+                        raise TypeError("Cannot update metadata on a BrowseFolder item.")
+                    item = retrieved_item
 
-                if item.provider != "library":
-                    # this shouldn't happen but just in case.
-                    raise RuntimeError("Metadata can only be updated for library items")
+            if item.provider != "library":
+                # this shouldn't happen but just in case.
+                raise RuntimeError("Metadata can only be updated for library items")
 
-                try:
-                    if item.media_type == MediaType.ARTIST:
-                        await self._update_artist_metadata(
-                            cast("Artist", item), force_refresh=force_refresh
-                        )
-                        item = await self.mass.music.artists.get_merged_library_item(
-                            cast("Artist", item)
-                        )
-                    if item.media_type == MediaType.ALBUM:
-                        await self._update_album_metadata(
-                            cast("Album", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.TRACK:
-                        await self._update_track_metadata(
-                            cast("Track", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.PLAYLIST:
-                        await self._update_playlist_metadata(
-                            cast("Playlist", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.AUDIOBOOK:
-                        await self._update_audiobook_metadata(
-                            cast("Audiobook", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.PODCAST:
-                        await self._update_podcast_metadata(
-                            cast("Podcast", item), force_refresh=force_refresh
-                        )
-                except MediaNotFoundError:
-                    # the item can be removed from the library, or merged into another, while its
-                    # update runs
-                    if await self._in_library(item):
-                        raise
-                    self.logger.debug(
-                        "%s %s was removed from the library, skipping",
-                        item.media_type.value,
-                        item.name,
+            try:
+                if item.media_type == MediaType.ARTIST:
+                    await self._update_artist_metadata(
+                        cast("Artist", item), force_refresh=force_refresh
                     )
+                    item = await self.mass.music.artists.get_merged_library_item(
+                        cast("Artist", item)
+                    )
+                if item.media_type == MediaType.ALBUM:
+                    await self._update_album_metadata(
+                        cast("Album", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.TRACK:
+                    await self._update_track_metadata(
+                        cast("Track", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.PLAYLIST:
+                    await self._update_playlist_metadata(
+                        cast("Playlist", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.AUDIOBOOK:
+                    await self._update_audiobook_metadata(
+                        cast("Audiobook", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.PODCAST:
+                    await self._update_podcast_metadata(
+                        cast("Podcast", item), force_refresh=force_refresh
+                    )
+            except MediaNotFoundError:
+                # the item can be removed from the library, or merged into another, while its
+                # update runs
+                if await self._in_library(item):
+                    raise
+                self.logger.debug(
+                    "%s %s was removed from the library, skipping",
+                    item.media_type.value,
+                    item.name,
+                )
         return item
 
     def schedule_update_metadata(self, item: MediaItemType) -> None:
@@ -472,6 +477,8 @@ class MetaDataController(
             translation_key="update_metadata",
             translation_args=[item.name],
             translation_owner=self.translation_owner,
+            # the user opened the item, so it goes ahead of other background work
+            priority=True,
             metadata={
                 "task_domain": "metadata_lookup",
                 "item_uri": uri,
@@ -524,10 +531,26 @@ class MetaDataController(
 
         Returns a tuple of (lyrics, lrc_lyrics) if found.
         """
-        lyrics, lrc_lyrics = await self._get_track_lyrics(track)
+        lyrics = await self._get_track_lyrics(track)
         # on-demand lookups are not stored in the library db, so normalize on the way out
         # promoting LRC formatted text stored in the plain lyrics tag
-        return lyrics, normalize_lrc_lyrics(lrc_lyrics or extract_lrc_lyrics(lyrics))
+        return lyrics.plain, normalize_lrc_lyrics(lyrics.lrc or extract_lrc_lyrics(lyrics.plain))
+
+    @api_command(
+        "metadata/get_track_word_lyrics",
+        required_scope=Scope.LIBRARY_READ,
+        allow_impersonation=True,
+    )
+    async def get_track_word_lyrics(self, track: Track) -> list[MediaItemLyrics] | None:
+        """
+        Get word-level lyrics for given track from metadata providers.
+
+        Returns one entry per kind of lyrics (such as the main lyrics or a translation),
+        or None if no word-level lyrics were found.
+
+        :param track: The track to get the word-level lyrics for.
+        """
+        return (await self._get_track_lyrics(track)).word
 
     async def get_diagnostics(self) -> dict[str, SerializableType] | None:
         """Return diagnostics info for this controller to include in diagnostics reports."""
@@ -546,10 +569,10 @@ class MetaDataController(
     async def _get_track_lyrics(
         self,
         track: Track,
-    ) -> tuple[str | None, str | None]:
-        """Look up (lyrics, lrc_lyrics) for the given track."""
-        has_lrc, lyrics = self._select_track_lyrics(track.metadata, (None, None))
-        if has_lrc:
+    ) -> TrackLyrics:
+        """Look up plain, line-synced and word-level lyrics for the given track."""
+        has_timed, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
+        if has_timed:
             return lyrics
 
         if track.provider == "library":
@@ -558,8 +581,8 @@ class MetaDataController(
             track = await self.mass.music.tracks.get(
                 track.item_id, "library", allow_update_metadata=False
             )
-            _, lyrics = self._select_track_lyrics(track.metadata, (None, None))
-            if lyrics[0] or lyrics[1]:
+            _, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
+            if lyrics.plain or lyrics.lrc or lyrics.word:
                 for mapping in track.provider_mappings:
                     source = self.mass.get_provider(
                         mapping.provider_instance, provider_type=MusicProvider
@@ -568,7 +591,7 @@ class MetaDataController(
                         return lyrics
             with system_auth_context():
                 await self._update_track_metadata(track, force_refresh=False)
-            _, lyrics = self._select_track_lyrics(track.metadata, (None, None))
+            _, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
             return lyrics
 
         # prefer lyrics from the track's own provider
@@ -588,8 +611,8 @@ class MetaDataController(
             full_track = await self.mass.music.tracks.get_provider_item(
                 track.item_id, track.provider
             )
-            has_lrc, lyrics = self._select_track_lyrics(full_track.metadata, lyrics)
-            if has_lrc or (not track_provider.is_streaming_provider and lyrics[0]):
+            has_timed, lyrics = self._select_track_lyrics(full_track.metadata, lyrics)
+            if has_timed or (not track_provider.is_streaming_provider and lyrics.plain):
                 return lyrics
 
         # fallback to other metadata providers
@@ -610,8 +633,8 @@ class MetaDataController(
                     exc_info=err if self.logger.isEnabledFor(10) else None,
                 )
                 continue
-            has_lrc, lyrics = self._select_track_lyrics(metadata, lyrics)
-            if has_lrc:
+            has_timed, lyrics = self._select_track_lyrics(metadata, lyrics)
+            if has_timed:
                 return lyrics
         return lyrics
 
@@ -624,7 +647,10 @@ class MetaDataController(
             task_id=MISSING_METADATA_SCAN_TASK_ID,
             name="Scan missing metadata",
             handler=self._scan_missing_metadata,
-            schedule=desired_schedule,
+            schedule=TaskSchedule.hourly(),
+            # an hourly run counts from the server start, so a random first run keeps
+            # installs that restart together (e.g. after an update) apart
+            initial_delay=random.uniform(0, 3600),  # noqa: S311 - spreads the schedule
             translation_key="scan_missing_metadata",
             translation_owner=self.translation_owner,
             # the task domain keeps its historical artist-only name along with the task id
@@ -693,19 +719,23 @@ class MetaDataController(
         return f"{METADATA_LOOKUP_TASK_ID_PREFIX}_{uuid5(NAMESPACE_URL, uri).hex}"
 
     async def _scan_missing_metadata(self) -> None:
-        """Collect the metadata of a batch of artists and albums that never had theirs collected."""
-        update_current_task_progress_text("Searching for artists and albums with missing metadata")
+        """Collect the metadata of a batch of artists and albums without images, never refreshed."""
+        update_current_task_progress_text("Searching for artists and albums without images")
         artists = await self._get_scan_batch(
             self.mass.music.artists,
             DB_TABLE_ARTISTS,
-            _missing_metadata_query(DB_TABLE_ARTISTS, description=True),
+            _missing_images_query(DB_TABLE_ARTISTS),
+            limit=MISSING_METADATA_SCAN_BATCH_SIZE,
         )
         albums = await self._get_scan_batch(
-            self.mass.music.albums, DB_TABLE_ALBUMS, _missing_metadata_query(DB_TABLE_ALBUMS)
+            self.mass.music.albums,
+            DB_TABLE_ALBUMS,
+            _missing_images_query(DB_TABLE_ALBUMS),
+            limit=MISSING_METADATA_SCAN_BATCH_SIZE,
         )
         items: list[Artist | Album] = [*artists, *albums]
         if not items:
-            update_current_task_progress_text("No artists or albums with missing metadata found")
+            update_current_task_progress_text("No artists or albums without images found")
             return
         skipped = 0
         for index, item in enumerate(items, 1):
@@ -1043,7 +1073,7 @@ class MetaDataController(
             translation_key="link_artist_to_music_services",
             translation_args=[artist.name],
             translation_owner=self.translation_owner,
-            # the user is looking at the artist, so it goes ahead of the metadata refreshes
+            # the user is looking at the artist, so it goes ahead of other background work
             priority=True,
             metadata={"task_domain": "metadata_musicbrainz_relink", "item_uri": uri},
         )
@@ -1168,29 +1198,28 @@ class MetaDataController(
     @staticmethod
     def _select_track_lyrics(
         candidate: MediaItemMetadata | None,
-        fallback: tuple[str | None, str | None],
-    ) -> tuple[bool, tuple[str | None, str | None]]:
-        """Select the first plain lyrics and report whether synchronized lyrics were found."""
+        fallback: TrackLyrics,
+    ) -> tuple[bool, TrackLyrics]:
+        """Select the first lyrics and report whether timed lyrics were found."""
         if candidate is None:
             return False, fallback
-        lyrics = fallback[0] or candidate.lyrics or None
-        lrc_lyrics = candidate.lrc_lyrics or extract_lrc_lyrics(candidate.lyrics)
-        return bool(lrc_lyrics), (lyrics, lrc_lyrics)
+        lyrics = TrackLyrics(
+            plain=fallback.plain or candidate.lyrics or None,
+            lrc=candidate.lrc_lyrics or extract_lrc_lyrics(candidate.lyrics) or fallback.lrc,
+            word=candidate.word_lyrics or fallback.word,
+        )
+        return lyrics.has_timed, lyrics
 
 
-def _missing_metadata_query(table: str, *, description: bool = False) -> str:
+def _missing_images_query(table: str) -> str:
     """
-    Return a query part selecting never-refreshed items that lack images (or a description).
+    Return a query part selecting never-refreshed items without any image.
 
     :param table: The library table to select from.
-    :param description: Whether a missing description also selects the item.
     """
     images = f"json_extract({table}.metadata,'$.images')"
-    missing = [f"({images} ISNULL OR {images} = '[]')"]
-    if description:
-        missing.append(f"json_extract({table}.metadata,'$.description') ISNULL")
     never_refreshed = f"json_extract({table}.metadata,'$.last_refresh') ISNULL"
-    return f"({' OR '.join(missing)}) AND {never_refreshed}"
+    return f"({images} ISNULL OR {images} = '[]') AND {never_refreshed}"
 
 
 def _musicbrainz_lookup_marker(table: str) -> str:

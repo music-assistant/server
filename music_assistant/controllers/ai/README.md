@@ -14,7 +14,7 @@ An engine comes from a plugin, such as the Home Assistant plugin with an AI task
 
 ## The Door to the Text Engine
 
-`AIController.query_text_engine` sends a prompt to a text engine and returns its reply. A feature with an engine setting of its own gives the engine to ask, without one the prompt goes to the default text engine. An engine can cost money per call or run on a small machine at home, and a plugin only promises "one text in, one text out". So the door adds what every caller needs:
+`AIController.query_text_engine` sends a prompt to a text engine and returns its reply. A feature with an engine setting of its own gives the engine to ask, without one the prompt goes to the default text engine. A caller can also say that the engine may or must search the web for the reply; an engine that can not search the web replies without a search. An engine can cost money per call or run on a small machine at home, and a plugin only promises "one text in, one text out". So the door adds what every caller needs:
 
 - **A deadline**, set by the caller. The call is cancelled when it passes.
 - **A ceiling** of 10 calls in any minute per engine, so a loop or a busy household can not run up a bill. The number is fixed: no engine tells its own limit up front.
@@ -53,8 +53,10 @@ The text to search for is "artist - title" for a track or an album, the form in 
 | Limit | Protects |
 | --- | --- |
 | Text of 3 to 200 characters, with a letter and without a link | The engine, from texts that describe no music |
-| One request at a time and 6 calls in any minute, per user | The other users, whose calls share the ceiling of the door |
-| Deadline of 8 seconds | The user, who waits in front of a search window |
+| 6 calls in any minute, per user | The other users, whose calls share the ceiling of the door |
+| Deadline of 30 seconds | The user, who waits in front of a search window |
 | Reply of at most 4,000 characters, names of at most 200 | The server and the app, from an engine that goes on and on |
+
+A user who no longer waits for an answer can ask something else at once: the calls of one user can run at the same time.
 
 An answer is kept in memory for up to an hour, an empty one too, so asking the same again costs no call and counts for no limit. A full cache drops its oldest answer sooner, and a failure is not kept. The key holds the prompt version, the engine, the text and the media types. The kept answers hold no user, are shared between users and are gone after a restart.

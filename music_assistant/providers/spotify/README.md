@@ -66,6 +66,16 @@ A sync in which items failed stores its marker only when the same items failed i
 before it: an item that failed once is tried again by the next sync, while one that keeps
 failing does not make every sync run in full.
 
+The saved tracks are the account's likes (`library_tracks_are_likes`). On an account of one
+person (with an owner, or in a home with a single person, not counting service users such as the
+Home Assistant system user) the library sync reports every saved track as that person's like,
+and a track that was not in the previous listing was liked in Spotify since the last sync, so
+that like replaces a like removed in Music Assistant or a dislike. With sync back on, a like on a
+track in Music Assistant saves it, and a removed like or a dislike removes it from the saved
+tracks. An account several people share holds none of their likes, so its saved tracks and their
+likes stay apart. The marker of the saved tracks carries a suffix for the likes and the account's
+owner, as they are part of what a track sync imports.
+
 ## Podcast episode lists
 
 Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a
@@ -102,12 +112,16 @@ The heavy lifting (managed binary install with 90-day build expiry, WebSocket cl
 audio prefs, wire models) is shared infrastructure owned by the Spotify Connect provider
 (`providers/spotify_connect/soloist/`) — do not duplicate it here.
 
-- **Setup**: explicit backend choice → download consent → personal API key (created
-  with a Premium account) → `soloist --pair` against a flow-private data dir, which the
-  provider adopts into `<storage>/spotify/<instance_id>/soloist-data` on the next load.
+- **Setup**: Soloist step (download consent, with the backend choice on the same step) →
+  personal API key (created with a Premium account) → `soloist --pair` against a
+  flow-private data dir, which the provider adopts into
+  `<storage>/spotify/<instance_id>/soloist-data` on the next load.
   A fresh setup preselects Soloist; existing configs without a backend value keep using
-  librespot, and a reconfigure preselects that for them. Consent and key are skipped when
-  another Soloist setup on the server has a key to take over (`find_reusable_api_key`).
+  librespot, and a reconfigure preselects that for them. For a new setup and a setup on
+  Soloist the choice is an advanced setting, so librespot is only offered openly to a setup
+  that is on it or to a system Soloist cannot run on. When another Soloist setup on the
+  server has a key to take over (`find_reusable_api_key`), the consent is prefilled and
+  the key step is skipped.
 - **The pairing has to be the same account as the sign-in**, or the library and the audio
   come from different places. The engine records the paired account as its per-user state
   directory (`settings/Users/<username>-user`, the canonical username, i.e. the signed-in
@@ -194,13 +208,24 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   all. A request that finds the engine gone (a resume after a pause, a seek the engine
   would not take, a normalization switch that changed) gets a fresh run, which seeks the
   same way before any audio is released.
+- **An episode plays from where it was asked to**: Spotify keeps a resume point for podcast
+  episodes and audiobook chapters, and the engine starts them there by itself. A run asked
+  for the start of one waits for the engine's first `playing` report, with the audio held in
+  the cushion. At the start of the item that audio is kept, so nothing is lost and no seek
+  is needed; further in, or with no report within 5 s (`_START_POSITION_TIMEOUT_S`), it is
+  dropped and the engine is sought to 0. A `buffering` report does not count: the engine can
+  report 0 while it loads and then play from further in. That also makes it look as if it took
+  a seek it dropped, so a run that had no report yet checks once more after the seek. Tracks
+  have no resume point and skip all this.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
   its slot budget out), and the real request gets the slot once the stream holding it
   is released. A start on *another player* while a run plays is refused at once with
   `ProviderStreamHeldError`, naming the player that holds Spotify: the run delivers at
-  playback pace, so nothing would free the slot within the wait budget anyway. The slot
+  playback pace, so nothing would free the slot within the wait budget anyway. With the
+  account's take-over setting on, a start for a user stops that player instead (see the
+  stream slots in `controllers/player_queues/README.md`). The slot
   frees the moment an item's audio has *fully arrived* — the buffer's fill closes the
   provider stream at EOF, which tears the run down, and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus
@@ -218,6 +243,17 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   pause from the app or Web API stalls the stream, so the run stops the queue once the
   pause has lasted 2 s. Play in Music Assistant resumes at the same position; play in
   the Spotify app does not.
+- **The account is released after the last run.** However a single-track run ends (stopped,
+  sent `deactivate` first, or done with its item), a Spotify app opened after it lists every
+  device as unavailable, until the account is used in the ordinary way again. The Web API
+  and the engine's own reports show nothing of it: only a real app that was closed and
+  opened again does. So once 5 s pass with no new run (`_ACCOUNT_RELEASE_DELAY_S`), an
+  engine without `--single-track` signs in with the same data directory, takes the account
+  over (`activate`), and lets it go (`pause`, `deactivate`), playing nothing. It does that
+  only when Spotify confirms that no device plays the account or holds it paused
+  (`GET me/player`), so it never takes the music from a phone. A new run calls it off, or
+  ends its engine first, as both need the data directory. No release follows a run that lost
+  the account to another device, as playing there clears it too.
 - **A queue asks before it takes the account from another device.** Before a run starts,
   `playing_elsewhere` asks Spotify where the account plays (`GET me/player`, within 2 s)
   and names the device when it plays right now and is not "Music Assistant Playback". The

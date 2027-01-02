@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
+from music_assistant_models.enums import IdentifierType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 from pyblu import Player as BluosPlayer
 from pyblu import Status, SyncStatus
@@ -17,19 +16,13 @@ from pyblu.errors import PlayerUnexpectedResponseError, PlayerUnreachableError
 
 from music_assistant.constants import (
     MAIN_ZONE,
-    PlaybackMethod,
     PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import (
-    Delivery,
-    PlayableFormat,
-    PlaybackQuirk,
-    PlayerProtocol,
-)
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 from music_assistant.providers.bluesound.const import (
     END_OF_TRACK_POLL_INTERVAL,
     IDLE_POLL_INTERVAL,
@@ -116,7 +109,7 @@ class BluesoundPlayer(PlayerProtocol):
         return {
             # BluOS keeps looping the audio without one
             PlaybackQuirk.REQUIRES_CONTENT_LENGTH,
-            # a track played on its own gets its exact length as a file
+            # a WAV or MP3 track played on its own gets its exact length as a file
             PlaybackQuirk.FETCHES_FILES,
             # BluOS drops the audio it holds when a body ends short of its length
             PlaybackQuirk.REQUIRES_COMPLETE_FILES,
@@ -128,27 +121,9 @@ class BluesoundPlayer(PlayerProtocol):
         return self.status.can_seek
 
     @property
-    def default_playback_method(self) -> PlaybackMethod:
-        """Return track by track, which hands the player each track with its exact length."""
-        return PlaybackMethod.TRACK_BY_TRACK
-
-    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return lossless compressed (FLAC), as not every BluOS player plays WAV."""
         return PlaybackQuality.LOSSLESS_COMPRESSED
-
-    @property
-    def playable_formats(self) -> list[PlayableFormat]:
-        """Return the codecs the player plays, with FLAC as an HLS or a plain stream."""
-        # FLAC has no exact length up front, which BluOS needs: as HLS a track declares it.
-        # BluOS hands a live HLS playlist to an ffmpeg that can not play it, so a stream
-        # without a length goes out as a plain stream
-        return [
-            replace(fmt, deliveries=(Delivery.HLS, Delivery.STREAM))
-            if fmt.codec == ContentType.FLAC
-            else fmt
-            for fmt in super().playable_formats
-        ]
 
     @property
     def synced_to(self) -> str | None:

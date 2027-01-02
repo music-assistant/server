@@ -168,6 +168,7 @@ def _flow_track(item_id: str, marker: int, delivered: Counter[str]) -> SimpleNam
         audio_format=TEST_PCM_FORMAT,
         media_type=MediaType.TRACK,
         duration=FLOW_TRACK_SECONDS,
+        allow_seek=True,
     )
     queue_item.streamdetails.buffer = audio_buffer
     return queue_item

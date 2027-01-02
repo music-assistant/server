@@ -581,6 +581,7 @@ class WiimPlayer(PlayerProtocol):
         self, service: UpnpService, state_variables: list[UpnpStateVariable[typing.Any]]
     ) -> None:
         """Handle AVTransport events from the SDK."""
+        self._restart_position_on_next_stream()
         event_data = self.device.event_data
         if transport_state := event_data.get("TransportState"):
             try:
@@ -910,6 +911,16 @@ class WiimPlayer(PlayerProtocol):
             return
         self._update_ma_state_from_sdk_cache()
 
+    def _restart_position_on_next_stream(self) -> None:
+        """Start the position over once the device went on to another stream of ours."""
+        uri = self._loaded_uri()
+        played = self._attr_current_media
+        if played is None or uri == played.uri or not is_own_stream(uri, self._own_stream_hosts):
+            return
+        # the event brings no position, so the one of the previous stream would count on
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+
     async def _sync_position(self) -> None:
         """Fetch fresh position from the device and update state."""
         try:
@@ -1114,10 +1125,12 @@ class WiimPlayer(PlayerProtocol):
                 queue = self.mass.player_queues.get(watch.queue_id)
                 if queue is None or queue.current_item is None:
                     return
-                # a seek would go to the device, which is reloading the file from its start
-                await self.mass.player_queues.play_index(
-                    watch.queue_id, queue.current_item.queue_item_id, seek_position=position
-                )
+                # a seek would go to the device, which is reloading the file from its start;
+                # restarted by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.player_queues.play_index(
+                        watch.queue_id, queue.current_item.queue_item_id, seek_position=position
+                    )
         except MusicAssistantError as err:
             self.logger.warning(
                 "Failed to resume %s after the stream restart: %s", self._attr_name, err

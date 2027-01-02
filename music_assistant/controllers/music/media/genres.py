@@ -347,7 +347,8 @@ class GenreController(MediaControllerBase[Genre]):
         :param hide_empty: Only applies when media_type is not set.
             True: only return genres that have at least one media mapping.
             False: return all genres including unmapped ones.
-            None (default): only return default genres (those with a translation_key).
+            None (default): return only default genres (those with a translation_key), or
+            mapped genres when ``use_genre_tags_as_is`` is enabled (as no defaults exist).
         :param media_type: When set, return all genres (including non-defaults) that have
             at least one mapping for this media type. Takes precedence over hide_empty.
         :param content_type: When set, restrict to genres of one taxonomy: "music" (the
@@ -403,6 +404,28 @@ class GenreController(MediaControllerBase[Genre]):
                 random_seed=random_seed,
             )
         return items
+
+    async def search(
+        self,
+        search_query: str,
+        provider_instance_id_or_domain: str,
+        limit: int = 25,
+    ) -> list[Genre]:
+        """
+        Search genres in the library or on a provider.
+
+        A library search finds the genres that have at least one media item.
+
+        :param search_query: Text to find in the names and aliases of the genres.
+        :param provider_instance_id_or_domain: Provider instance/domain, or "library".
+        :param limit: Maximum number of genres to return.
+        """
+        if provider_instance_id_or_domain != "library":
+            return await super().search(search_query, provider_instance_id_or_domain, limit)
+        search_query = search_query.replace("/", " ").replace("'", "")
+        return await self.library_items(
+            search=search_query, limit=limit, summary=False, hide_empty=True
+        )
 
     async def tracks(
         self,
@@ -1412,6 +1435,15 @@ class GenreController(MediaControllerBase[Genre]):
             "last_scan_mapped": self._last_scan_mapped,
         }
 
+    def _register_remove_command(self) -> None:
+        """Register the API command that removes a genre."""
+        # a genre is Music Assistant's own and in the library of no music source
+        self.mass.register_api_command(
+            "music/genres/remove",
+            self.remove_item_from_library,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+
     async def _replace_thumbs(self, genre: Genre, thumbs: list[MediaItemImage]) -> None:
         """Persist the genre's metadata with its thumb images replaced by the given ones."""
         genre.metadata.images = (
@@ -1453,6 +1485,9 @@ class GenreController(MediaControllerBase[Genre]):
             # restrict to a single taxonomy; composes (AND) with the media_type/hide_empty clause
             query_parts.append(f"{self.db_table}.content_type IS :filter_content_type")
             query_params["filter_content_type"] = content_type
+        if hide_empty is None and self.mass.music.use_genre_tags_as_is:
+            # genres kept as tagged have no default catalog to list
+            hide_empty = True
         if media_type is not None:
             # media_type implies non-empty: return all genres (including non-default) that
             # have at least one mapping for the requested type.
@@ -1576,7 +1611,7 @@ class GenreController(MediaControllerBase[Genre]):
     def _searchable_item_conditions(self, query_params: dict[str, Any]) -> list[str]:
         """Return the SQL conditions an item must meet to be found by a library search."""
         # genres have no provider mappings to filter on
-        return self._listing_query_parts(query_params)
+        return self._listing_query_parts(query_params, hide_empty=True)
 
     def _search_filter_clause(self, search: str, query_params: dict[str, Any]) -> str:
         """Return search filter that also matches genre aliases."""

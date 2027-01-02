@@ -14,14 +14,14 @@ import logging
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from functools import partial
 from itertools import batched
 from math import isfinite, log10
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from music_assistant_models.audio_analysis import AudioAnalysisCoverage
@@ -32,7 +32,7 @@ from music_assistant_models.errors import ProviderUnavailableError
 from music_assistant_models.media_items import PodcastEpisode, Track
 
 from music_assistant.constants import (
-    CONF_BACKGROUND_SCAN_CONCURRENCY,
+    CONF_ANALYSIS_SPEED,
     DB_TABLE_ARTISTS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
@@ -41,7 +41,9 @@ from music_assistant.constants import (
     LOUDNESS_MEASUREMENT_MIN_LUFS,
     MASS_LOGGER_NAME,
     UNKNOWN_ARTIST,
+    AnalysisSpeed,
 )
+from music_assistant.controllers.streams.analysis_workers import AnalysisWorkerPool
 from music_assistant.controllers.streams.audio_analysis_codec import (
     decode,
     decode_extra_data,
@@ -60,6 +62,9 @@ from music_assistant.controllers.streams.stream_sources import rank_provider_map
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import fold_pcm_to_stereo, pcm_container_bit_depth
 from music_assistant.helpers.datetime import local_clock_time_to_utc, utc_timestamp
+from music_assistant.helpers.ffmpeg import get_stereo_mix_offset
+from music_assistant.helpers.process import lowered_process_priority
+from music_assistant.helpers.processor_budget import ProcessorBudget
 from music_assistant.helpers.util import inference_thread_budget, is_arm
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
@@ -84,6 +89,12 @@ TRACK_EXPORT_AA_PRIORITY = (
     SONIC_ANALYSIS_DOMAIN,
 )
 BACKGROUND_SCAN_TASK_ID = "audio_analysis_background_scan"
+# The scan that starts when an analysis worker connects, for what the connected workers run.
+WORKER_SCAN_TASK_ID = "audio_analysis_worker_scan"
+# Seconds between a provider that the analysis workers start to run and the scan for them: a
+# worker opens its links again for every provider it loads. A scan that runs is waited for
+# in steps of this long.
+WORKER_SCAN_SETTLE_SECONDS = 30
 BACKGROUND_PER_TRACK_TIMEOUT_SECONDS = 300
 BACKGROUND_PER_TRACK_TIMEOUT_DURATION_MULTIPLIER = 1.5
 # Per-run wall-clock cap; in-flight tracks finish, new ones defer to the next run.
@@ -92,12 +103,23 @@ BACKGROUND_SCAN_RUN_BUDGET_SECONDS = 4 * 3600
 # treated as stuck and evicted. Generous because analysis runs one offload at a time while a
 # player streams, so a chunk may wait behind other work before it computes.
 CHUNK_HANG_GUARD_SECONDS = 120.0
-# Floor on wall-seconds between consecutive background chunk dispatches (one chunk = one
-# audio-second), capping each scanned track at ~4x realtime so a background analyse doesn't
-# consume all resources. Nice and slow is preferred for nightly background scans.
+# Slowest pace of the background scan: wall-seconds between consecutive chunk dispatches of a
+# track (one chunk = one audio-second), capping it at ~4x realtime so a background analyse
+# doesn't consume all resources.
 BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR = 0.250
-# OS nice value for analysis worker threads (Linux): keeps analysis below playback so the
-# scheduler favors the event loop and ffmpeg under contention.
+# Share of the cores the server may use on average during a background scan, by the analysis
+# speed and whether a player streams. At a combination that is not listed the scan keeps its
+# slowest pace, except that Fast takes no rests while nothing plays.
+BACKGROUND_SCAN_CORE_SHARES: Final[dict[tuple[AnalysisSpeed, bool], float]] = {
+    (AnalysisSpeed.BALANCED, False): 0.5,
+    (AnalysisSpeed.FAST, True): 0.25,
+}
+# Wall-seconds between two looks of a worker of the background scan at whether it may go on, while
+# fewer tracks are analyzed at once than the scan has workers.
+BACKGROUND_SCAN_WORKER_RECHECK_SECONDS = 1.0
+# OS nice value for analysis worker threads (Linux) and the ffmpeg processes of the background
+# scan: keeps analysis below playback so the scheduler favors the event loop and the ffmpeg of
+# a stream under contention.
 ANALYSIS_THREAD_NICE = 10
 # Cap on concurrent realtime analysis sessions (the playing track plus the preloaded next).
 # Rapid track skipping would otherwise spawn an analysis per abandoned track; the oldest is
@@ -134,6 +156,8 @@ _SKIP_PROVIDER_LOUDNESS_FILTER = (
 )
 # Item ids per audio-metadata lookup query, well below SQLite's bound-variable limit.
 _AUDIO_METADATA_BATCH_SIZE = 500
+# Analysis ids per query when only some of the stored rows are read, below the same limit.
+_ANALYSIS_ROWS_BATCH_SIZE = 500
 # Items a provider or media type estimate of the loudness needs in its sample.
 RELATED_LOUDNESS_MIN_MEASUREMENTS = 20
 # Joined analysis rows the estimate from related items reads at most (up to two per item).
@@ -148,7 +172,7 @@ RELATED_LOUDNESS_SEEDED_KEY = "related_loudness_seeded"
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_analysis")
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine
     from datetime import datetime
 
     from music_assistant_models.media_items import (
@@ -161,6 +185,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
+    from music_assistant.controllers.streams.analysis_workers import WorkerConnection
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.controllers.streams.controller import StreamsController
     from music_assistant.helpers.database import DatabaseConnection
@@ -215,6 +240,28 @@ def album_loudness_from_tracks(
     # the mean energy, weighted by duration, comes close to a measurement of the whole album,
     # where a plain mean of the values can be off by several dB
     return round(10 * log10(energy / known_seconds), 2)
+
+
+def is_same_loudness(first: float | None, second: float | None) -> bool:
+    """Return whether two loudness values in LUFS are one, at the two decimals tags hold."""
+    return first is not None and second is not None and round(first, 2) == round(second, 2)
+
+
+def stereo_mix_loudness(
+    provided: float | None, measured: float | None, channels: int
+) -> float | None:
+    """
+    Return the loudness of the stereo mix of an item in LUFS, or None when it has no value.
+
+    :param provided: The loudness from tags or the music provider, which wins over the measured
+        one and is that of the audio in its own layout.
+    :param measured: The measured loudness, which is that of the stereo mix.
+    :param channels: Channel count of the audio.
+    """
+    # a tag can hold the measurement itself, and so the loudness of the stereo mix
+    if provided is None or is_same_loudness(provided, measured):
+        return measured
+    return provided + get_stereo_mix_offset(channels)
 
 
 def _get_row_value(row: Mapping[str, Any], key: str) -> Any:
@@ -410,6 +457,24 @@ class _RadioAnalysis:
     pending: tuple[StreamMetadata, AudioAnalysisProvider, float] | None = None
 
 
+@dataclasses.dataclass
+class _BackgroundScan:
+    """A run of the background scan: what it scans for and the tracks it still has to do."""
+
+    # the providers the run scans for, by domain
+    providers: dict[str, AudioAnalysisProvider]
+    # whether the run is for the analysis workers, so that nothing is analyzed on this server
+    on_workers_only: bool
+    # monotonic time after which the run starts no track
+    deadline: float
+    # the tracks for this server, and the tracks that wait for a link of an analysis worker
+    pending: deque[dict[str, Any]] = dataclasses.field(default_factory=deque)
+    for_workers: deque[dict[str, Any]] = dataclasses.field(default_factory=deque)
+    processed: int = 0
+    # the tracks that were passed over as no analysis worker was left for them
+    left_by_workers: int = 0
+
+
 class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     """Controller that distributes PCM chunks to all registered AudioAnalysisProviders."""
 
@@ -428,9 +493,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # per queue (concurrent queues don't evict each other's still-playing analysis).
         self._session_queues: dict[str, str] = {}
         self._inference_runtime_configured = False
-        # Bounds how many analysis offloads run concurrently to half the cores; created in
-        # ensure_inference_runtime_configured once the core count is known (None until then),
-        # and honored by AudioAnalysisProvider._run_offloaded.
+        # Bounds how many analysis offloads run concurrently (see _get_analysis_step_cap);
+        # created in ensure_inference_runtime_configured once the core count is known (None
+        # until then), and honored by AudioAnalysisProvider._run_offloaded.
         self.analysis_semaphore: InstrumentedSemaphore | None = None
         # Held by an analysis offload while any player streams, capping analysis to one offload
         # at a time; honored by AudioAnalysisProvider._run_offloaded.
@@ -443,10 +508,19 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._idle_unload_task: asyncio.Task[None] | None = None
         # In-flight provider finalizes: their session is already gone, but the models are not.
         self._finalize_tasks: set[asyncio.Task[None]] = set()
+        # Processor budget of the running background scan, None while it works without one.
+        self._scan_budget: ProcessorBudget | None = None
         # Live source sessions by session key, from their start until their worker ends.
         self._live_sources: dict[str, _LiveSourceAnalysis] = {}
         # Radio sessions by station uri, from their start until their last buffer ends.
         self._radio_analyses: dict[str, _RadioAnalysis] = {}
+        # The paired analysis workers: a provider that takes the analysis audio runs a
+        # session on a free link of one instead of on this server.
+        self.worker_pool = AnalysisWorkerPool(self.mass, self._schedule_worker_scan)
+        # Held by the background scan that runs: the nightly one or the one for the workers.
+        self._scan_lock = asyncio.Lock()
+        # Whether a nightly scan waits for a scan for the workers to make room.
+        self._nightly_scan_waits = False
 
     def setup(self) -> None:
         """Register the nightly background scan task."""
@@ -454,7 +528,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self.mass.tasks.register_scheduled_task(
             task_id=BACKGROUND_SCAN_TASK_ID,
             name="Audio analysis — background scan of local files",
-            handler=self._run_background_scan,
+            handler=self._run_nightly_scan,
             schedule=TaskSchedule.daily(hour=utc_hour, minute=utc_minute),
             metadata={"task_domain": "audio_analysis"},
             allow_retry=True,
@@ -463,6 +537,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     async def close(self) -> None:
         """Drain in-flight sessions and chunk workers on shutdown."""
         try:
+            self.worker_pool.close()
             tasks = list(self._workers.values())
             self._workers.clear()
             if self._idle_unload_task is not None:
@@ -517,8 +592,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 torch.backends.nnpack.set_flags(False)  # type: ignore[no-untyped-call]
         # Cap concurrent analysis offloads to half the cores so analysis (live or background)
         # never occupies the whole box and starves playback/the host — slow and steady on any
-        # machine. Applies to every host; honored by AudioAnalysisProvider._run_offloaded.
-        concurrency_cap = max(1, self._cpu_count() // 2)
+        # machine. Applies to every host; honored by AudioAnalysisProvider._run_offloaded. A
+        # background scan at the Fast analysis speed raises it while it runs.
+        concurrency_cap = self._get_analysis_step_cap(AnalysisSpeed.BALANCED)
         self.analysis_semaphore = InstrumentedSemaphore(concurrency_cap)
         self.analysis_solo_lock = asyncio.Lock()
         # Niced pool sized to the idle cap plus headroom; the semaphore and solo lock bound
@@ -559,6 +635,16 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     def playback_active(self) -> bool:
         """Return whether a queue stream is actively serving a player right now."""
         return self.streams.output_stream_active()
+
+    async def on_provider_loaded(self, provider: AudioAnalysisProvider) -> None:
+        """
+        Handle logic when an audio analysis provider is loaded.
+
+        :param provider: The provider that finished loading.
+        """
+        if self._runs_on_worker(provider):
+            # the scan its worker asked for when it connected had no such provider to scan for
+            self._schedule_worker_scan()
 
     async def start_analysis(
         self,
@@ -969,6 +1055,20 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                         },
                     )
 
+    async def delete_supplied_loudness(self, provider_key: str) -> None:
+        """
+        Delete the loudness a music provider supplied for its items, that of their album included.
+
+        Their measured loudness and all other analysis are kept.
+
+        :param provider_key: Stored music-provider key (domain or instance_id). The instances
+            of a streaming provider share their analysis under its domain.
+        """
+        await self.database.delete(
+            AA_TABLE_ANALYSIS,
+            {"provider": provider_key, "aa_provider_domain": PROVIDER_LOUDNESS_DOMAIN},
+        )
+
     async def get_audio_analysis(
         self,
         item_id: str,
@@ -1059,9 +1159,15 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :returns: One entry per given track, in the same order; None where no analysis exists.
         """
         results: list[AudioMetadata | None] = []
-        for analyses in await self._get_tracks_analysis(tracks, TRACK_EXPORT_AA_PRIORITY):
+        for copies in await self._get_tracks_analysis(tracks, TRACK_EXPORT_AA_PRIORITY):
             metadata: AudioMetadata | None = None
-            for analysis in analyses:
+            for _, by_domain in copies:
+                analysis = AudioAnalysisData()
+                # lowest priority first, so the first-listed domain wins each field,
+                # as in _merged_from_rows
+                for domain in reversed(TRACK_EXPORT_AA_PRIORITY):
+                    if (domain_analysis := by_domain.get(domain)) is not None:
+                        analysis.update(domain_analysis)
                 if (metadata := analysis.as_audio_metadata()) is not None:
                     break
             results.append(metadata)
@@ -1069,7 +1175,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     async def get_album_loudness(self, tracks: Sequence[Track]) -> float | None:
         """
-        Return the integrated loudness of an album from the stored loudness of its tracks.
+        Return the integrated loudness of the stereo mix of an album from that of its tracks.
 
         Per track the value from tags or its provider wins over the measured one, as in
         playback. See album_loudness_from_tracks for how much of the album must be known.
@@ -1078,15 +1184,22 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :returns: The loudness of the album in LUFS, or None when too little of it is known.
         """
         track_loudness: list[tuple[float | None, float | None]] = []
-        for track, analyses in zip(
+        for track, copies in zip(
             tracks,
             await self._get_tracks_analysis(tracks, LOUDNESS_PROVIDER_PRIORITY),
             strict=True,
         ):
-            loudness = next(
-                (a.loudness_integrated for a in analyses if a.loudness_integrated is not None),
-                None,
-            )
+            loudness = None
+            for mapping, by_domain in copies:
+                provided = by_domain.get(PROVIDER_LOUDNESS_DOMAIN)
+                measured = by_domain.get(LOUDNESS_ANALYSIS_DOMAIN)
+                loudness = stereo_mix_loudness(
+                    provided.loudness_integrated if provided else None,
+                    measured.loudness_integrated if measured else None,
+                    mapping.audio_format.channels,
+                )
+                if loudness is not None:
+                    break
             track_loudness.append((loudness, track.duration))
         return album_loudness_from_tracks(track_loudness)
 
@@ -1151,6 +1264,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         Persists the values under the virtual provider_loudness AA domain; during
         playback they take precedence over the builtin loudness measurement.
+
+        The values are the loudness of the audio as the source carries it: that of a 5.1 or
+        7.1 track in its own layout, not of its stereo mix.
 
         :param item_id: Provider-native item ID.
         :param provider_instance_id_or_domain: Music provider instance ID or domain.
@@ -1442,10 +1558,56 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
         )
 
+    async def get_audio_analysis_count_and_latest_id(
+        self,
+        aa_provider_domain: str,
+        media_type: MediaType = MediaType.TRACK,
+    ) -> tuple[int, int]:
+        """
+        Return the number of stored analyses and the id of the most recently stored one.
+
+        The id is 0 when there are none. It changes with every analysis that is stored, also
+        when that replaces an older one of the same item and the number stays the same.
+
+        :param aa_provider_domain: Domain of the AA provider whose rows to look at.
+        :param media_type: The media type to filter rows by.
+        """
+        self._require_database()
+        rows = await self.database.get_rows_from_query(
+            f"SELECT COUNT(*) AS row_count, MAX(id) AS latest_id FROM {AA_TABLE_ANALYSIS} "
+            f"WHERE aa_provider_domain = :aa_provider_domain AND media_type = :media_type",
+            {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
+            limit=1,
+        )
+        return int(rows[0]["row_count"]), int(rows[0]["latest_id"] or 0)
+
+    async def iter_audio_analysis_ids(
+        self,
+        aa_provider_domain: str,
+        media_type: MediaType = MediaType.TRACK,
+    ) -> AsyncGenerator[tuple[str, str, int]]:
+        """
+        Yield (item_id, provider, id) of every stored analysis, without reading the analysis.
+
+        An analysis that replaces an older one of the same item has a new id.
+
+        :param aa_provider_domain: Domain of the AA provider whose rows to yield.
+        :param media_type: The media type to filter rows by.
+        """
+        self._require_database()
+        async for row in self.database.iter_rows_from_query(
+            f"SELECT item_id, provider, id FROM {AA_TABLE_ANALYSIS} "
+            f"WHERE aa_provider_domain = :aa_provider_domain AND media_type = :media_type",
+            {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
+        ):
+            yield row["item_id"], row["provider"], row["id"]
+
     async def iter_audio_analysis_rows(
         self,
         aa_provider_domain: str,
         media_type: MediaType = MediaType.TRACK,
+        *,
+        analysis_ids: Collection[int] | None = None,
     ) -> AsyncGenerator[Mapping[str, Any]]:
         """
         Stream audio_analysis rows for a given aa_provider_domain.
@@ -1455,6 +1617,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         :param aa_provider_domain: Domain of the AA provider whose rows to yield.
         :param media_type: The media type to filter rows by.
+        :param analysis_ids: Yield only the rows with these ids (see
+            :meth:`iter_audio_analysis_ids`). None yields them all.
         """
         self._require_database()
         # fetch the header as blob: the sqlite driver raises OperationalError on corrupt
@@ -1465,11 +1629,16 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             f"FROM {AA_TABLE_ANALYSIS} "
             f"WHERE aa_provider_domain = :aa_provider_domain AND media_type = :media_type"
         )
-        async for row in self.database.iter_rows_from_query(
-            query,
-            {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
-        ):
-            yield row
+        params = {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value}
+        if analysis_ids is None:
+            async for row in self.database.iter_rows_from_query(query, params):
+                yield row
+            return
+        for batch in batched(analysis_ids, _ANALYSIS_ROWS_BATCH_SIZE, strict=False):
+            async for row in self.database.iter_rows_from_query(
+                f"{query} AND id IN :batch", {**params, "batch": batch}
+            ):
+                yield row
 
     async def iter_merged_audio_analysis_rows(
         self,
@@ -1658,9 +1827,61 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             await self.database.delete(AA_TABLE_FAILURES, match)
         return count
 
-    async def _run_background_scan(self) -> None:
-        """Run the scan as decode-once-fan-out streaming over candidate tracks."""
-        providers = [p for p in self.providers if MediaType.TRACK in p.media_types]
+    async def _run_nightly_scan(self) -> None:
+        """Run the nightly scan, once a scan for the analysis workers that runs has made room."""
+        # the nightly scan does all that a scan for the workers does, so that one ends for it
+        self._nightly_scan_waits = True
+        try:
+            await self._scan_lock.acquire()
+        finally:
+            self._nightly_scan_waits = False
+        try:
+            await self._run_background_scan()
+        finally:
+            self._scan_lock.release()
+
+    def _schedule_worker_scan(self) -> None:
+        """Start a scan for the analysis workers once the settle time has passed."""
+        self.mass.call_later(
+            WORKER_SCAN_SETTLE_SECONDS,
+            self._start_worker_scan,
+            task_id=f"{WORKER_SCAN_TASK_ID}_settle",
+        )
+
+    def _start_worker_scan(self) -> None:
+        """Start a scan for the analysis workers, or try again later while a scan runs."""
+        if self._scan_lock.locked():
+            self._schedule_worker_scan()
+            return
+        self.mass.tasks.run_background_task(
+            name="Audio analysis — scan of local files on an analysis worker",
+            handler=self._run_worker_scan,
+            task_id=WORKER_SCAN_TASK_ID,
+            metadata={"task_domain": "audio_analysis"},
+        )
+
+    async def _run_worker_scan(self) -> None:
+        """Run a scan for the analysis workers, unless a scan started while this one was queued."""
+        if self._scan_lock.locked():
+            return
+        async with self._scan_lock:
+            await self._run_background_scan(on_workers_only=True)
+
+    async def _run_background_scan(self, on_workers_only: bool = False) -> None:
+        """
+        Run the scan as decode-once-fan-out streaming over candidate tracks.
+
+        :param on_workers_only: Scan only for the providers a connected analysis worker runs,
+            and analyze nothing on this server.
+        """
+        # a provider that a connected worker runs goes to that worker. Without such a worker
+        # this server analyses for it, unless it cannot or the scan is for the workers.
+        providers = [
+            p
+            for p in self.providers
+            if MediaType.TRACK in p.media_types
+            and (self._runs_on_worker(p) or (p.analyses_locally and not on_workers_only))
+        ]
         if not providers:
             return
 
@@ -1670,7 +1891,11 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return
 
         scan_started = time.monotonic()
-        run_deadline = scan_started + BACKGROUND_SCAN_RUN_BUDGET_SECONDS
+        scan = _BackgroundScan(
+            providers={p.domain: p for p in providers},
+            on_workers_only=on_workers_only,
+            deadline=scan_started + BACKGROUND_SCAN_RUN_BUDGET_SECONDS,
+        )
         self.logger.info(
             "Background analysis (streaming): %d track(s) pending across %d provider(s); "
             "run budget %.1fh",
@@ -1679,90 +1904,232 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             BACKGROUND_SCAN_RUN_BUDGET_SECONDS / 3600,
         )
 
-        concurrency = self._get_scan_concurrency()
-        provider_by_domain = {p.domain: p for p in providers}
-        pending = iter(candidates)
+        if on_workers := {p.domain for p in providers if self._runs_on_worker(p)}:
+            for candidate in candidates:
+                waits = not on_workers.isdisjoint(candidate["missing_domains"])
+                (scan.for_workers if waits else scan.pending).append(candidate)
+                await asyncio.sleep(0)
+        else:
+            scan.pending.extend(candidates)
 
-        processed = 0
+        speed = self._get_analysis_speed()
+        self._apply_analysis_step_cap(speed)
+        try:
+            # a lane ends when it has no track left, and the other can hand it one after that:
+            # a track goes to a worker that connects, and back to the server when it leaves
+            while (scan.pending or scan.for_workers) and self._scan_goes_on(scan):
+                lanes: list[Coroutine[Any, Any, None]] = []
+                if scan.pending:
+                    track_count = self._get_scan_track_count(speed, playing=False)
+                    lanes += [self._scan_on_server(scan, index) for index in range(track_count)]
+                if scan.for_workers:
+                    lanes.append(self._scan_on_workers(scan))
+                await asyncio.gather(*lanes)
+        finally:
+            self._apply_analysis_step_cap(AnalysisSpeed.BALANCED)
 
-        async def _run_one(candidate: dict[str, Any]) -> None:
-            nonlocal processed
-            item_id = candidate["item_id"]
-            provider_instance = candidate["provider_instance"]
-            missing = candidate["missing_domains"]
-
-            music_prov = self.mass.get_provider(provider_instance, provider_type=MusicProvider)
-            if music_prov is None or not music_prov.available:
-                self.logger.debug(
-                    "Skipping %s: music provider %s unavailable", item_id, provider_instance
-                )
-                return
-
-            try:
-                streamdetails = await music_prov.get_stream_details(item_id, MediaType.TRACK)
-            except Exception as err:  # noqa: BLE001 - see the comment below
-                # Provider method with an open-ended failure surface; any failure
-                # just skips this scan candidate.
-                self.logger.debug("Skipping %s: stream details failed: %s", item_id, err)
-                return
-
-            if streamdetails.stream_type != StreamType.LOCAL_FILE:
-                return
-            if not isinstance(streamdetails.path, str) or not streamdetails.path:
-                return
-
-            providers_for_track = [
-                p
-                for p in (provider_by_domain.get(d) for d in missing)
-                if p is not None and p.available
-            ]
-            if not providers_for_track:
-                return
-
-            await self._run_background_streaming_for_track(
-                streamdetails,
-                providers_for_track,
-            )
-            processed += 1
-
-        async def _worker() -> None:
-            while time.monotonic() < run_deadline:
-                candidate = next(pending, None)
-                if candidate is None:
-                    return
-                await _run_one(candidate)
-
-        await asyncio.gather(*(_worker() for _ in range(concurrency)))
-
-        # Whatever the workers never pulled is what the run budget cut short.
-        deferred = sum(1 for _ in pending)
+        # Whatever was never pulled is left for the next run: the run budget cut it short, a
+        # nightly scan took over or the analysis workers left.
+        deferred = len(scan.pending) + len(scan.for_workers) + scan.left_by_workers
 
         elapsed = time.monotonic() - scan_started
         if deferred:
             self.logger.info(
-                "Background analysis: run-budget reached "
+                "Background analysis: ended early "
                 "(%d processed, %d deferred to next run, %.1fs elapsed)",
-                processed,
+                scan.processed,
                 deferred,
                 elapsed,
             )
         else:
             self.logger.info(
                 "Background analysis: complete (%d candidates processed in %.1fs)",
-                processed,
+                scan.processed,
                 elapsed,
             )
+
+    def _scan_goes_on(self, scan: _BackgroundScan) -> bool:
+        """Return whether a background scan may start another track."""
+        # only a scan for the workers runs while a nightly scan waits
+        return time.monotonic() < scan.deadline and not self._nightly_scan_waits
+
+    async def _scan_on_server(self, scan: _BackgroundScan, index: int) -> None:
+        """
+        Run the tracks of a background scan for this server, one after the other.
+
+        :param scan: The run of the scan.
+        :param index: The number of this worker among those of the scan, from 0.
+        """
+        while scan.pending and time.monotonic() < scan.deadline:
+            # the workers beyond the number of tracks that fits now wait between two tracks
+            if index >= self._get_scan_track_count(
+                self._get_analysis_speed(), playing=self.playback_active()
+            ):
+                await asyncio.sleep(BACKGROUND_SCAN_WORKER_RECHECK_SECONDS)
+            else:
+                await self._scan_track(scan, scan.pending.popleft())
+                # a skipped candidate returns without suspending
+                await asyncio.sleep(0)
+
+    async def _scan_on_workers(self, scan: _BackgroundScan) -> None:
+        """
+        Run the tracks of a background scan for the analysis workers, one on every free link.
+
+        :param scan: The run of the scan.
+        """
+        async with asyncio.TaskGroup() as tracks:
+            while scan.for_workers and self._scan_goes_on(scan):
+                candidate = scan.for_workers.popleft()
+                providers, on_worker = self._get_scan_offer(scan, candidate)
+                if not on_worker:
+                    # no worker is left for this track: the server does what it can of it
+                    if providers:
+                        scan.pending.append(candidate)
+                    else:
+                        scan.left_by_workers += 1
+                elif (streamdetails := await self._get_scan_stream_details(candidate)) is not None:
+                    # the wait for a free link is what paces this loop
+                    link = await self.worker_pool.reserve(streamdetails.uri, on_worker)
+                    if link is not None and self._scan_goes_on(scan):
+                        tracks.create_task(
+                            self._scan_track_on_link(scan, streamdetails, providers, link)
+                        )
+                    else:
+                        # the workers left during the wait, or the scan ended in it
+                        scan.for_workers.appendleft(candidate)
+                        if link is not None:
+                            self.worker_pool.release(link)
+                # a candidate that is passed over returns without suspending
+                await asyncio.sleep(0)
+
+    async def _scan_track(self, scan: _BackgroundScan, candidate: dict[str, Any]) -> None:
+        """
+        Run a candidate track of a background scan on this server.
+
+        :param scan: The run of the scan.
+        :param candidate: The track, as _find_candidates_missing_analysis returns it.
+        """
+        providers_for_track, on_worker = self._get_scan_offer(scan, candidate)
+        if on_worker:
+            # a worker that runs it connected after the scan started
+            scan.for_workers.append(candidate)
+            return
+        if not providers_for_track:
+            return
+        if (streamdetails := await self._get_scan_stream_details(candidate)) is None:
+            return
+
+        await self._run_background_streaming_for_track(
+            streamdetails,
+            providers_for_track,
+        )
+        scan.processed += 1
+
+    async def _scan_track_on_link(
+        self,
+        scan: _BackgroundScan,
+        streamdetails: StreamDetails,
+        providers: list[AudioAnalysisProvider],
+        link: WorkerConnection,
+    ) -> None:
+        """
+        Run a track of a background scan for which a link of an analysis worker is reserved.
+
+        :param scan: The run of the scan.
+        :param streamdetails: Stream details of the track.
+        :param providers: The providers to offer the track to.
+        :param link: The reserved link.
+        """
+        try:
+            await self._run_background_streaming_for_track(
+                streamdetails,
+                providers,
+                # a scan for the workers analyzes nothing here, whichever worker is left
+                on_worker=[
+                    p.domain for p in providers if scan.on_workers_only or self._runs_on_worker(p)
+                ],
+                task_id=WORKER_SCAN_TASK_ID if scan.on_workers_only else BACKGROUND_SCAN_TASK_ID,
+            )
+            scan.processed += 1
+        finally:
+            # a link that no provider joined is free for the next track
+            self.worker_pool.release(link)
+
+    def _get_scan_offer(
+        self, scan: _BackgroundScan, candidate: dict[str, Any]
+    ) -> tuple[list[AudioAnalysisProvider], dict[str, int]]:
+        """
+        Return the providers a background scan offers a candidate track to right now.
+
+        :param scan: The run of the scan.
+        :param candidate: The track, as _find_candidates_missing_analysis returns it.
+        :returns: The providers, and the analysis_version per domain of those among them
+            that go to an analysis worker.
+        """
+        providers: list[AudioAnalysisProvider] = []
+        on_worker: dict[str, int] = {}
+        for domain in candidate["missing_domains"]:
+            provider = scan.providers.get(domain)
+            if provider is None or not provider.available:
+                continue
+            if self._runs_on_worker(provider):
+                on_worker[domain] = provider.analysis_version
+            elif not provider.analyses_locally or scan.on_workers_only:
+                continue
+            providers.append(provider)
+        return providers, on_worker
+
+    def _runs_on_worker(self, provider: AudioAnalysisProvider) -> bool:
+        """Return whether a connected analysis worker runs a provider as this server does."""
+        return provider.takes_analysis_audio and self.worker_pool.runs(
+            provider.domain, provider.analysis_version
+        )
+
+    async def _get_scan_stream_details(self, candidate: dict[str, Any]) -> StreamDetails | None:
+        """
+        Return the stream details of a candidate track, None when it is no local file to scan.
+
+        :param candidate: The track, as _find_candidates_missing_analysis returns it.
+        """
+        item_id = candidate["item_id"]
+        provider_instance = candidate["provider_instance"]
+
+        music_prov = self.mass.get_provider(provider_instance, provider_type=MusicProvider)
+        if music_prov is None or not music_prov.available:
+            self.logger.debug(
+                "Skipping %s: music provider %s unavailable", item_id, provider_instance
+            )
+            return None
+
+        try:
+            streamdetails = await music_prov.get_stream_details(item_id, MediaType.TRACK)
+        except Exception as err:  # noqa: BLE001 - see the comment below
+            # Provider method with an open-ended failure surface; any failure
+            # just skips this scan candidate.
+            self.logger.debug("Skipping %s: stream details failed: %s", item_id, err)
+            return None
+
+        if streamdetails.stream_type != StreamType.LOCAL_FILE:
+            return None
+        if not isinstance(streamdetails.path, str) or not streamdetails.path:
+            return None
+        return streamdetails
 
     async def _run_background_streaming_for_track(
         self,
         streamdetails: StreamDetails,
         providers: list[AudioAnalysisProvider],
+        on_worker: Collection[str] = (),
+        task_id: str = BACKGROUND_SCAN_TASK_ID,
     ) -> None:
         """
         Run a single track through the streaming pipeline using ffmpeg as the source.
 
         :param streamdetails: Stream details for the track being analyzed.
         :param providers: Audio analysis providers to dispatch chunks to.
+        :param on_worker: Domains of the providers that decline the track when no analysis
+            worker takes it.
+        :param task_id: The task of the scan, which a failure of the track is recorded on.
         """
         session_key = streamdetails.uri
         if session_key in self._active_sessions:
@@ -1779,7 +2146,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         try:
             await asyncio.wait_for(
-                self._run_background_streaming_inner(session_key, streamdetails, providers),
+                self._run_background_streaming_inner(
+                    session_key, streamdetails, providers, on_worker=on_worker
+                ),
                 timeout=timeout_seconds,
             )
         except asyncio.CancelledError:
@@ -1796,14 +2165,14 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             )
             self._cancel_providers(session_key)
             self.mass.tasks.add_task_failure(
-                BACKGROUND_SCAN_TASK_ID,
+                task_id,
                 f"Timed out after {timeout_seconds}s: {session_key}",
             )
         except Exception as err:  # noqa: BLE001 - the background scan must go on with the next item
             self.logger.warning("Background analysis failed for %s: %s", session_key, err)
             self._cancel_providers(session_key)
             self.mass.tasks.add_task_failure(
-                BACKGROUND_SCAN_TASK_ID,
+                task_id,
                 f"Failed: {session_key}: {err}",
             )
 
@@ -1812,6 +2181,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         session_key: str,
         streamdetails: StreamDetails,
         providers: list[AudioAnalysisProvider],
+        on_worker: Collection[str] = (),
     ) -> None:
         """
         Inner body of _run_background_streaming_for_track, wrapped by wait_for.
@@ -1819,6 +2189,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param session_key: Active-session key for this track.
         :param streamdetails: Stream details for the track being analyzed.
         :param providers: Audio analysis providers to dispatch chunks to.
+        :param on_worker: Domains of the providers that decline the track when no analysis
+            worker takes it.
         """
         if not isinstance(streamdetails.path, str) or not streamdetails.path:
             return
@@ -1833,32 +2205,60 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             channels=min(streamdetails.audio_format.channels, 2),
         )
 
-        accepted = await self._start_analysis_on_providers(
-            session_key, streamdetails, pcm_format, providers
-        )
+        with lowered_process_priority(ANALYSIS_THREAD_NICE):
+            accepted = await self._start_analysis_on_providers(
+                session_key, streamdetails, pcm_format, providers, on_worker=on_worker
+            )
         if not accepted:
             self.logger.debug("No providers accepted background analysis for %s", session_key)
             return
         self._active_sessions[session_key] = accepted
 
         audio_source = self.mass.streams.audio.get_media_stream(streamdetails, pcm_format)
-        next_allowed = time.monotonic()
-        # aclosing guarantees the source (and any provider stream slot it holds)
-        # is released promptly when the loop breaks out early
-        async with contextlib.aclosing(audio_source):
-            async for chunk in audio_source:
-                if session_key not in self._active_sessions:
-                    # all providers evicted — bail early
-                    break
-                now = time.monotonic()
-                if now < next_allowed:
-                    await asyncio.sleep(next_allowed - now)
-                await self._distribute_chunk(
-                    session_key, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
-                )
-                next_allowed = time.monotonic() + BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR
+        last_dispatch: float | None = None
+        # the first read starts the decoder. Finalizing is left out, as the updates it sends
+        # can start work for playback.
+        with lowered_process_priority(ANALYSIS_THREAD_NICE):
+            # aclosing guarantees the source (and any provider stream slot it holds)
+            # is released promptly when the loop breaks out early
+            async with contextlib.aclosing(audio_source):
+                async for chunk in audio_source:
+                    if session_key not in self._active_sessions:
+                        # all providers evicted — bail early
+                        break
+                    if last_dispatch is not None:
+                        await self._pace_background_scan(last_dispatch)
+                    await self._distribute_chunk(
+                        session_key, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
+                    )
+                    last_dispatch = time.monotonic()
         if session_key in self._active_sessions:
             self._finalize_providers(session_key)
+
+    async def _pace_background_scan(self, last_dispatch: float) -> None:
+        """
+        Rest before the next second of a scanned track, as the analysis speed asks.
+
+        :param last_dispatch: Monotonic time at which the previous second was analyzed.
+        """
+        speed, playing = self._get_analysis_speed(), self.playback_active()
+        if speed == AnalysisSpeed.FAST and not playing:
+            self._scan_budget = None
+            return
+        rest = last_dispatch + BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR - time.monotonic()
+        core_share = BACKGROUND_SCAN_CORE_SHARES.get((speed, playing))
+        if core_share is None:
+            self._scan_budget = None
+        else:
+            cores = self._cpu_count() * core_share
+            if self._scan_budget is None or self._scan_budget.cores != cores:
+                # a budget starts from zero, so the time before it is not made up for
+                self._scan_budget = ProcessorBudget(cores)
+            # other work of the server can use up the budget for a long time: the scan then
+            # goes on at its slowest pace, which its per-track timeout allows for
+            rest = min(rest, await self._scan_budget.get_rest_seconds())
+        if rest > 0:
+            await asyncio.sleep(rest)
 
     def _available_filesystem_domains(self) -> tuple[str, ...]:
         """Return configured filesystem provider domains that are currently available."""
@@ -2059,6 +2459,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         audio_format: AudioFormat,
         providers: list[AudioAnalysisProvider],
         source: AudioSource | None = None,
+        on_worker: Collection[str] = (),
     ) -> set[str]:
         """
         Call start_analysis on each provider, returning IDs of those that accepted.
@@ -2069,28 +2470,38 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             its stereo mix when it has more than two channels (see `_stereo_mix`).
         :param providers: The providers to offer the session to.
         :param source: The live source the audio comes from, if any.
+        :param on_worker: Domains of the providers that decline the session when no analysis
+            worker takes it.
         """
         self._mark_analysis_activity()
         if audio_format.channels > 2:
             # emptied, the format string is made again for two channels
             audio_format = dataclasses.replace(audio_format, channels=2, output_format_str="")
         provider_ids: set[str] = set()
-        for provider in providers:
-            if not self._is_offered(provider, streamdetails, source):
-                continue
-            try:
-                if await provider.start_analysis(
-                    session_id=session_key,
-                    streamdetails=streamdetails,
-                    audio_format=audio_format,
-                ):
-                    provider_ids.add(provider.instance_id)
-            except Exception as err:  # noqa: BLE001 - see the comment below
-                # provider.start_analysis is provider-implemented; skip the one that
-                # fails to start and keep the rest of the session going.
-                self.logger.warning(
-                    "Failed to start analysis on provider %s: %s", provider.name, err
-                )
+        try:
+            for provider in providers:
+                if not self._is_offered(provider, streamdetails, source):
+                    continue
+                try:
+                    if await provider.start_analysis(
+                        session_id=session_key,
+                        streamdetails=streamdetails,
+                        audio_format=audio_format,
+                        on_worker_only=provider.domain in on_worker,
+                    ):
+                        provider_ids.add(provider.instance_id)
+                except Exception as err:  # noqa: BLE001 - see the comment below
+                    # provider.start_analysis is provider-implemented; skip the one that
+                    # fails to start and keep the rest of the session going.
+                    self.logger.warning(
+                        "Failed to start analysis on provider %s: %s", provider.name, err
+                    )
+        except asyncio.CancelledError:
+            # the session is not tracked yet, so nothing else ends it on those that accepted
+            for provider in providers:
+                if provider.instance_id in provider_ids:
+                    self.mass.create_task(provider.cancel(session_key))
+            raise
         return provider_ids
 
     @staticmethod
@@ -2283,7 +2694,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         failure: tuple[str, datetime | None] | None = None
         try:
             await asyncio.wait_for(
-                provider.process_pcm_chunk(session_key, pcm_data),
+                provider.feed_pcm_chunk(session_key, pcm_data),
                 timeout=max_interval,
             )
             return
@@ -2659,44 +3070,43 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         live.reported = live.reported_by = None
 
     async def _get_tracks_analysis(
-        self, tracks: Sequence[Track], priority: tuple[str, ...]
-    ) -> list[list[AudioAnalysisData]]:
-        """Return the stored scalar analysis of each track's copies, in playback order."""
-        results: list[list[AudioAnalysisData]] = [[] for _ in tracks]
+        self, tracks: Sequence[Track], aa_domains: tuple[str, ...]
+    ) -> list[list[tuple[ProviderMapping, dict[str, AudioAnalysisData]]]]:
+        """Return the stored scalar analysis by AA domain of each track's copies, in play order."""
+        results: list[list[tuple[ProviderMapping, dict[str, AudioAnalysisData]]]] = [
+            [] for _ in tracks
+        ]
         if not self._database_ready or not tracks:
             return results
         available_aa_domains = self._available_aa_domains()
-        wanted_domains = [d for d in priority if d in available_aa_domains]
+        wanted_domains = [d for d in aa_domains if d in available_aa_domains]
         if not wanted_domains:
             return results
 
         prov_keys: dict[str, str | None] = {}
-        ranked_keys: list[list[tuple[str, str]]] = []
+        ranked_keys: list[list[tuple[ProviderMapping, tuple[str, str]]]] = []
         item_ids_by_prov_key: dict[str, set[str]] = defaultdict(set)
         for track in tracks:
-            track_keys: list[tuple[str, str]] = []
+            track_keys: list[tuple[ProviderMapping, tuple[str, str]]] = []
             for mapping in rank_provider_mappings(track.provider_mappings):
                 instance = mapping.provider_instance
                 if instance not in prov_keys:
                     prov_keys[instance] = self._analysis_provider_key(instance)
                 if (prov_key := prov_keys[instance]) is None:
                     continue
-                track_keys.append((prov_key, mapping.item_id))
+                track_keys.append((mapping, (prov_key, mapping.item_id)))
                 item_ids_by_prov_key[prov_key].add(mapping.item_id)
             ranked_keys.append(track_keys)
 
         domain_params = {f"domain{i}": domain for i, domain in enumerate(wanted_domains)}
         domain_placeholders = ",".join(f":{name}" for name in domain_params)
-        # rows arrive lowest priority first, so folding them in order lets the
-        # first-listed domain win each field, as in _merged_from_rows
-        priority_order = " ".join(f"WHEN :{name} THEN {i}" for i, name in enumerate(domain_params))
-        analysis_by_key: dict[tuple[str, str], AudioAnalysisData] = defaultdict(AudioAnalysisData)
+        analysis_by_key: dict[tuple[str, str], dict[str, AudioAnalysisData]] = defaultdict(dict)
         for prov_key, item_ids in item_ids_by_prov_key.items():
             for chunk in batched(item_ids, _AUDIO_METADATA_BATCH_SIZE, strict=False):
                 params: dict[str, Any] = {f"id{i}": item_id for i, item_id in enumerate(chunk)}
                 id_placeholders = ",".join(f":id{i}" for i in range(len(chunk)))
                 rows = await self.database.get_rows_from_query(
-                    "SELECT item_id, json_extract(header, '$.bpm') AS bpm, "
+                    "SELECT item_id, aa_provider_domain, json_extract(header, '$.bpm') AS bpm, "
                     "json_extract(header, '$.key') AS key, json_extract(header, '$.mode') AS mode, "
                     "json_extract(header, '$.brightness') AS brightness, "
                     "json_extract(header, '$.arousal') AS arousal, "
@@ -2704,8 +3114,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     f"FROM {AA_TABLE_ANALYSIS} "
                     "WHERE provider = :provider AND media_type = :media_type "
                     f"AND aa_provider_domain IN ({domain_placeholders}) "
-                    f"AND item_id IN ({id_placeholders}) AND json_valid(header) "
-                    f"ORDER BY CASE aa_provider_domain {priority_order} END DESC",
+                    f"AND item_id IN ({id_placeholders}) AND json_valid(header)",
                     {
                         **params,
                         **domain_params,
@@ -2715,19 +3124,22 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     limit=0,
                 )
                 for row in rows:
-                    analysis_by_key[(prov_key, row["item_id"])].update(
-                        AudioAnalysisData(
-                            bpm=_float_or_none(row["bpm"]),
-                            key=row["key"],
-                            mode=row["mode"],
-                            brightness=_float_or_none(row["brightness"]),
-                            arousal=_float_or_none(row["arousal"]),
-                            loudness_integrated=_float_or_none(row["loudness_integrated"]),
-                        )
+                    by_domain = analysis_by_key[(prov_key, row["item_id"])]
+                    by_domain[row["aa_provider_domain"]] = AudioAnalysisData(
+                        bpm=_float_or_none(row["bpm"]),
+                        key=row["key"],
+                        mode=row["mode"],
+                        brightness=_float_or_none(row["brightness"]),
+                        arousal=_float_or_none(row["arousal"]),
+                        loudness_integrated=_float_or_none(row["loudness_integrated"]),
                     )
 
         for index, track_keys in enumerate(ranked_keys):
-            results[index] = [analysis_by_key[key] for key in track_keys if key in analysis_by_key]
+            results[index] = [
+                (mapping, analysis_by_key[key])
+                for mapping, key in track_keys
+                if key in analysis_by_key
+            ]
         return results
 
     def _stream_item_key(self, streamdetails: StreamDetails) -> tuple[MediaType, str, str] | None:
@@ -2841,20 +3253,54 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # Shared with the native BLAS cap applied at process start, so torch and BLAS agree.
         return inference_thread_budget()
 
-    def _get_scan_concurrency(self) -> int:
-        """Read background scan concurrency from config, clamped to [1, 16]."""
+    def _get_scan_track_count(self, speed: AnalysisSpeed, playing: bool) -> int:
+        """
+        Return how many tracks the background scan analyzes at once.
+
+        :param speed: The analysis speed of the scan.
+        :param playing: Whether a player streams.
+        """
+        if speed == AnalysisSpeed.FAST and not playing:
+            return max(DEFAULT_BACKGROUND_SCAN_CONCURRENCY, self._get_steps_to_fill_cores())
+        return DEFAULT_BACKGROUND_SCAN_CONCURRENCY
+
+    def _get_analysis_step_cap(self, speed: AnalysisSpeed) -> int:
+        """
+        Return how many analysis offloads may run at once while no player streams.
+
+        :param speed: The analysis speed of the background scan.
+        """
+        half_the_cores = max(1, self._cpu_count() // 2)
+        if speed == AnalysisSpeed.FAST:
+            return max(half_the_cores, self._get_steps_to_fill_cores())
+        return half_the_cores
+
+    def _get_steps_to_fill_cores(self) -> int:
+        """Return how many analysis offloads, each on its own thread budget, use all cores."""
+        return self._cpu_count() // self._aa_thread_budget()
+
+    def _apply_analysis_step_cap(self, speed: AnalysisSpeed) -> None:
+        """
+        Set how many analysis offloads may run at once to what an analysis speed allows.
+
+        :param speed: The analysis speed of the background scan.
+        """
+        semaphore = self.analysis_semaphore
+        step_cap = self._get_analysis_step_cap(speed)
+        if semaphore is not None and semaphore.capacity != step_cap:
+            # an offload that is running or waiting stays with the semaphore it started on
+            self.analysis_semaphore = InstrumentedSemaphore(step_cap)
+
+    def _get_analysis_speed(self) -> AnalysisSpeed:
+        """Return the analysis speed from the config, the default for an unknown value."""
         try:
-            value = int(
+            return AnalysisSpeed(
                 self.mass.config.get_raw_core_config_value(
-                    "streams",
-                    CONF_BACKGROUND_SCAN_CONCURRENCY,
-                    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
+                    "streams", CONF_ANALYSIS_SPEED, AnalysisSpeed.BALANCED
                 )
-                or DEFAULT_BACKGROUND_SCAN_CONCURRENCY
             )
-        except ValueError, TypeError:
-            value = DEFAULT_BACKGROUND_SCAN_CONCURRENCY
-        return max(1, min(value, 16))
+        except ValueError:
+            return AnalysisSpeed.BALANCED
 
     def _analysis_provider_key(self, provider_instance_id_or_domain: str) -> str | None:
         """Return the provider key analysis rows are stored under, or None when not loaded."""

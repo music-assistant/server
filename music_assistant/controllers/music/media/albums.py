@@ -93,7 +93,13 @@ from music_assistant.providers.musicbrainz.provider import (
     release_matches_album,
 )
 
-from .album_tracks import AlbumListing, album_listing, album_track_backfills, mapped_album_listing
+from .album_tracks import (
+    AlbumListing,
+    album_listing,
+    album_track_backfills,
+    mapped_album_listing,
+    version_listing,
+)
 from .base import (
     EXTERNAL_ID_LOOKUP_ERRORS,
     MAX_EXTERNAL_ID_MATCH_LOOKUPS,
@@ -445,10 +451,26 @@ class AlbumsController(MediaControllerBase[Album]):
         query_parts = self._library_filter_parts(query_params, album_types)
         return await self._library_count(favorite_only, query_parts, query_params)
 
+    async def get_sources_of_items_removed_with(self, item: Album) -> list[set[str]]:
+        """
+        Return which music sources hold the library tracks that are removed along with an album.
+
+        :param item: The library album that would be removed, together with its tracks.
+        """
+        # must select exactly what remove_item_from_library removes
+        return await self._get_sources_by_library_item(
+            {
+                MediaType.TRACK: (
+                    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id = :album_id"
+                )
+            },
+            {"album_id": int(item.item_id)},
+        )
+
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete item from the library(database)."""
         db_id = int(item_id)  # ensure integer
-        # recursively also remove album tracks
+        # recursively also remove album tracks (get_sources_of_items_removed_with must match this)
         for db_track in await self.get_library_album_tracks(db_id):
             if not recursive:
                 raise MusicAssistantError("Album still has tracks linked")
@@ -573,6 +595,7 @@ class AlbumsController(MediaControllerBase[Album]):
         in_library_only: bool = False,
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
+        version: tuple[str, str] | None = None,
     ) -> AlbumListing:
         """
         Return the tracks to play for an album, and the entry each of its sources lists for them.
@@ -586,18 +609,27 @@ class AlbumsController(MediaControllerBase[Album]):
         :param in_library_only: Only list the tracks that are in the library.
         :param sort_field: Sort field, the disc and track order (TRACK_NUMBER) when omitted.
         :param sort_direction: Sort direction, the field's default when omitted.
+        :param version: The (provider instance, album id) of the one version of a library album
+            to list. Its library tracks stay listed, also the ones that version does not have;
+            no source lists anything when the album has no such version that can be reached.
         :raises InvalidDataError: When the sort field is not offered for album tracks.
         """
         # an unsupported sort is rejected before the album is assembled
         sort_field, sort_direction = resolve_listing_sort(
             ListingType.ALBUM_TRACKS, sort_field, sort_direction
         )
-        if not in_library_only and (
+        if (version is not None or not in_library_only) and (
             library_album := await self.get_library_item_by_prov_id(
                 item_id, provider_instance_id_or_domain
             )
         ):
-            assembled, _ = await self._assemble(library_album, self._ensure_provider_filter(None))
+            allowed_providers = self._ensure_provider_filter(None)
+            if version is None:
+                assembled, _ = await self._assemble(library_album, allowed_providers)
+            else:
+                assembled = await self._assemble_version(
+                    library_album, version, allowed_providers, in_library_only
+                )
             return replace(
                 assembled,
                 tracks=apply_listing(
@@ -1231,6 +1263,68 @@ class AlbumsController(MediaControllerBase[Album]):
             # nothing could be played at all, so surface the reason instead of an empty list
             raise lookup_error
         return assembled, lookup_error is None and not unanswered
+
+    async def _assemble_version(
+        self,
+        library_album: Album,
+        version: tuple[str, str],
+        allowed_providers: list[str] | None,
+        in_library_only: bool,
+    ) -> AlbumListing:
+        """Assemble a library album from its library tracks and the listing of one version of it."""
+        db_items = await self.get_library_album_tracks(
+            library_album.item_id, provider_filter=allowed_providers
+        )
+        mapping = self._version_mapping(library_album, version)
+        # of a streaming service, another account the user may see lists the same album
+        if mapping is None or not (
+            provider := self.mass.music.get_visible_provider(mapping.provider_instance)
+        ):
+            return AlbumListing(db_items, {})
+        provider_tracks = await self._get_provider_album_tracks(
+            mapping.item_id, provider.instance_id
+        )
+        if cast("MusicProvider", provider).is_streaming_provider:
+            await self._link_provider_tracks(db_items, provider.domain, provider_tracks)
+        listing = version_listing(db_items, provider.instance_id, provider_tracks)
+        # a reference to the album, which carries no user's favorite state
+        album_mapping = ItemMapping.from_item(library_album)
+        for track in provider_tracks:
+            if track.provider != "library":
+                track.album = album_mapping
+        if in_library_only:
+            return replace(listing, tracks=db_items)
+        return listing
+
+    def _version_mapping(
+        self, library_album: Album, version: tuple[str, str]
+    ) -> ProviderMapping | None:
+        """Return the available mapping of a library album that is the given version of it."""
+        instance_id, item_id = version
+        provider = self.mass.get_provider(instance_id, provider_type=MusicProvider)
+        mappings = [
+            mapping
+            for mapping in library_album.provider_mappings
+            if mapping.available
+            and mapping.item_id == item_id
+            and (
+                mapping.provider_instance == instance_id
+                # the accounts of a streaming service share their item ids
+                or (
+                    provider is not None
+                    and provider.is_streaming_provider
+                    and mapping.provider_domain == provider.domain
+                )
+            )
+        ]
+        return min(
+            mappings,
+            key=lambda mapping: (
+                mapping.provider_instance != instance_id,
+                mapping.provider_instance,
+            ),
+            default=None,
+        )
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str

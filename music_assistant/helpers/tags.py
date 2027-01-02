@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 from uuid import UUID
 
-from music_assistant_models.enums import AlbumType
+from music_assistant_models.enums import AlbumType, SpatialFormat
 from music_assistant_models.errors import InvalidDataError
 
 # mutagen is only needed when actually reading/writing tags of local files, so it is
@@ -30,7 +30,11 @@ if TYPE_CHECKING:
     from mutagen.mp4 import MP4Tags
 
 from music_assistant.constants import MASS_LOGGER_NAME, UNKNOWN_ARTIST
-from music_assistant.helpers.ffmpeg import tls_verify_args, user_agent_args
+from music_assistant.helpers.ffmpeg import (
+    spatial_format_from_profile,
+    tls_verify_args,
+    user_agent_args,
+)
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.process import (
     AsyncProcess,
@@ -421,6 +425,8 @@ class AudioTags:
     tags: dict[str, Any]
     has_cover_image: bool
     filename: str
+    # the spatial audio of the audio stream, None for plain channels
+    spatial_format: SpatialFormat | None = None
 
     @property
     def title(self) -> str:
@@ -856,6 +862,7 @@ class AudioTags:
             tags=tags,
             has_cover_image=has_cover_image,
             filename=filename,
+            spatial_format=spatial_format_from_profile(audio_stream.get("profile")),
         )
 
     def get(self, key: str, default: Any | None = None) -> Any:
