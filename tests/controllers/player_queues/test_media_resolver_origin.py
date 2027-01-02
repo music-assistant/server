@@ -823,9 +823,9 @@ async def test_an_album_plays_from_the_folder_asked_for() -> None:
 
 
 @pytest.mark.usefixtures("loaded_sources")
-async def test_a_version_plays_its_own_entry_of_a_track_linked_to_another_version() -> None:
-    """A library track only linked to the other version on the service plays as the entry asked for."""
-    row = _track("1", "library", _copy(TIDAL, "other", HIRES))
+async def test_a_track_linked_to_another_version_plays_from_the_entry_asked_for() -> None:
+    """The library track plays from the version's own entry, its own copies stay behind that one."""
+    row = _track("1", "library", _copy(TIDAL, "other", HIRES), _copy(FILESYSTEM, "files/1"))
     row.disc_number, row.track_number = 1, 1
     row.external_ids = {(ExternalID.ISRC, "GBAYC2199999")}
     entry = _entry(TIDAL, 1, CD_QUALITY)
@@ -838,9 +838,16 @@ async def test_a_version_plays_its_own_entry_of_a_track_linked_to_another_versio
             _album(), queue_id="q1", played_copy=(TIDAL, "al2")
         )
 
-    assert resolved.item is entry
+    assert resolved.item.uri == row.uri
+    assert {(x.provider_instance, x.item_id) for x in resolved.item.provider_mappings} == {
+        (TIDAL, entry.item_id),
+        (TIDAL, "other"),
+        (FILESYSTEM, "files/1"),
+    }
     assert _pin(resolved) == (TIDAL, entry.item_id)
     assert resolved.source_pinned
+    # the library keeps the two versions apart
+    assert len(row.provider_mappings) == 2
 
 
 @pytest.mark.usefixtures("loaded_sources")

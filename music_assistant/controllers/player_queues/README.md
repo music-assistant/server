@@ -931,14 +931,17 @@ files are linked to the same library tracks, so the instance alone does not name
 listing then holds the album's library tracks and that version's tracklist, with that version as
 its only source (`playback_listing(version=...)`), which makes it the album source in every mode, and
 its entries the only copies to pin. A library track that is not linked to the version's entry, as it
-is linked to another version on the same service, plays as that entry: the entry is that track when
-its provider id or ISRC says so, else when it has the track's title, at the track's position or as
-the only one of that title. A position alone does not say so, as another edition can order its
-tracks differently. The version plays in its own order: a library track it has is listed at the
-version's disc and track number. Every track the version has is marked `source_pinned`; a library
-track it lacks plays as the album lists it, unpinned and unmarked, and a track outside the library
-that only another source lists is left out. A version with nothing to play (its mapping or provider
-is gone, or the playback user may not use it) is ignored, and the album chooses its source as above.
+is linked to another version on the same service, plays from that entry: the queue item is the
+library track with the entry's copy next to its own, which stay behind it for when the version can
+not be played. Nothing of that is stored, the library keeps the two versions apart. The entry is
+that track when its provider id or ISRC says so, else when it has the track's title, at the track's
+position or as the only one of that title. A position alone does not say so, as another edition can
+order its tracks differently. The version plays in its own order: a library track it has is listed
+at the version's disc and track number. Every track the version has is marked `source_pinned`; a
+library track it lacks plays as the album lists it, unpinned and unmarked, and a track outside the
+library that only another source lists is left out. A version with nothing to play (its mapping or
+provider is gone, or the playback user may not use it) is ignored, and the album chooses its source
+as above.
 
 An album with nothing to play whose own sources give it, or every track it lists, as unplayable
 (a catalogue album on a free account, a region-blocked album) is linked to the same album on

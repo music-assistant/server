@@ -1433,6 +1433,10 @@ class MediaResolver:
         for track in tracks:
             if (played := served.get(cast("str", track.uri))) is not None:
                 item, copy = played
+                if item is not track and track.provider == "library":
+                    # the library track plays from the source's own entry of it, and keeps
+                    # its own copies behind that one for when it can not be played
+                    item = replace(track, provider_mappings={copy, *track.provider_mappings})
                 resolved.append(
                     ResolvedItem(
                         item,
