@@ -54,6 +54,7 @@ from music_assistant.constants import (
     CONF_ENTRY_LIBRARY_SYNC_ALBUM_TRACKS,
     CONF_ENTRY_LIBRARY_SYNC_DELETIONS,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLIST_TRACKS,
+    CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     DB_TABLE_PROVIDER_MAPPINGS,
     PlaylistPlayableItem,
 )
@@ -1912,6 +1913,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         controller = self.mass.music.get_controller(media_type)
         await self._keep_skipped_items(media_type, cur_db_ids)
         prev_library_items: list[int] | None
+        held_back_db_ids: set[int] = set()
         if media_type in sync_state.incomplete_media_types:
             # a skipped item is missing from cur_db_ids just like a deleted one, but it is
             # still in the provider's library, so deleting it would throw away valid content
@@ -1948,6 +1950,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             if x.provider_instance != self.instance_id and x.in_library
                         }
                         if not remaining_providers_in_library and not self.is_streaming_provider:
+                            if await self._removal_must_wait(media_type, db_id):
+                                held_back_db_ids.add(db_id)
+                                continue
                             # for non-streaming providers (local files, library-middlemen
                             # like subsonic/jellyfin/plex) an item removed from the provider
                             # is actually gone; fully remove it to avoid dangling records
@@ -1969,14 +1974,36 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             )
                         await asyncio.sleep(0)  # yield to eventloop
             await self._remove_stale_provider_mappings(media_type, cur_db_ids)
-        # store current list of id's in cache so we can track changes
+        # store current list of id's in cache so we can track changes; the next run looks
+        # again at the ones it held back
         await self.mass.cache.set(
             key=media_type.value,
-            data=list(cur_db_ids),
+            data=list(cur_db_ids | held_back_db_ids),
             provider=self.instance_id,
             category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
         )
         update_current_task_progress_text("Finalizing library sync")
+
+    async def _removal_must_wait(self, media_type: MediaType, db_id: int) -> bool:
+        """
+        Return whether an unlisted artist or album has to stay until a later sync run.
+
+        Removing it takes its tracks along, while a track this provider has in its library may
+        just be retagged. The track sync is what tells, so without one nothing has to wait.
+
+        :param media_type: Media type of the unlisted item.
+        :param db_id: Library id of the unlisted item.
+        """
+        if media_type not in (MediaType.ARTIST, MediaType.ALBUM):
+            return False
+        if not self.mass.music.library_supported(self, MediaType.TRACK):
+            return False
+        if not self.config.get_value(
+            CONF_ENTRY_LIBRARY_SYNC_TRACKS.key, CONF_ENTRY_LIBRARY_SYNC_TRACKS.default_value
+        ):
+            return False
+        controller = self.mass.music.get_controller(media_type)
+        return await controller.removal_takes_tracks_of(db_id, self.instance_id)
 
     def _update_sync_task_item_status(
         self, media_type: MediaType, processed_items: int, item_name: str | None = None

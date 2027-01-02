@@ -584,6 +584,15 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         return []
 
+    async def removal_takes_tracks_of(self, item_id: str | int, provider_instance: str) -> bool:
+        """
+        Return whether removing an item also removes library tracks of the given music source.
+
+        :param item_id: The library item id of the item that would be removed.
+        :param provider_instance: Instance id of the source that has the tracks in its library.
+        """
+        return False
+
     @final
     async def remove_library_item(self, item_id: str | int, recursive: bool = True) -> None:
         """
@@ -4188,6 +4197,27 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             await asyncio.sleep(0)  # yield to eventloop
             sources[(row["media_type"], row["item_id"])].add(row["provider_instance"])
         return list(sources.values())
+
+    @final
+    async def _source_has_library_track(
+        self, provider_instance: str, track_ids_query: str, query_params: dict[str, Any]
+    ) -> bool:
+        """
+        Return whether a music source has any of the selected tracks in its library.
+
+        :param provider_instance: Instance id of the music source.
+        :param track_ids_query: Query that selects the library ids of the tracks.
+        :param query_params: Bound parameters of that query.
+        """
+        return bool(
+            await self.mass.music.database.get_rows_from_query(
+                f"SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                f"WHERE media_type = '{MediaType.TRACK.value}' AND item_id IN ({track_ids_query}) "
+                "AND provider_instance = :provider_instance AND in_library = 1",
+                {**query_params, "provider_instance": provider_instance},
+                limit=1,
+            )
+        )
 
     async def _delete_removed_mapping_analysis(
         self,
