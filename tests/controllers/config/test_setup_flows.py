@@ -966,6 +966,15 @@ _REMOTE_ID = "KDMFRYEYL3GH6YCBRKXQZRNLLA"
             id="remote-access-with-external-url",
         ),
         pytest.param(
+            AuthTransport.REMOTE,
+            "127.0.0.1:8095",
+            None,
+            False,
+            _HOME,
+            True,
+            id="remote-access-while-signaling-is-down",
+        ),
+        pytest.param(
             AuthTransport.INGRESS,
             "homeassistant.local:8123",
             _EXTERNAL,

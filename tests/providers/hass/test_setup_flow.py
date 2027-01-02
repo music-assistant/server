@@ -51,3 +51,15 @@ async def test_authenticate_uses_new_verifier_per_attempt() -> None:
     _, second_verifier = await _authenticate(_make_session())
 
     assert first_verifier != second_verifier
+
+
+async def test_authenticate_over_remote_access_returns_to_the_app_page() -> None:
+    """Home Assistant accepts the return address, as it is on the origin of the client id."""
+    session = _make_session()
+    session.callback_url = "https://app.music-assistant.io/setup/callback/?flow=REMOTEID.flow-test"
+
+    auth_url, _ = await _authenticate(session)
+
+    query = parse_qs(urlparse(auth_url).query)
+    assert query["redirect_uri"] == [session.callback_url]
+    assert query["client_id"] == ["https://app.music-assistant.io"]

@@ -638,15 +638,17 @@ class SetupFlowMixin:
         if not (client := webserver.auth.get_calling_client()):
             return None, None
         transport = client.auth_transport
+        remote_id: str | None = None
+        if transport is AuthTransport.REMOTE:
+            remote_id = webserver.remote_access.remote_id
         # Home Assistant opened on an internet address says nothing about where the user is, so
         # use an address that works anywhere
-        if transport is AuthTransport.INGRESS and is_public_url(f"https://{client.request_host}"):
+        elif transport is AuthTransport.INGRESS and is_public_url(f"https://{client.request_host}"):
             transport = AuthTransport.REMOTE
+            if webserver.remote_access.is_connected:
+                remote_id = webserver.remote_access.remote_id
         server_url = webserver.get_auth_callback_base(transport, request_host=client.request_host)
-        remote_access = webserver.remote_access
-        if transport is AuthTransport.REMOTE and remote_access.is_connected:
-            return server_url, remote_access.remote_id
-        return server_url, None
+        return server_url, remote_id
 
     async def _run_flow(
         self, flow: ActiveSetupFlow, flow_coro: Callable[[SetupSession], Awaitable[Any]]
