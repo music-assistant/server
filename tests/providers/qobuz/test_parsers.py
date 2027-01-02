@@ -102,6 +102,46 @@ PLAYLIST_OBJ: dict[str, Any] = {
     "images300": ["https://static.qobuz.com/images/playlist/300.jpg"],
 }
 
+# Releases as artist/get lists them for an artist: with their size, but without a type
+LISTED_RELEASE_OBJ: dict[str, Any] = {
+    "version": None,
+    "artist": {"id": 1454496, "name": "Khruangbin"},
+    "streamable": True,
+    "displayable": True,
+    "maximum_sampling_rate": 44.1,
+    "maximum_bit_depth": 16,
+    "media_count": 1,
+}
+LISTED_SINGLE_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "d1wck8cs8pbqc",
+    "title": "White Gloves",
+    "tracks_count": 1,
+    "duration": 218,
+}
+LISTED_EP_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "weh7s8nxhp3pa",
+    "title": "Texas Sun",
+    "tracks_count": 4,
+    "duration": 1255,
+}
+LISTED_ALBUM_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "ungp9hxxttvqb",
+    "title": "The Universe Smiles Upon You",
+    "tracks_count": 10,
+    "duration": 2380,
+}
+LISTED_LONG_TRACK_OBJ: dict[str, Any] = {
+    **LISTED_RELEASE_OBJ,
+    "id": "h4ckpbwcp3rjb",
+    "title": "Late Night Tales: Khruangbin ",
+    "version": "Continuous Mix",
+    "tracks_count": 1,
+    "duration": 4066,
+}
+
 VARIOUS_ARTISTS_OBJ: dict[str, Any] = {
     "id": VARIOUS_ARTISTS_ID,
     "name": "Various Artists",
@@ -929,6 +969,74 @@ class TestGetAllItems:
 
         assert result == items
         assert [c.kwargs["offset"] for c in mock_provider._get_data.await_args_list] == [0, 2, 4]
+
+
+class TestArtistAlbums:
+    """Test the release types in the albums listing of an artist."""
+
+    @pytest.mark.parametrize(
+        ("album_obj", "expected"),
+        [
+            pytest.param(LISTED_SINGLE_OBJ, AlbumType.SINGLE, id="single"),
+            pytest.param(LISTED_EP_OBJ, AlbumType.EP, id="ep"),
+            pytest.param(LISTED_ALBUM_OBJ, AlbumType.UNKNOWN, id="album"),
+            pytest.param(LISTED_LONG_TRACK_OBJ, AlbumType.UNKNOWN, id="long_single_track"),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "tracks_count": 3, "duration": 1799},
+                AlbumType.SINGLE,
+                id="largest_single",
+            ),
+            pytest.param(
+                {**LISTED_EP_OBJ, "tracks_count": 6, "duration": 1799},
+                AlbumType.EP,
+                id="largest_ep",
+            ),
+            pytest.param(
+                {**LISTED_EP_OBJ, "tracks_count": 7}, AlbumType.UNKNOWN, id="too_many_tracks"
+            ),
+            pytest.param({**LISTED_EP_OBJ, "duration": 1800}, AlbumType.UNKNOWN, id="too_long"),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "duration": None}, AlbumType.UNKNOWN, id="no_duration"
+            ),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "product_type": "album"}, AlbumType.ALBUM, id="typed_album"
+            ),
+            pytest.param(
+                {**LISTED_EP_OBJ, "release_type": "single"}, AlbumType.SINGLE, id="typed_single"
+            ),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "release_type": "other"}, AlbumType.UNKNOWN, id="typed_other"
+            ),
+            pytest.param(
+                {**LISTED_SINGLE_OBJ, "version": "Live at Stubb's"}, AlbumType.LIVE, id="live"
+            ),
+        ],
+    )
+    async def test_release_type(
+        self, mock_provider: QobuzProvider, album_obj: dict[str, Any], expected: AlbumType
+    ) -> None:
+        """Test a short release without a type of its own is listed as a single or EP."""
+        mock_provider._get_data = AsyncMock(  # type: ignore[method-assign]
+            return_value={"albums": {"items": [deepcopy(album_obj)]}}
+        )
+        get_albums: Any = QobuzProvider.get_artist_albums.__wrapped__  # type: ignore[attr-defined]
+
+        albums = await get_albums(mock_provider, "1454496")
+
+        assert [(album.item_id, album.album_type) for album in albums] == [
+            (album_obj["id"], expected)
+        ]
+        mock_provider._get_data.assert_awaited_once()
+
+    async def test_library_albums_keep_unknown_type(self, mock_provider: QobuzProvider) -> None:
+        """Test an estimated type is not handed to the library sync."""
+        mock_provider._get_data = AsyncMock(  # type: ignore[method-assign]
+            return_value={"albums": {"items": [deepcopy(LISTED_SINGLE_OBJ)], "total": 1}}
+        )
+
+        albums = [album async for album in mock_provider.get_library_albums()]
+
+        assert [album.album_type for album in albums] == [AlbumType.UNKNOWN]
 
 
 class TestArtistIdGuard:

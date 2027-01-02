@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -1049,6 +1050,13 @@ def _files_in(folder: Path) -> list[str]:
     return sorted(path.name for path in folder.iterdir())
 
 
+def _threads_started_since(before: set[threading.Thread]) -> list[str]:
+    """Return the names of the threads started since that have to end when Music Assistant stops."""
+    left = [t.name for t in set(threading.enumerate()) - before if not t.daemon]
+    # but for the threads of the process that outlive every Music Assistant in it
+    return [name for name in left if not name.startswith(("asyncio_", "module_import"))]
+
+
 async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with(  # noqa: PLR0915
     rig: _Rig,
     tmp_path: Path,
@@ -1147,6 +1155,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
     # it only looks for the servers it can be paired with
     assert [call.args[1] for call in browser.call_args_list] == ["_mass._tcp.local."] * 2
     assert browser.return_value.async_cancel.await_count == 2
-    left = [t.name for t in set(threading.enumerate()) - threads_before if not t.daemon]
-    # but for the threads of the process that outlive every Music Assistant in it
-    assert [name for name in left if not name.startswith(("asyncio_", "module_import"))] == []
+    # the thread of a database connection ends a moment after the close of that connection returns
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(10):
+            await _until(lambda: not _threads_started_since(threads_before))
+    assert _threads_started_since(threads_before) == []

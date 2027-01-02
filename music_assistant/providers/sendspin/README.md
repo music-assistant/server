@@ -625,8 +625,8 @@ has what differs.
 - **A live input** is one source, so it is pulled as an item of its channels is, also where a
   queue plays as a continuous stream: a 5.1 or 7.1 input in its layout while a member has
   one. It is opened once, and no member that joins starts it again.
-- **A radio station** is a stream of its own on a continuous player too: the session asks the
-  streams controller whether an item plays in the flow stream (`plays_as_flow()`), so a
+- **A radio station** is a stream of its own on a continuous player too: the session checks
+  per item whether it plays in the flow stream (`plays_as_flow()`), so a
   station is pulled as an item and a member that joins starts it again only as it would an
   item. No item is pulled in more channels than the streams controller buffers it in for the
   player (`SendspinPlayer.pull_channel_count(None)`), so a 5.1 or 7.1 station on a continuous

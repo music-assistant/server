@@ -34,8 +34,8 @@ from music_assistant.controllers.streams.smart_fades.fades import (
     VoiceOverFade,
 )
 from music_assistant.controllers.streams.smart_fades.helpers import (
-    ENDING_FADE_TAIL_DURATION,
     SMART_CROSSFADE_DURATION,
+    UNPLANNED_TAIL_DURATION,
 )
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 
@@ -88,7 +88,7 @@ def test_frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat, expecte
     ("crossfade_mode", "with_analysis", "expected"),
     [
         (CrossfadeMode.SMART_CROSSFADE, True, SMART_CROSSFADE_DURATION),
-        (CrossfadeMode.SMART_CROSSFADE, False, ENDING_FADE_TAIL_DURATION),
+        (CrossfadeMode.SMART_CROSSFADE, False, UNPLANNED_TAIL_DURATION),
         (CrossfadeMode.STANDARD_CROSSFADE, True, 8),
         (CrossfadeMode.STANDARD_CROSSFADE, False, 8),
         # a mode without a window of its own takes the standard one
@@ -136,9 +136,7 @@ def test_held_tail_seconds_without_a_declared_overlap(
     assert held == expected
 
 
-@pytest.mark.parametrize(
-    ("item_duration", "expected"), [(300, ENDING_FADE_TAIL_DURATION), (31, 15)]
-)
+@pytest.mark.parametrize(("item_duration", "expected"), [(300, UNPLANNED_TAIL_DURATION), (31, 15)])
 def test_held_tail_seconds_of_a_smart_fade_without_analysis(
     item_duration: float, expected: float
 ) -> None:

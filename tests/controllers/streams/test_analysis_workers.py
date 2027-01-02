@@ -371,6 +371,18 @@ async def test_provider_that_does_not_analyse_here_skips_a_worker_with_another_v
     assert [conn.session_id for conn in rig.pool.connections_of(WORKER_ID)] == [None]
 
 
+async def test_track_for_a_worker_is_declined_when_no_link_takes_it(rig: _Rig) -> None:
+    """A provider that can analyse here declines a track that is for a worker without a link."""
+    accepted = await rig.provider.start_analysis(
+        "track", _streamdetails("track"), STREAM_FORMAT, on_worker_only=True
+    )
+
+    assert accepted is False
+    assert rig.provider.started == []
+    assert "track" not in rig.provider._sessions
+    assert rig.nothing_recorded()
+
+
 async def test_session_id_that_comes_back_after_the_start_gets_a_fresh_link(rig: _Rig) -> None:
     """A track that plays again while its last session waits for the worker gets another link."""
     workers = [await rig.connect_idle(), await rig.connect_idle()]
@@ -874,6 +886,87 @@ async def test_link_that_opens_while_its_pairing_ends_is_not_used(rig: _Rig, cha
     if change == "paired_again":
         await rig.connect_idle()
         assert rig.pool.take("track", DOMAIN, VERSIONS[DOMAIN]) is not None
+
+
+async def test_worker_is_connected_until_it_has_no_link_for_a_while(rig: _Rig) -> None:
+    """A worker that opens the link for its next track stays connected in between."""
+    gone_timer = analysis_workers._gone_timer_id(WORKER_ID)
+    assert not rig.pool.runs(DOMAIN, VERSIONS[DOMAIN])
+
+    await rig.connect_idle()
+
+    assert rig.pool.runs(DOMAIN, VERSIONS[DOMAIN])
+    assert not rig.pool.runs(DOMAIN, VERSIONS[DOMAIN] + 1)
+    await rig.disconnect()
+    assert rig.pool.runs(DOMAIN, VERSIONS[DOMAIN])
+    await rig.connect_idle()
+    assert gone_timer not in rig.timers
+    await rig.disconnect()
+    rig.fire_timer(gone_timer)
+    assert not rig.pool.runs(DOMAIN, VERSIONS[DOMAIN])
+
+
+@pytest.mark.parametrize("freed_by", ["release", "new_link"])
+async def test_reserved_link_is_kept_for_its_session(rig: _Rig, freed_by: str) -> None:
+    """
+    A session waits for a free link, which no other session gets before its providers join.
+
+    :param rig: The in-process server.
+    :param freed_by: What gives the session that waits its link.
+    """
+    await rig.connect_idle()
+    first = await rig.pool.reserve("first", VERSIONS)
+    assert first is not None
+    waiting = asyncio.ensure_future(rig.pool.reserve("second", VERSIONS))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not waiting.done()
+    assert rig.pool.take("third", DOMAIN, VERSIONS[DOMAIN]) is None
+
+    if freed_by == "release":
+        rig.pool.release(first)
+    else:
+        await rig.connect_idle()
+
+    second = await waiting
+    assert second is not None
+    assert rig.pool.take("third", DOMAIN, VERSIONS[DOMAIN]) is None
+    await _start("second", rig.provider)
+    assert rig.provider._sessions["second"].worker is second
+    assert rig.provider.started == []
+
+
+async def test_released_link_stays_with_the_session_that_joined_it(rig: _Rig) -> None:
+    """Releasing a reserved link frees it only when no provider of its session joined it."""
+    await rig.connect_idle()
+    link = await rig.pool.reserve("track", VERSIONS)
+    assert link is not None
+    await _start("track", rig.provider)
+
+    rig.pool.release(link)
+
+    assert link.session_id == "track"
+    assert rig.pool.take("other", DOMAIN, VERSIONS[DOMAIN]) is None
+
+
+async def test_reserve_gives_no_link_once_the_worker_is_gone(rig: _Rig) -> None:
+    """A session stops waiting for a link when no connected worker runs its providers."""
+    gone_timer = analysis_workers._gone_timer_id(WORKER_ID)
+    # no worker, and one that runs another version of the provider
+    assert await rig.pool.reserve("track", {DOMAIN: VERSIONS[DOMAIN]}) is None
+    await rig.connect_idle()
+    assert await rig.pool.reserve("track", {DOMAIN: VERSIONS[DOMAIN] + 1}) is None
+    assert await rig.pool.reserve("first", VERSIONS) is not None
+    waiting = asyncio.ensure_future(rig.pool.reserve("second", VERSIONS))
+
+    await rig.disconnect()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    # the worker can still open its next link
+    assert not waiting.done()
+    rig.fire_timer(gone_timer)
+
+    assert await waiting is None
 
 
 def _spoil(
