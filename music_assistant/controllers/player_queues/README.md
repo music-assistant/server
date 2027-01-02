@@ -934,10 +934,11 @@ its entries the only copies to pin. A library track that is not linked to the ve
 is linked to another version on the same service, plays as that entry: the entry is that track when
 its provider id or ISRC says so, else when it has the track's title, at the track's position or as
 the only one of that title. A position alone does not say so, as another edition can order its
-tracks differently. Every track the version has is marked `source_pinned`; a library track it lacks
-plays as the album lists it, unpinned and unmarked, and a track outside the library that only
-another source lists is left out. A version with nothing to play (its mapping or provider is gone,
-or the playback user may not use it) is ignored, and the album chooses its source as above.
+tracks differently. The version plays in its own order: a library track it has is listed at the
+version's disc and track number. Every track the version has is marked `source_pinned`; a library
+track it lacks plays as the album lists it, unpinned and unmarked, and a track outside the library
+that only another source lists is left out. A version with nothing to play (its mapping or provider
+is gone, or the playback user may not use it) is ignored, and the album chooses its source as above.
 
 An album with nothing to play whose own sources give it, or every track it lists, as unplayable
 (a catalogue album on a free account, a region-blocked album) is linked to the same album on

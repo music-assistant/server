@@ -94,7 +94,8 @@ def version_listing(library: list[Track], instance: str, version: Sequence[Track
     followed by the version's entries the library has no row for. The version's entry of a
     library row is its own recording of that track, so a row it is not mapped to can still be
     played from the version. An entry counts for the row its provider id or ISRC names, else
-    for the row of the same title at its position, else for the only row of that title.
+    for the row of the same title at its position, else for the only row of that title. Such a
+    row is given the disc and track number of the version's entry, so the version keeps its order.
 
     :param library: The album's library rows.
     :param instance: The provider instance that served the version's tracklist.
@@ -126,6 +127,9 @@ def version_listing(library: list[Track], instance: str, version: Sequence[Track
             tracks.append(track)
         else:
             _keep_own_entry(own_entries, instance, listed, track)
+            if track.track_number:
+                # the version is played in its own order, not the library's
+                listed.disc_number, listed.track_number = track.disc_number, track.track_number
         _list(listed_ids, instance, listed, track.item_id, copy_ids)
     return AlbumListing(tracks, listed_ids, own_entries, copy_ids)
 

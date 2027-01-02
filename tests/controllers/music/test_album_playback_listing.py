@@ -690,6 +690,7 @@ def test_a_version_numbered_differently_plays_each_track_once() -> None:
         version[2],
         version[3],
     ]
+    assert [x.track_number for x in listing.tracks] == [1, 3, 4, 2]
 
 
 def test_a_version_spells_a_title_its_own_way() -> None:
@@ -741,6 +742,26 @@ async def test_one_version_of_an_album_is_listed_from_its_own_listing(
     assert str(listing.tracks[1].uri) not in listing.listed_ids["qobuz_1"]
     # the track is linked to the service, so the library track itself plays from it
     assert _copies(listing.tracks[0], "qobuz_1") == {"q1"}
+
+
+async def test_a_version_is_listed_in_its_own_order(mass: MusicAssistant) -> None:
+    """A version that orders the album's tracks differently is listed in that order."""
+    album = await _album_of_files(
+        mass, "qobuz_1", _source_track(FILES, "01.flac", 1), _source_track(FILES, "02.flac", 2)
+    )
+    qobuz = [
+        _source_track("qobuz_1", "q1", 1),
+        _source_track("qobuz_1", "q2", 2, name="Bonus"),
+        _source_track("qobuz_1", "q3", 3, name="Song 2"),
+    ]
+
+    with _sources(mass, "qobuz_1", {"qobuz_1": qobuz}):
+        listing = await mass.music.albums.playback_listing(
+            album.item_id, "library", version=("qobuz_1", "album_s")
+        )
+
+    assert [track.name for track in listing.tracks] == ["Song 1", "Bonus", "Song 2"]
+    assert [listing.listed_ids["qobuz_1"][str(x.uri)] for x in listing.tracks] == ["q1", "q2", "q3"]
 
 
 @pytest.mark.parametrize(
