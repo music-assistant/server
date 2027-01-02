@@ -441,6 +441,9 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
         except LoginFailed:
             raise
         except ProviderUnavailableError as err:
+            if not is_playing:
+                raise
+            # the next report follows while the item plays
             self.logger.warning("Failed to update Storytel bookmark: %s", err)
 
     @handle_login_failed

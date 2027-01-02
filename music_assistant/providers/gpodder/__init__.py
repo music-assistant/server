@@ -57,7 +57,7 @@ from music_assistant.helpers.podcast_parsers import (
     parse_podcast_episode,
     refresh_cached_podcast,
 )
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import MusicProvider, PlayReport
 
 from .client import (
     EpisodeAction,
@@ -121,6 +121,9 @@ async def setup(
 
 class GPodder(MusicProvider):
     """gPodder MusicProvider."""
+
+    # all items go out in one request
+    play_report_limit = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """
@@ -393,26 +396,56 @@ class GPodder(MusicProvider):
             return
         if time.time() - self.progress_guard_timestamp <= 5:
             return
-        podcast_id, guid_or_stream_url = prov_item_id.split(" ", 1)
-        stream_url = next(
-            (x.url for x in media_item.provider_mappings if x.item_id == prov_item_id and x.url),
-            None,
-        ) or await self._get_episode_stream_url(podcast_id, guid_or_stream_url)
-        assert stream_url is not None
-        duration = media_item.duration
+        report = PlayReport(
+            media_item=media_item,
+            prov_item_id=prov_item_id,
+            fully_played=fully_played,
+            position=position,
+        )
         try:
-            await self._client.update_progress(
-                podcast_id=podcast_id,
-                episode_id=stream_url,
-                guid=guid_or_stream_url,
-                position_s=position,
-                duration_s=duration,
-            )
-            self.logger.debug("Updated progress to %s of %s s", position, duration)
-            await forget_cached(self._episode_actions)
+            await self.on_played_batch([report])
+            self.logger.debug("Updated progress to %s of %s s", position, media_item.duration)
         except RuntimeError as exc:
             self.logger.debug(exc)
             self.logger.debug("Failed to update progress.")
+
+    async def on_played_batch(self, reports: list[PlayReport]) -> None:
+        """Update the progress of several episodes in one request."""
+        actions: list[EpisodeActionNew | EpisodeActionPlay] = []
+        for report in reports:
+            await asyncio.sleep(0)
+            media_item = report.media_item
+            if not isinstance(media_item, PodcastEpisode):
+                continue
+            podcast_id, guid_or_stream_url = report.prov_item_id.split(" ", 1)
+            stream_url = next(
+                (
+                    x.url
+                    for x in media_item.provider_mappings
+                    if x.item_id == report.prov_item_id and x.url
+                ),
+                None,
+            ) or await self._get_episode_stream_url(podcast_id, guid_or_stream_url)
+            assert stream_url is not None
+            if report.position == 0 and not report.fully_played:
+                actions.append(
+                    EpisodeActionNew(
+                        podcast=podcast_id, episode=stream_url, guid=guid_or_stream_url
+                    )
+                )
+                continue
+            actions.append(
+                EpisodeActionPlay(
+                    podcast=podcast_id,
+                    episode=stream_url,
+                    guid=guid_or_stream_url,
+                    position=int(report.position),
+                    total=int(media_item.duration),
+                )
+            )
+        if actions:
+            await self._client.update_progress(actions)
+            await forget_cached(self._episode_actions)
 
     async def get_podcast_episode_transcript(
         self, prov_episode_id: str

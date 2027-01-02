@@ -158,6 +158,9 @@ class _PlaylistPaginationState:
 class SpotifyProvider(MusicProvider):
     """Implementation of a Spotify MusicProvider."""
 
+    # marking an episode sends no request
+    play_report_limit = None
+
     # Global session (MA's client ID) - always present
     _auth_info_global: dict[str, Any] | None = None
     # Developer session (user's custom client ID) - optional

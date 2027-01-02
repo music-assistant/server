@@ -445,9 +445,12 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
         is_playing: bool = False,
     ) -> None:
         """Handle callback when a podcast episode has been played or is playing."""
-        await self.streaming_manager.on_played(
-            media_type, prov_item_id, fully_played, position, media_item, is_playing
-        )
+        try:
+            await self.streaming_manager.on_played(
+                media_type, prov_item_id, fully_played, position, media_item, is_playing
+            )
+        except (GraphQLClientAuthError, DeezerGWAuthError) as err:
+            self._raise_login_failed(err)
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return the content details for the given track when it will be streamed."""

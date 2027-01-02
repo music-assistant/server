@@ -20,6 +20,7 @@ from music_assistant_models.media_items import (
     ProviderMapping,
 )
 
+from music_assistant.models.music_provider import PlayReport
 from music_assistant.providers.vrt_max.api_client import VrtMaxClient
 from music_assistant.providers.vrt_max.models import (
     VrtApiError,
@@ -243,6 +244,30 @@ async def test_on_played_partial_writes_actual_position(provider: VrtMaxProvider
     provider._client.post_resume_point.assert_awaited_once_with(target, 10, "tok", total=1800)
 
 
+async def test_marked_episodes_stop_at_a_service_error(provider: VrtMaxProvider) -> None:
+    """A service that fails gets no further reports of the batch."""
+    provider._auth.enabled = True  # type: ignore[misc]
+    provider._auth.get_access_token = AsyncMock(  # type: ignore[method-assign]
+        return_value="tok"
+    )
+    provider._client.get_resume_target = AsyncMock(  # type: ignore[method-assign]
+        return_value=VrtResumeTarget("mid", "name", 1800)
+    )
+    provider._client.post_resume_point = AsyncMock(  # type: ignore[method-assign]
+        side_effect=VrtApiError("resumePoints returned HTTP 429")
+    )
+    report = PlayReport(
+        media_item=_episode(duration=1800),
+        prov_item_id=EPISODE_ID,
+        fully_played=True,
+        position=1800,
+    )
+
+    with pytest.raises(VrtApiError):
+        await provider.on_played_batch([report, report])
+    provider._client.post_resume_point.assert_awaited_once()
+
+
 async def test_on_played_ignores_non_episode_media_type(provider: VrtMaxProvider) -> None:
     """Progress is only written back for podcast episodes."""
     provider._auth.enabled = True  # type: ignore[misc]
@@ -273,7 +298,7 @@ async def test_on_played_disabled_does_nothing(provider: VrtMaxProvider) -> None
 
 
 async def test_on_played_swallows_errors(provider: VrtMaxProvider) -> None:
-    """A failure while writing progress back is swallowed, not raised."""
+    """A failure while writing progress back is swallowed while the episode plays."""
     provider._auth.enabled = True  # type: ignore[misc]
     provider._auth.get_access_token = AsyncMock(  # type: ignore[method-assign]
         side_effect=VrtAuthError("bad")
@@ -286,6 +311,7 @@ async def test_on_played_swallows_errors(provider: VrtMaxProvider) -> None:
         fully_played=True,
         position=10,
         media_item=media_item,
+        is_playing=True,
     )
 
 

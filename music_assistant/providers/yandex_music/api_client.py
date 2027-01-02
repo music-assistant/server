@@ -11,7 +11,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeVar, cast
 
 from music_assistant_models.errors import (
     LoginFailed,
@@ -110,6 +110,16 @@ def _liked_track_sort_key(track: Any) -> datetime:
     if ts.tzinfo is not None:
         return ts.replace(tzinfo=None)
     return ts
+
+
+def _raise_translated(err: Exception) -> NoReturn:
+    """Raise a failed login or an unreachable service as such, and any other error as it is."""
+    if isinstance(err, UnauthorizedError):
+        raise LoginFailed("Invalid Yandex Music token") from err
+    # the library also counts a refused and an unknown item as network errors
+    if isinstance(err, NetworkError) and not isinstance(err, (BadRequestError, NotFoundError)):
+        raise ResourceTemporarilyUnavailable("Yandex Music cannot be reached") from err
+    raise err
 
 
 class YandexMusicClient:
@@ -499,14 +509,15 @@ class YandexMusicClient:
         total_played_seconds: int,
         end_position_seconds: int,
         from_: str = "music_assistant-audiobook",
+        raise_errors: bool = False,
     ) -> bool:
         """
         Report playback progress for an audiobook chapter or podcast episode.
 
         Yandex persists this server-side so progress is visible across its
-        other clients. Failures are swallowed — progress sync is advisory and
-        must never abort pause/stop handling — so auth failures, rate-limits
-        and network blips all log at debug and return False.
+        other clients. Failures are swallowed by default — progress sync is
+        advisory — so auth failures, rate-limits and network blips all log at
+        debug and return False, unless ``raise_errors`` is set.
         """
         try:
             return bool(
@@ -530,6 +541,8 @@ class YandexMusicClient:
             LoginFailed,
             ResourceTemporarilyUnavailable,
         ) as err:
+            if raise_errors:
+                _raise_translated(err)
             LOGGER.debug("play_audio failed for %s: %s", track_id, err)
             return False
 
@@ -806,7 +819,9 @@ class YandexMusicClient:
             LOGGER.error("Error fetching album %s: %s", album_id, err)
             return None
 
-    async def get_album_with_tracks(self, album_id: str) -> YandexAlbum | None:
+    async def get_album_with_tracks(
+        self, album_id: str, *, raise_errors: bool = False
+    ) -> YandexAlbum | None:
         """
         Get an album with its tracks.
 
@@ -814,6 +829,7 @@ class YandexMusicClient:
         with resumeStream, richTracks, withListeningFinished.
 
         :param album_id: Album ID.
+        :param raise_errors: Raise when the request fails, instead of returning None.
         :return: Album object with tracks or None if not found.
         """
         try:
@@ -828,7 +844,13 @@ class YandexMusicClient:
                 ),
                 kind="metadata",
             )
+        except UnauthorizedError as err:
+            if raise_errors:
+                _raise_translated(err)
+            raise
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
+            if raise_errors:
+                _raise_translated(err)
             LOGGER.error("Error fetching album with tracks %s: %s", album_id, err)
             return None
 

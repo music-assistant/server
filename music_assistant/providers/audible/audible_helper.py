@@ -401,6 +401,7 @@ class AudibleHelper:
         media_type: MediaType = MediaType.AUDIOBOOK,
         *,
         lookup_acr: bool = True,
+        is_playing: bool = True,
     ) -> None:
         """
         Report last position to Audible.
@@ -409,6 +410,7 @@ class AudibleHelper:
         :param pos: Position in seconds.
         :param media_type: The type of media (audiobook or podcast episode).
         :param lookup_acr: Whether to request a license to obtain an uncached content reference.
+        :param is_playing: Whether the next report follows soon, so a failure is only logged.
         """
         if not asin or asin == "error" or pos <= 0:
             return
@@ -437,16 +439,37 @@ class AudibleHelper:
             self.logger.debug("Successfully reported position %sms for ASIN %s", position_ms, asin)
 
         except (KeyError, TypeError) as exc:
+            if not is_playing:
+                raise
             self.logger.error(
                 "Error accessing data while reporting position for ASIN %s: %s", asin, exc
             )
         except TimeoutError as exc:
+            if not is_playing:
+                raise
             self.logger.error("Timeout while reporting position for ASIN %s: %s", asin, exc)
         except ConnectionError as exc:
+            if not is_playing:
+                raise ProviderUnavailableError(f"Audible cannot be reached: {exc}") from exc
             self.logger.error(
                 "Connection error while reporting position for ASIN %s: %s", asin, exc
             )
         except (audible.exceptions.RequestError, RetriesExhausted, RateLimited, ValueError) as exc:
+            if not is_playing:
+                # get_stream wraps the error of its request in a ValueError
+                error = (exc.__cause__ if isinstance(exc, ValueError) else None) or exc
+                if isinstance(error, audible.exceptions.Unauthorized):
+                    raise LoginFailed(f"Audible rejected the login: {error}") from exc
+                if isinstance(
+                    error,
+                    (
+                        audible.exceptions.NetworkError,
+                        audible.exceptions.NotResponding,
+                        audible.exceptions.ServerError,
+                    ),
+                ):
+                    raise ProviderUnavailableError(f"Audible cannot be reached: {error}") from exc
+                raise error
             self.logger.error("Unexpected error reporting position for ASIN %s: %s", asin, exc)
 
     async def get_audible_resume_position(self, asin: str) -> tuple[bool, int, datetime | None]:

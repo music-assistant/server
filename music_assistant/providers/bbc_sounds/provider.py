@@ -24,6 +24,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    ProviderUnavailableError,
     UnplayableMediaError,
 )
 from music_assistant_models.media_items import (
@@ -338,8 +339,14 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
                             pid=prov_item_id, vpid=vpid, action=action, elapsed_time=position
                         )
                         self.logger.debug("Updated play status: %s", success)
-                    except exceptions.SoundsException:
-                        self.logger.exception("Error updating play status")
+                    except exceptions.SoundsException as e:
+                        if is_playing:
+                            # the next report follows
+                            self.logger.exception("Error updating play status")
+                            return
+                        if isinstance(e, exceptions.NotFoundError):
+                            raise MediaNotFoundError(e) from e
+                        raise ProviderUnavailableError(e) from e
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0

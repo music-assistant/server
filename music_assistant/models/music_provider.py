@@ -19,6 +19,7 @@ from music_assistant_models.enums import ArtistType, ExternalID, MediaType, Prov
 from music_assistant_models.errors import (
     AudioError,
     InvalidDataError,
+    LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
     ProviderPermissionDenied,
@@ -184,6 +185,17 @@ def sync_run_state() -> SyncRunState:
         state = SyncRunState()
         SYNC_RUN_STATE.set(state)
     return state
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlayReport:
+    """The new played state of a media item, as reported to a music provider that holds it."""
+
+    media_item: MediaItemType
+    prov_item_id: str
+    fully_played: bool
+    # in seconds; 0 when not fully played means the user marked the item as unplayed
+    position: int
 
 
 class ProviderStreamLimitError(AudioError):
@@ -426,6 +438,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
     # whether a playlist on this provider accepts the same track more than once;
     # providers that dedupe entries server-side must override this to False
     playlist_duplicates_supported = True
+    # how many items marked at once are reported one by one, so one user action never costs a
+    # number of requests that grows with the podcast (usage policy); None for no limit
+    play_report_limit: int | None = 50
 
     def __init__(
         self,
@@ -1283,6 +1298,52 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
 
         is_playing is True when the track is currently playing.
         """
+
+    async def on_played_batch(self, reports: list[PlayReport]) -> None:
+        """
+        Handle callback when a user marked several items as played or unplayed at once.
+
+        Override it if the service takes several items in one request. By default each item
+        is handed to `on_played`, up to `play_report_limit` of them.
+
+        :param reports: The marked items, the ones to report first at the start.
+        """
+        if type(self).on_played is MusicProvider.on_played:
+            return
+        for report in reports[: self.play_report_limit]:
+            await asyncio.sleep(0)
+            try:
+                await self.on_played(
+                    media_type=report.media_item.media_type,
+                    prov_item_id=report.prov_item_id,
+                    fully_played=report.fully_played,
+                    position=report.position,
+                    media_item=report.media_item,
+                )
+            except (
+                LoginFailed,
+                ProviderUnavailableError,
+                ResourceTemporarilyUnavailable,
+                RetriesExhausted,
+                TimeoutError,
+                aiohttp.ClientConnectionError,
+            ):
+                # the other items would fail for the same reason
+                raise
+            except Exception as err:  # noqa: BLE001
+                message = (
+                    f"Unable to report the play of {report.media_item.name}: "
+                    f"{describe_sync_error(err)}"
+                )
+                self.logger.warning(message)
+                report_current_task_failure(message)
+        if self.play_report_limit and len(reports) > self.play_report_limit:
+            message = (
+                f"Only the first {self.play_report_limit} of {len(reports)} items were "
+                f"reported to {self.name}"
+            )
+            self.logger.warning(message)
+            report_current_task_failure(message)
 
     async def on_playback_progress(
         self,

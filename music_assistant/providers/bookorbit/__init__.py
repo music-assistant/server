@@ -624,6 +624,13 @@ class BookOrbitProvider(MusicProvider):
             ProviderUnavailableError,
             ResourceTemporarilyUnavailable,
         ) as err:
+            if not is_playing:
+                _reraise_bookorbit_error(
+                    err,
+                    base_url=self.base_url,
+                    not_found_message=f"BookOrbit book {prov_item_id} not found",
+                )
+            # the next report follows while the book plays
             self.logger.warning("Updating BookOrbit progress of %s failed: %s", prov_item_id, err)
         else:
             # Only record progress BookOrbit accepted so a failed upload cannot block

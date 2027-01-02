@@ -1875,6 +1875,36 @@ async def test_get_album_with_tracks_propagates_captcha_rtu() -> None:
     assert exc_info.value.backoff_time == 15
 
 
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [
+        (UnauthorizedError("stale token"), LoginFailed),
+        (NetworkError("offline"), ResourceTemporarilyUnavailable),
+        # the service works, only this item fails
+        (BadRequestError("refused"), BadRequestError),
+        (NotFoundError("unknown"), NotFoundError),
+    ],
+)
+async def test_failed_audiobook_report_tells_why(error: Exception, raised: type[Exception]) -> None:
+    """A failed request is raised when asked for, and an outage differs from a bad item."""
+    client, underlying = _make_client()
+    underlying.albums_with_tracks = mock.AsyncMock(side_effect=error)
+    underlying.play_audio = mock.AsyncMock(side_effect=error)
+    report: dict[str, Any] = {
+        "track_id": "1",
+        "album_id": "42",
+        "play_id": "play",
+        "track_length_seconds": 60,
+        "total_played_seconds": 60,
+        "end_position_seconds": 60,
+    }
+    with pytest.raises(raised):
+        await client.get_album_with_tracks("42", raise_errors=True)
+    with pytest.raises(raised):
+        await client.play_audio(**report, raise_errors=True)
+    assert await client.play_audio(**report) is False
+
+
 async def test_get_artist_propagates_captcha_rtu() -> None:
     """A captcha trip in get_artist must raise RTU, not return None."""
     client, underlying = _make_client()

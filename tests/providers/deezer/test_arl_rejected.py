@@ -70,6 +70,19 @@ def test_rejected_arl_is_not_skipped_as_an_item(provider: DeezerProvider, error:
         provider.report_skipped_sync_item(MediaType.AUDIOBOOK, "1", error)
 
 
+async def test_rejected_arl_during_a_play_report_unloads_the_provider(
+    provider: DeezerProvider,
+) -> None:
+    """A play report that fails on the ARL unloads the provider with a login error."""
+    unload = _loaded(provider)
+    provider.streaming_manager = Mock(on_played=AsyncMock(side_effect=AUTH_ERRORS[0]))
+
+    with pytest.raises(LoginFailed) as raised:
+        await provider.on_played(MediaType.PODCAST_EPISODE, "1", True, 60, Mock())
+
+    unload.assert_called_once_with(raised.value)
+
+
 async def test_rejected_arl_during_playback_unloads_the_provider(provider: DeezerProvider) -> None:
     """A track that fails on the ARL unloads the provider with a login error."""
     unload = _loaded(provider)

@@ -13,7 +13,12 @@ import httpx
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import ProviderUnavailableError, RateLimited, RetriesExhausted
+from music_assistant_models.errors import (
+    LoginFailed,
+    ProviderUnavailableError,
+    RateLimited,
+    RetriesExhausted,
+)
 from music_assistant_models.media_items import (
     Audiobook,
     MediaItemCollection,
@@ -452,6 +457,39 @@ async def test_report_audiobook_progress_across_accounts(
             body={"acr": "acr", "asin": asin, "position_ms": 60000},
             response_callback=ANY,
         )
+
+
+@pytest.mark.parametrize("cached_acr", [True, False])
+@pytest.mark.parametrize(
+    ("error", "status", "raised"),
+    [
+        (audible.exceptions.Unauthorized, 401, LoginFailed),
+        (audible.exceptions.ServerError, 503, ProviderUnavailableError),
+        # Audible works, only this book fails
+        (audible.exceptions.NotFoundError, 404, audible.exceptions.NotFoundError),
+    ],
+)
+async def test_failed_report_of_a_marked_audiobook(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    error: type[audible.exceptions.StatusError],
+    status: int,
+    raised: type[Exception],
+    cached_acr: bool,
+) -> None:
+    """A failure is raised unless the book plays, also when it needs a license first."""
+    provider.helper = helper
+    audible_client_mock.get.return_value = {}
+    audible_client_mock.post.side_effect = _status_error(error, status)
+    audible_client_mock.put.side_effect = _status_error(error, status)
+    if cached_acr:
+        helper._acr_cache[("B001", MediaType.AUDIOBOOK)] = "acr"
+    book = Audiobook(item_id="1", provider="library", name="Book", provider_mappings=set())
+
+    with pytest.raises(raised):
+        await provider.on_played(MediaType.AUDIOBOOK, "B001", True, 60, book)
+    await provider.on_played(MediaType.AUDIOBOOK, "B001", False, 60, book, is_playing=True)
 
 
 async def test_every_api_request_takes_a_throttler_slot(

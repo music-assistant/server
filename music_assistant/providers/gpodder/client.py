@@ -7,6 +7,7 @@ Gpodder Sync uses guid optionally.
 """
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -229,41 +230,22 @@ class GPodderClient:
         await self._post(endpoint=endpoint, data=request.to_dict())
 
     async def update_progress(
-        self,
-        *,
-        podcast_id: str,
-        episode_id: str,
-        guid: str | None,
-        position_s: float,
-        duration_s: float,
+        self, episode_actions: Sequence[EpisodeActionNew | EpisodeActionPlay]
     ) -> None:
-        """Update progress."""
+        """Upload the progress of episodes in one request, as made now."""
         utc_timestamp = utc().replace(microsecond=0, tzinfo=None).isoformat()
+        for episode_action in episode_actions:
+            episode_action.timestamp = utc_timestamp
+            # It is a bit unclear here, if other gpodder alternatives then nextcloud support the
+            # guid for episodes. I didn't see that in the source for opodsync at least...
+            if not self.is_nextcloud:
+                episode_action.guid = None
 
-        episode_action: EpisodeActionNew | EpisodeActionPlay
-        if position_s == 0:
-            # mark unplayed
-            episode_action = EpisodeActionNew(
-                podcast=podcast_id, episode=episode_id, timestamp=utc_timestamp
-            )
-        else:
-            episode_action = EpisodeActionPlay(
-                podcast=podcast_id,
-                episode=episode_id,
-                timestamp=utc_timestamp,
-                position=int(position_s),
-                started=0,
-                total=int(duration_s),
-            )
-
-        # It is a bit unclear here, if other gpodder alternatives then nextcloud support the guid
-        # for episodes. I didn't see that in the source for opodsync at least...
         if self.is_nextcloud:
-            episode_action.guid = guid
             endpoint = f"{self._nextcloud_prefix}/episode_action/create"
         else:
             endpoint = f"api/2/episodes/{self.username}.json"
-        await self._post(endpoint=endpoint, data=[episode_action.to_dict()])
+        await self._post(endpoint=endpoint, data=[x.to_dict() for x in episode_actions])
 
     async def _post(
         self,

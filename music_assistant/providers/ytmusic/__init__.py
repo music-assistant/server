@@ -228,6 +228,9 @@ class EpisodePlayback:
 class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
     """Provider for Youtube Music."""
 
+    # marking an episode sends no request
+    play_report_limit = None
+
     _headers: dict[str, str]
     _context: dict[str, Any]
     _cookies: dict[str, str]

@@ -1579,7 +1579,7 @@ class YandexMusicProvider(MusicProvider):
         invisible to Listening History unless that plugin is also active.
         """
         if media_type == MediaType.AUDIOBOOK:
-            await self._report_audiobook_progress(prov_item_id, position)
+            await self._report_audiobook_progress(prov_item_id, position, is_playing=is_playing)
 
     async def on_stream_started(self, streamdetails: StreamDetails) -> None:
         """Report radio playback once using ownership captured before URL resolution."""
@@ -3875,7 +3875,7 @@ class YandexMusicProvider(MusicProvider):
         cached = self._audiobook_chapter_cache.get(audiobook_id)
         if cached is not None:
             return cached
-        album = await self.client.get_album_with_tracks(audiobook_id)
+        album = await self.client.get_album_with_tracks(audiobook_id, raise_errors=True)
         if not album or not (album.volumes or []):
             return [], []
         chapter_ids, chapter_durations_ms = _extract_chapter_map_from_album(album)
@@ -4029,18 +4029,18 @@ class YandexMusicProvider(MusicProvider):
             offset = max(0, min(int(offset_raw), track_length_sec))
         return idx, track_length_sec, offset
 
-    async def _report_audiobook_progress(self, audiobook_id: str, position_sec: int) -> None:
+    async def _report_audiobook_progress(
+        self, audiobook_id: str, position_sec: int, *, is_playing: bool = False
+    ) -> None:
         """
         Push current listening position of an audiobook to Yandex.
 
         Resolves the playing chapter + offset from the cached chapter map, then
         calls play_audio so Yandex persists the position for cross-client resume.
 
-        Best-effort: any non-cancellation failure while resolving the chapter
-        map (rate-limit, network blip, auth edge case bubbling out of
-        ``_call_with_retry``) must never break pause/stop, so it is swallowed
-        here in addition to the errors already absorbed inside
-        ``api_client.play_audio``.
+        Best-effort while the book plays, as the next report follows soon: any
+        non-cancellation failure (rate-limit, network blip, auth edge case) is
+        only logged then. Otherwise it is raised, so the caller can report it.
         """
         try:
             chapter_ids, chapter_durations_ms = await self._resolve_audiobook_chapter_map(
@@ -4048,7 +4048,9 @@ class YandexMusicProvider(MusicProvider):
             )
         except asyncio.CancelledError:
             raise
-        except Exception as err:  # noqa: BLE001 - progress reports must never break playback
+        except Exception as err:
+            if not is_playing:
+                raise
             self.logger.debug(
                 "Skipping audiobook progress report for %s (chapter map resolution failed): %s",
                 audiobook_id,
@@ -4071,6 +4073,7 @@ class YandexMusicProvider(MusicProvider):
             track_length_seconds=track_length_sec,
             total_played_seconds=offset,
             end_position_seconds=offset,
+            raise_errors=not is_playing,
         )
 
     async def _report_audiobook_final(
