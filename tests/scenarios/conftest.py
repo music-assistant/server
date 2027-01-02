@@ -21,24 +21,24 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-async def scenario(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> AsyncGenerator[Scenario]:
+async def scenario(tmp_path: pathlib.Path) -> AsyncGenerator[Scenario]:
     """
     Boot a real server with fake player providers, ready for a scenario.
 
     :param tmp_path: Temporary directory for the server's storage.
     """
-    monkeypatch.setattr(
-        "music_assistant.controllers.players.state_updates.get_palette_for_url",
-        _get_palette_offline,
-    )
     scenario = Scenario(tmp_path)
-    try:
-        await scenario.start()
-        yield scenario
-    finally:
-        await scenario.close()
+    # not the monkeypatch fixture: what a test patches with that is undone before the server closes
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            "music_assistant.controllers.players.state_updates.get_palette_for_url",
+            _get_palette_offline,
+        )
+        try:
+            await scenario.start()
+            yield scenario
+        finally:
+            await scenario.close()
 
 
 @pytest.hookimpl(wrapper=True)
