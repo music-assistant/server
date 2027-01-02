@@ -62,6 +62,7 @@ def _loader(*, userid: str | None) -> Any:
             items=[],
             enqueued_media_items=[_track("seed")],
             source_items=[],
+            keeps_order=False,
             userid=userid,
         )
     }

@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
-from music_assistant_models.media_items import Track
+from music_assistant_models.media_items import Playlist, Track
 
 from music_assistant.controllers.music.favorites import without_disliked_tracks
 from music_assistant.controllers.music.recency import song_keys
@@ -102,6 +102,8 @@ class DynamicSource:
     multiplicity: int
     fill_mode: DynamicFillMode
     candidates: list[Track] = field(default_factory=list)
+    # the queue's only source, a dynamic playlist whose batches must play in their own order
+    keeps_order: bool = False
 
 
 @dataclass(slots=True)
@@ -159,20 +161,28 @@ class ManagedPool:
             # the queue was removed while this background refill was starting up
             return []
         queue = queue_data.queue
+        items = queue_data.items if preceding_items is None else preceding_items
+        pool_keys, pool_song_keys = _queued_keys(queue, items)
         # a top-up folds the dynamic playlists in so all sources are mixed, weighted and
         # recency-gated together; the initial fill, which only the tests run, skips them
         sources, snapshot, windows = await self._gather(
-            queue_id, queue_data.userid, include_dynamic=not is_initial
+            queue_id, queue_data.userid, include_dynamic=not is_initial, queued=pool_keys
         )
         if not sources:
             return []
-        items = queue_data.items if preceding_items is None else preceding_items
-        pool_keys, pool_song_keys = _queued_keys(queue, items)
         slots = (
             MANAGED_POOL_TARGET
             if is_initial
             else max(MANAGED_POOL_TARGET - _unplayed(queue, items), 0)
         )
+        if len(sources) == 1 and sources[0].keeps_order:
+            # the playlist picked and ordered this batch itself (such as complete albums), so it
+            # is appended as given
+            return (
+                [_picked_from(sources[0], track) for track in sources[0].candidates]
+                if slots
+                else []
+            )
         # the batch is appended after the current tail, so keep its first track clear of the last
         # queued item's artist (the seam the listener actually hears)
         preceding_track = (
@@ -223,12 +233,12 @@ class ManagedPool:
         # the other sources are not fetched, so the share follows the per-base quota
         all_sources = sum(1 for item in queue_data.source_items if _uri(item))
         slots = math.ceil(MANAGED_POOL_TARGET * len(added) / all_sources)
+        pool_keys, pool_song_keys = _queued_keys(queue_data.queue, queue_data.items)
         added_sources, snapshot, windows = await self._gather(
-            queue_id, queue_data.userid, include_dynamic=True, uris=set(added)
+            queue_id, queue_data.userid, include_dynamic=True, uris=set(added), queued=pool_keys
         )
         if not added_sources:
             return []
-        pool_keys, pool_song_keys = _queued_keys(queue_data.queue, queue_data.items)
         chosen = allocate_refill(
             added_sources,
             slots=slots,
@@ -271,6 +281,7 @@ class ManagedPool:
         *,
         include_dynamic: bool,
         uris: set[str] | None = None,
+        queued: set[Track] | None = None,
     ) -> tuple[list[DynamicSource], RecencySnapshot, RecencyWindows]:
         """
         Fetch the candidates of a queue's sources, with the play history to gate them against.
@@ -279,12 +290,19 @@ class ManagedPool:
         :param userid: The user the queue plays for.
         :param include_dynamic: Whether to include dynamic sources.
         :param uris: Fetch only the sources with these uris; None fetches all of them.
+        :param queued: The tracks still to play on the queue, which dynamic playlists may skip.
         """
         windows = self.queues.recency_windows()
         snapshot = await self.mass.music.recency.snapshot(windows, userid=userid)
+        queued = queued or set()
+
+        def include(track: Track) -> bool:
+            return track not in queued and not snapshot.track_recent(track, windows.song_seconds)
+
         # publish a best-effort recency filter so dynamic-playlist generation can pre-skip recently
-        # played tracks while over-generating; allocate_refill still applies the authoritative gate
-        with track_filter(lambda track: not snapshot.track_recent(track, windows.song_seconds)):
+        # played and queued tracks while over-generating; allocate_refill still applies the
+        # authoritative gate
+        with track_filter(include):
             sources = await self._collect_sources(
                 queue_id, include_dynamic=include_dynamic, uris=uris
             )
@@ -304,6 +322,8 @@ class ManagedPool:
         if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
             # the queue was removed while earlier fetches of this refill were awaited
             return []
+        if uris is None:
+            queue_data.keeps_order = False
         # multiplicity = how often a source was added (adding a source more than once weights it up)
         counts: dict[str, int] = {}
         items: dict[str, MediaItemType] = {}
@@ -320,8 +340,10 @@ class ManagedPool:
         materialized = self._materialized.setdefault(queue_id, {})
         sources: list[DynamicSource] = []
         for uri, media_item in items.items():
+            keeps_order = False
             if is_dynamic_source(media_item):
                 fill_mode = DynamicFillMode.DYNAMIC
+                keeps_order = len(counts) == 1 and await self._keeps_order(media_item)
                 candidates = await self._fetch_dynamic(media_item, queue_data.userid)
             else:
                 # a finite source is materialized once, then its deque feeds (and is advanced by)
@@ -343,9 +365,22 @@ class ManagedPool:
                     multiplicity=counts[uri],
                     fill_mode=fill_mode,
                     candidates=candidates,
+                    keeps_order=keeps_order,
                 )
             )
+        if uris is None:
+            queue_data.keeps_order = any(source.keeps_order for source in sources)
         return sources
+
+    async def _keeps_order(self, media_item: MediaItemType) -> bool:
+        """Return whether a source is a dynamic playlist whose batches keep their order."""
+        if not isinstance(media_item, Playlist) or not media_item.is_dynamic:
+            return False
+        try:
+            return await self.mass.music.playlists.keeps_track_order(media_item)
+        except MusicAssistantError as err:
+            self.logger.debug("Unable to check the track order of %s: %s", media_item.name, err)
+            return False
 
     async def _fetch_dynamic(self, media_item: MediaItemType, userid: str | None) -> list[Track]:
         """Fetch the next self-managed batch from a dynamic playlist or radio station."""

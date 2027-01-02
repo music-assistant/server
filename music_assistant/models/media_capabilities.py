@@ -113,6 +113,18 @@ class MediaCatalogMixin(Provider):
         """
         raise NotImplementedError
 
+    async def dynamic_playlist_keeps_order(self, prov_playlist_id: str) -> bool:
+        """
+        Return whether each batch of a dynamic playlist must be played in the order it is given.
+
+        A player queue that plays only this playlist then appends every batch as it is, without
+        mixing, shuffling or cutting it, so the provider can hand out complete albums or other
+        groups of tracks in their own order.
+
+        :param prov_playlist_id: Provider-scoped dynamic playlist id.
+        """
+        return False
+
     async def get_radio(self, prov_radio_id: str) -> Radio:
         """
         Return full details of a single radio station owned by this provider.

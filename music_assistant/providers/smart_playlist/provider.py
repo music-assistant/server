@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import uuid as _uuid
 from collections.abc import Callable
 from dataclasses import replace as dc_replace
@@ -63,7 +64,7 @@ from music_assistant.helpers.plugin_engines import (
     resolve_ai_engine_setting,
 )
 from music_assistant.helpers.provider_access import has_visible_source, visible_music_sources
-from music_assistant.helpers.track_filter import filter_tracks
+from music_assistant.helpers.track_filter import filter_tracks, get_track_filter
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.providers.smart_playlist.evaluator import SmartPlaylistEvaluator
 from music_assistant.providers.smart_playlist.helpers import (
@@ -337,6 +338,16 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
             return await self._playlist_sample(resolved_id, rules)
         finally:
             evaluating_playlists.reset(token)
+
+    async def dynamic_playlist_keeps_order(self, prov_playlist_id: str) -> bool:
+        """Return whether a smart playlist hands out complete sources in their own order."""
+        _, rules = await self._resolve_rules_for_playlist_id(prov_playlist_id)
+        return (
+            rules is not None
+            and rules.is_dynamic
+            and rules.preserve_source_order
+            and bool(rules.source_uris or rules.source_folder_paths)
+        )
 
     # --- API commands ---
 
@@ -733,7 +744,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
 
     async def _playlist_sample(self, resolved_id: str, rules: SmartPlaylistRules) -> list[Track]:
         """Return a playlist sample for the current user."""
-        if not rules.is_dynamic or rules.preserve_source_order:
+        if not rules.is_dynamic:
             return await self._evaluate_rules(rules)
         user = get_current_user()
         visible = visible_music_sources(self.mass, user) if user else None
@@ -751,6 +762,10 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 or visible_rules.source_folder_paths != rules.source_folder_paths
             ):
                 self.logger.warning("Some selected smart playlist sources are unavailable")
+            if rules.preserve_source_order:
+                return await self._ordered_sample(
+                    visible_rules, list(user_provider_filter) if user_provider_filter else None
+                )
             sample_rules = dc_replace(visible_rules, limit=DYNAMIC_PLAYLIST_SAMPLE_SIZE)
             return filter_tracks(
                 await self._evaluate_rules(
@@ -771,6 +786,28 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         if rules.exclude_favorites:
             sample = [track for track in sample if track.favorite is not True]
         return filter_tracks(sample)
+
+    async def _ordered_sample(
+        self, rules: SmartPlaylistRules, user_provider_filter: list[str] | None
+    ) -> list[Track]:
+        """
+        Return complete groups of the selected sources, each in its own track order.
+
+        Groups without recently played or queued tracks come first, in random order.
+
+        :param rules: The rules of the smart playlist, limited to the sources the user may see.
+        :param user_provider_filter: The music sources the tracks are limited to.
+        """
+        groups = await self._evaluate_source_groups(rules, user_provider_filter)
+        random.shuffle(groups)
+        if active_filter := get_track_filter():
+            groups.sort(key=lambda group: sum(not active_filter.allows(track) for track in group))
+        sample: list[Track] = []
+        for group in groups:
+            if len(sample) >= DYNAMIC_PLAYLIST_SAMPLE_SIZE:
+                break
+            sample.extend(group)
+        return sample
 
     @use_cache(
         expiration=DYNAMIC_SAMPLE_CACHE_EXPIRATION,
@@ -913,7 +950,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 )
             },
         )
-        playlist.is_dynamic = rules.is_dynamic and not rules.preserve_source_order
+        playlist.is_dynamic = rules.is_dynamic
         playlist.metadata = MediaItemMetadata(
             description=self._description_for(playlist_id, rules),
             images=await self._images_for(playlist_id, library_item),
@@ -984,13 +1021,22 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
     async def _visible_library_sources(
         self, rules_list: list[SmartPlaylistRules]
     ) -> dict[MediaType, set[str]]:
-        """Find the selected library tracks and albums visible to the current user."""
+        """
+        Find the selected sources the current user may see, in a few batched library lookups.
+
+        Tracks and albums are returned by library id, playlists by their source uri.
+
+        :param rules_list: The rules whose selected sources are looked up.
+        """
         library_sources: dict[MediaType, set[str]] = {}
+        playlist_uris: dict[tuple[str, str], set[str]] = {}
         for rules in rules_list:
             for uri in rules.source_uris:
                 await asyncio.sleep(0)
                 media_type, provider, item_id = await parse_uri(uri)
-                if provider == "library" and media_type in (MediaType.TRACK, MediaType.ALBUM):
+                if media_type == MediaType.PLAYLIST:
+                    playlist_uris.setdefault((provider, item_id), set()).add(uri)
+                elif provider == "library" and media_type in (MediaType.TRACK, MediaType.ALBUM):
                     library_sources.setdefault(media_type, set()).add(item_id)
         visible: dict[MediaType, set[str]] = {}
         for media_type, item_ids in library_sources.items():
@@ -1005,6 +1051,54 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 await asyncio.sleep(0)
                 if has_visible_source(self.mass, item.provider_mappings, get_current_user()):
                     visible[media_type].add(item.item_id)
+        if playlist_uris:
+            visible[MediaType.PLAYLIST] = await self._visible_source_playlists(playlist_uris)
+        return visible
+
+    async def _visible_source_playlists(
+        self, playlist_uris: dict[tuple[str, str], set[str]]
+    ) -> set[str]:
+        """
+        Return the uris of the selected playlists that are saved in the library and visible.
+
+        :param playlist_uris: The selected playlist uris by their provider and item id.
+        """
+        playlists = self.mass.music.playlists
+        by_provider: dict[str, set[str]] = {}
+        for provider, item_id in playlist_uris:
+            by_provider.setdefault(provider, set()).add(item_id)
+        visible: set[str] = set()
+        for provider, item_ids in by_provider.items():
+            if provider == "library":
+                items = await playlists.get_library_items_by_query(
+                    limit=0,
+                    extra_query_parts=[f"{playlists.db_table}.item_id IN :source_ids"],
+                    extra_query_params={"source_ids": tuple(item_ids)},
+                )
+            else:
+                try:
+                    self.mass.music.resolve_visible_provider(provider)
+                except InsufficientPermissions, ProviderUnavailableError:
+                    continue
+                items = await playlists.get_library_items_by_prov_id(
+                    provider_instance_id_or_domain=provider,
+                    provider_item_ids=sorted(item_ids),
+                    limit=0,
+                )
+            for item in items:
+                await asyncio.sleep(0)
+                if not (
+                    has_visible_source(self.mass, item.provider_mappings, get_current_user())
+                    and playlists.visible_to_caller(item)
+                    and any(mapping.in_library for mapping in item.provider_mappings)
+                ):
+                    continue
+                if provider == "library":
+                    visible |= playlist_uris.get((provider, str(item.item_id)), set())
+                    continue
+                for mapping in item.provider_mappings:
+                    if provider in (mapping.provider_instance, mapping.provider_domain):
+                        visible |= playlist_uris.get((provider, mapping.item_id), set())
         return visible
 
     async def _for_current_user(
@@ -1023,7 +1117,10 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 try:
                     media_type, provider, item_id = await parse_uri(uri)
                     if media_type == MediaType.PLAYLIST:
-                        await self._source_library_playlist(item_id, provider)
+                        if provider != "library":
+                            self.mass.music.resolve_visible_provider(provider)
+                        if uri not in visible_library_sources.get(MediaType.PLAYLIST, set()):
+                            continue
                     elif provider == "library" and media_type in visible_library_sources:
                         if item_id not in visible_library_sources[media_type]:
                             continue
@@ -1065,7 +1162,11 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 item = await self.mass.music.get_controller(media_type).get_library_item_by_prov_id(
                     item_id, provider
                 )
-            if item is None:
+            # an unfollowed streaming playlist keeps its record, marked as no longer in the library
+            if item is None or (
+                media_type == MediaType.PLAYLIST
+                and not any(mapping.in_library for mapping in item.provider_mappings)
+            ):
                 missing.add(uri)
         return missing
 
@@ -1215,7 +1316,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 await self._update_playlist_description(
                     library_item.item_id,
                     self._description_for(playlist_id, rules),
-                    is_dynamic=rules.is_dynamic and not rules.preserve_source_order,
+                    is_dynamic=rules.is_dynamic,
                 )
             saved = True
         finally:

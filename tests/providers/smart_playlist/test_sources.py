@@ -40,6 +40,7 @@ from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.controllers.cache.controller import CacheController
 from music_assistant.controllers.music.listing_cache import Listing, cached_listing
 from music_assistant.controllers.music.media.playlists import PlaylistController
+from music_assistant.helpers.track_filter import track_filter
 from music_assistant.providers.smart_playlist import (
     SmartPlaylistProvider,
 )
@@ -108,9 +109,10 @@ async def test_ordered_sources_keep_all_tracks_and_filter_without_shuffling(
         preserve_source_order=True,
         limit=1,
         excluded_track_uris=["library://track/5"],
+        is_dynamic=False,
     )
     result = await plugin._playlist_sample("ordered", rules)
-    expected = [tracks[1], *tracks[1100:], *tracks[2:1100], tracks[0]]
+    expected = [*tracks[1100:], *tracks[1:1100], tracks[0]]
     assert [track.item_id for track in result] == [
         track.item_id for track in expected if track.item_id != "5"
     ]
@@ -121,7 +123,56 @@ async def test_ordered_sources_keep_all_tracks_and_filter_without_shuffling(
         "1", "library", allow_dynamic_tracks=False, limit=0
     )
     preview = await plugin.preview_tracks(rules.to_dict(), limit=2)
-    assert [track["item_id"] for track in preview] == ["1", "1100"]
+    assert [track["item_id"] for track in preview] == ["1100", "1101"]
+
+
+@pytest.mark.asyncio
+async def test_ordered_dynamic_sample_hands_out_complete_groups_unplayed_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refill of an ordered playlist takes whole groups, preferring those not recently played."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    played = [_library_track(f"p{i}") for i in range(30)]
+    fresh = [_library_track(f"f{i}") for i in range(20)]
+    other = [_library_track(f"o{i}") for i in range(10)]
+    cast("Any", plugin)._evaluate_source_groups = AsyncMock(return_value=[played, fresh, other])
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.provider.random.shuffle", lambda _groups: None
+    )
+    with track_filter(lambda track: not track.item_id.startswith("p")):
+        sample = await plugin._ordered_sample(SmartPlaylistRules(), None)
+    assert sample == [*fresh, *other]
+
+
+@pytest.mark.asyncio
+async def test_ordered_dynamic_playlist_keeps_its_order_in_the_queue() -> None:
+    """Only a dynamic playlist that keeps its sources in order asks the queue to keep its order."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    rules = {
+        "ordered": SmartPlaylistRules(
+            source_uris=["library://album/1"], preserve_source_order=True
+        ),
+        "static": SmartPlaylistRules(
+            source_uris=["library://album/1"], preserve_source_order=True, is_dynamic=False
+        ),
+        "mixed": SmartPlaylistRules(source_uris=["library://album/1"]),
+    }
+    cast("Any", plugin)._resolve_rules_for_playlist_id = AsyncMock(
+        side_effect=lambda playlist_id: (playlist_id, rules[playlist_id])
+    )
+    assert await plugin.dynamic_playlist_keeps_order("ordered") is True
+    assert await plugin.dynamic_playlist_keeps_order("static") is False
+    assert await plugin.dynamic_playlist_keeps_order("mixed") is False
 
 
 @pytest.mark.asyncio
@@ -318,8 +369,8 @@ async def test_ordered_sources_reject_dynamic_playlists(stage: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_ordered_playlist_updates_library_dynamic_state() -> None:
-    """The stored playlist must leave dynamic queue mode, even when its description is unchanged."""
+async def test_playlist_dynamic_state_follows_the_rules() -> None:
+    """The stored playlist follows the dynamic state of its rules, even with the same description."""
     mass = MagicMock()
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
@@ -342,15 +393,14 @@ async def test_ordered_playlist_updates_library_dynamic_state() -> None:
     ordered = await plugin._build_playlist(
         "ordered", SmartPlaylistRules(source_uris=["library://track/1"], preserve_source_order=True)
     )
-    assert ordered.is_dynamic is False
-    ordinary = await plugin._build_playlist(
-        "ordinary", SmartPlaylistRules(source_uris=["library://track/1"])
+    assert ordered.is_dynamic is True
+    static = await plugin._build_playlist(
+        "static",
+        SmartPlaylistRules(
+            source_uris=["library://album/1"], preserve_source_order=True, is_dynamic=False
+        ),
     )
-    assert ordinary.is_dynamic is True
-    albums = await plugin._build_playlist(
-        "albums", SmartPlaylistRules(source_uris=["library://album/1"], preserve_source_order=True)
-    )
-    assert albums.is_dynamic is False
+    assert static.is_dynamic is False
 
 
 @pytest.mark.asyncio
@@ -1407,7 +1457,7 @@ async def test_rules_check_playlist_visibility_and_management(
 async def test_clean_missing_sources_preserves_private_and_offline_sources(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cleanup removes only confirmed missing sources and never exposes private names."""
+    """Cleanup removes confirmed missing and unfollowed sources, never exposing private names."""
     plugin = _make_ai_plugin(tmp_path, ai_enabled=False)
     await plugin.handle_async_init()
     mass = cast("Any", plugin.mass)
@@ -1418,9 +1468,16 @@ async def test_clean_missing_sources_preserves_private_and_offline_sources(
     private = "library://playlist/8"
     offline = "service--offline://playlist/9"
     visible = "library://track/10"
+    unfollowed = "library://playlist/11"
     stored = SmartPlaylistRules(
-        source_uris=[missing, private, offline, visible],
-        source_names={missing: "Deleted", private: "Private", offline: "Offline", visible: "Track"},
+        source_uris=[missing, private, offline, visible, unfollowed],
+        source_names={
+            missing: "Deleted",
+            private: "Private",
+            offline: "Offline",
+            visible: "Track",
+            unfollowed: "Unfollowed",
+        },
     )
     plugin._rules_store["abc"] = stored
     monkeypatch.setattr(
@@ -1430,9 +1487,26 @@ async def test_clean_missing_sources_preserves_private_and_offline_sources(
     mass.music.resolve_visible_provider.side_effect = ProviderUnavailableError
     controller = MagicMock()
     controller.get_library_items_by_query = AsyncMock(return_value=[_library_track("10")])
-    controller.get_library_item_by_prov_id = AsyncMock(
-        side_effect=lambda item_id, _provider: None if item_id == "7" else MagicMock()
-    )
+    mass.music.playlists.get_library_items_by_query = AsyncMock(return_value=[])
+
+    def _library_playlist(item_id: str, _provider: str) -> Playlist | None:
+        if item_id == "7":
+            return None
+        return Playlist(
+            item_id=item_id,
+            provider="library",
+            name=item_id,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=item_id,
+                    provider_instance="service",
+                    provider_domain="service",
+                    in_library=item_id != "11",
+                )
+            },
+        )
+
+    controller.get_library_item_by_prov_id = AsyncMock(side_effect=_library_playlist)
     mass.music.get_controller.return_value = controller
     save = AsyncMock(return_value=None)
     monkeypatch.setattr(plugin, "_save_rules_update", save)
@@ -1446,7 +1520,7 @@ async def test_clean_missing_sources_preserves_private_and_offline_sources(
     updated = save.await_args.args[1]
     assert updated.source_uris == [private, offline, visible]
     assert updated.source_names == {private: "Private", offline: "Offline", visible: "Track"}
-    assert stored.source_uris == [missing, private, offline, visible]
+    assert stored.source_uris == [missing, private, offline, visible, unfollowed]
     assert stored.source_names[missing] == "Deleted"
     assert not any(
         call.args[0] == "9" for call in controller.get_library_item_by_prov_id.await_args_list
@@ -1472,6 +1546,7 @@ async def test_clean_all_missing_sources_requires_replacement(
         plugin, "_source_library_playlist", AsyncMock(side_effect=MediaNotFoundError)
     )
     mass.music.get_item_by_uri = AsyncMock(return_value=_library_track("10"))
+    mass.music.playlists.get_library_items_by_query = AsyncMock(return_value=[])
     controller = MagicMock()
     controller.get_library_item_by_prov_id = AsyncMock(return_value=None)
     mass.music.get_controller.return_value = controller
@@ -1526,3 +1601,62 @@ async def test_cleanup_checks_edit_permission_before_source_lookup(tmp_path: Any
     with pytest.raises(InsufficientPermissions):
         await plugin.clean_missing_sources("abc", {})
     mass.music.get_controller.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_source_playlists_of_all_smart_playlists_are_looked_up_in_one_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Listing smart playlists looks up their source playlists per provider, not per playlist."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    _mock_current_user(
+        monkeypatch, lambda: User(user_id="guest", username="guest", role=UserRole.USER)
+    )
+    _mock_visible_sources(monkeypatch, lambda *_args: None)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.provider.has_visible_source",
+        lambda *_args: True,
+    )
+
+    def _playlist(item_id: str, provider_item_id: str, in_library: bool = True) -> Playlist:
+        return Playlist(
+            item_id=item_id,
+            provider="library",
+            name=item_id,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=provider_item_id,
+                    provider_instance="service",
+                    provider_domain="service",
+                    in_library=in_library,
+                )
+            },
+        )
+
+    playlists = mass.music.playlists
+    playlists.visible_to_caller.return_value = True
+    playlists.get_library_items_by_query = AsyncMock(
+        return_value=[_playlist("1", "a"), _playlist("2", "b", in_library=False)]
+    )
+    playlists.get_library_items_by_prov_id = AsyncMock(
+        return_value=[_playlist("3", "c"), _playlist("4", "d")]
+    )
+    rules_list = [
+        SmartPlaylistRules(source_uris=["library://playlist/1", "service://playlist/c"]),
+        SmartPlaylistRules(source_uris=["library://playlist/2", "service://playlist/d"]),
+    ]
+
+    visible = await plugin._visible_library_sources(rules_list)
+
+    assert visible[MediaType.PLAYLIST] == {
+        "library://playlist/1",
+        "service://playlist/c",
+        "service://playlist/d",
+    }
+    playlists.get_library_items_by_query.assert_awaited_once()
+    playlists.get_library_items_by_prov_id.assert_awaited_once()

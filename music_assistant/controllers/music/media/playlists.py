@@ -1089,6 +1089,22 @@ class PlaylistController(MediaControllerBase[Playlist]):
         # shared by default, so Home Assistant automations and voice can play it too
         return PlaylistAccess(owner=user.user_id, sharing=ProviderSharing.MEMBERS)
 
+    async def keeps_track_order(self, playlist: Playlist) -> bool:
+        """
+        Return whether a dynamic playlist hands out its tracks in an order that must be kept.
+
+        :param playlist: The dynamic playlist to check.
+        :raises MediaNotFoundError: The caller may not see the playlist.
+        :raises ProviderUnavailableError: No provider the user may see serves it.
+        """
+        if not playlist.is_dynamic:
+            return False
+        item_id, provider_id, _ = await self._playlist_source(playlist.item_id, playlist.provider)
+        provider = self._playlist_provider(provider_id, playlist.provider == "library")
+        if provider is None:
+            return False
+        return await provider.dynamic_playlist_keeps_order(item_id)
+
     def visible_to_caller(self, playlist: Playlist) -> bool:
         """
         Return whether the calling user may see the given playlist.

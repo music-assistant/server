@@ -481,6 +481,31 @@ def _dynamic_controller() -> PlayerQueuesController:
     return ctrl
 
 
+async def test_a_playlist_that_keeps_its_order_plays_unshuffled_until_a_source_is_added() -> None:
+    """The batches of the only source play as given; adding a source mixes the queue again."""
+    ctrl = _dynamic_controller()
+    queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
+    queue_data = PlayerQueueData(queue=queue, source_items=[_album("ordered")])
+    ctrl._queue_data = {"q1": queue_data}
+
+    async def _fill(*_args: object, **_kwargs: object) -> list[ResolvedItem]:
+        queue_data.keeps_order = True
+        return [ResolvedItem(_track("p0")), ResolvedItem(_track("p1"))]
+
+    pool = Mock()
+    pool.fill = AsyncMock(side_effect=_fill)
+    pool.blend = AsyncMock(return_value=[])
+    ctrl._managed_pool = pool
+
+    await ctrl._enter_dynamic_mode("q1", QueueOption.ADD)
+
+    ordered_shuffle = queue.shuffle_enabled
+    added = _album("added")
+    queue_data.source_items.append(added)
+    await ctrl._blend_into_tail("q1", [added])
+    assert (ordered_shuffle, queue.shuffle_enabled, queue_data.keeps_order) == (False, True, False)
+
+
 async def test_enter_dynamic_mode_hands_the_replacement_to_the_player() -> None:
     """
     The rebuilt pool reaches the player once the queue has settled.

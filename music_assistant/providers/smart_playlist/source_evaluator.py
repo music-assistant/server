@@ -127,9 +127,24 @@ class SourceEvaluator(PluginProvider):
         self, rules: SmartPlaylistRules, user_provider_filter: list[str] | None
     ) -> list[Track]:
         """Return matching tracks from the selected sources."""
-        tracks: list[Track] = []
+        groups = await self._evaluate_source_groups(rules, user_provider_filter)
+        random.shuffle(groups)
+        return [track for group in groups for track in group]
+
+    async def _evaluate_source_groups(
+        self, rules: SmartPlaylistRules, user_provider_filter: list[str] | None
+    ) -> list[list[Track]]:
+        """
+        Return the matching tracks of the selected sources in groups.
+
+        With the source order preserved, each source (and each album or folder of the selected
+        folders) is a group in its own track order; otherwise all tracks form a single group.
+
+        :param rules: The rules of the smart playlist.
+        :param user_provider_filter: The music sources the tracks are limited to.
+        """
+        groups: list[list[Track]] = []
         resolved_sources = 0
-        source_uris = list(dict.fromkeys(rules.source_uris))
         visible_folders = self._visible_folders(rules.source_folder_paths)
         if visible_folders != rules.source_folder_paths:
             self.logger.warning("Some selected smart playlist folder sources are unavailable")
@@ -137,10 +152,7 @@ class SourceEvaluator(PluginProvider):
             visible_folders = [
                 path for path in visible_folders if path.partition("://")[0] in user_provider_filter
             ]
-        ordered_groups: list[list[Track]] = []
-        if rules.preserve_source_order and not visible_folders:
-            random.shuffle(source_uris)
-        for uri in source_uris:
+        for uri in dict.fromkeys(rules.source_uris):
             try:
                 async with self.mass.cache.handle_refresh(False):
                     source_tracks = await self._tracks_for_source(
@@ -152,10 +164,7 @@ class SourceEvaluator(PluginProvider):
                 self.logger.warning("Cannot use smart playlist source %s: %s", uri, err)
                 continue
             resolved_sources += 1
-            if rules.preserve_source_order and visible_folders:
-                ordered_groups.append(source_tracks)
-            else:
-                tracks.extend(source_tracks)
+            groups.append(source_tracks)
         if visible_folders:
             folder_tracks = await self._folder_tracks(
                 visible_folders, None, user_provider_filter, report_errors=True
@@ -163,24 +172,36 @@ class SourceEvaluator(PluginProvider):
             resolved_sources += 1
             if rules.preserve_source_order:
                 album_folders = await self._source_album_folders(folder_tracks)
-                ordered_groups.extend(
+                groups.extend(
                     await asyncio.to_thread(
                         ordered_folder_groups, folder_tracks, visible_folders, album_folders
                     )
                 )
             else:
-                tracks.extend(folder_tracks)
-        if ordered_groups:
-            random.shuffle(ordered_groups)
-            tracks.extend(track for group in ordered_groups for track in group)
+                groups.append(folder_tracks)
         if not resolved_sources:
             raise MediaNotFoundError("None of the selected smart playlist sources are available")
-        tracks = await self._deduplicate_tracks(tracks)
+        if not rules.preserve_source_order:
+            groups = [[track for group in groups for track in group]]
+        tracks = await self._deduplicate_tracks([track for group in groups for track in group])
         if not tracks:
-            return tracks
-
+            return []
         tracks = await with_user_favorites(self.mass, get_current_user(), tracks)
-        return await self._filter_source_tracks(tracks, rules, user_provider_filter)
+        # the filters keep the track objects they pass, so the groups are rebuilt from those
+        kept = {
+            id(track)
+            for track in await self._filter_source_tracks(tracks, rules, user_provider_filter)
+        }
+        result: list[list[Track]] = []
+        for group in groups:
+            group_tracks = []
+            for track in group:
+                if id(track) in kept:
+                    kept.discard(id(track))
+                    group_tracks.append(track)
+            if group_tracks:
+                result.append(group_tracks)
+        return result
 
     async def _tracks_for_source(
         self, uri: str, preserve_source_order: bool = False

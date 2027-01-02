@@ -147,6 +147,9 @@ class PlayerQueueData:
 
     # runtime-only fields below; not persisted, reset to these defaults on restart
     prev_state: CompareState | None = None
+    # the queue's only source is a dynamic playlist whose batches play in their own order; set
+    # by each fill of the managed pool
+    keeps_order: bool = False
     listening_session: ListeningSession | None = None
     transitioning: bool = False
     # the queue's own play action runs (a skip, a seek, a resume, a replace, a play now): it
@@ -458,6 +461,7 @@ FIELDS_THAT_MOVE: Final = frozenset(
         "queue.extra_attributes",
         "items",
         "source_items",
+        "keeps_order",
         "retired_source_items",
         "enqueued_media_items",
         "credited_albums",
