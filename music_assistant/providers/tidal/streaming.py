@@ -31,10 +31,12 @@ if TYPE_CHECKING:
 # Seconds of idle buffer after which a DASH manifest route is cleaned up.
 # Each time ffmpeg fetches the manifest or a segment, the cleanup timer resets — so
 # this is only an idle timeout applied AFTER active playback (or seeks)
-# stops. Set to 300s so that seeks and queue transitions always land on
+# stops. Set to 660s so that seeks and queue transitions always land on
 # a live route, even when the old ffmpeg process has been dead for
 # minutes before the new one starts fetching.
-_DASH_ROUTE_IDLE_BUFFER: int = 300
+# The route has to outlive the time fetched stream details are reused for (600s by
+# default), so that a track that was prepared early still finds its route.
+_DASH_ROUTE_IDLE_BUFFER: int = 660
 
 # manifestMimeType values Tidal's playbackinfopostpaywall endpoint returns.
 _MANIFEST_DASH = "application/dash+xml"
