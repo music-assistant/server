@@ -98,6 +98,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_PLAYLISTS,
     ProviderFeature.ARTIST_ALBUMS,
     ProviderFeature.ARTIST_TOPTRACKS,
+    ProviderFeature.ARTIST_PLAYLISTS,
     ProviderFeature.LIBRARY_ARTISTS_EDIT,
     ProviderFeature.LIBRARY_ALBUMS_EDIT,
     ProviderFeature.LIBRARY_TRACKS_EDIT,
@@ -445,6 +446,20 @@ class MyDemoMusicprovider(MusicProvider):
         # Get a list of most popular tracks for the given artist.
         # Mandatory only if you reported ARTIST_TOPTRACKS in the supported_features.
         # Note that (local) file based providers will simply return all artist tracks here.
+        # NOTE: Because this is often static data, it is advised to apply caching here
+        # to avoid too many calls to the provider's API.
+        # You can use the @use_cache decorator from music_assistant.controllers.cache
+        # to easily apply caching to this method.
+        # As this returns a collection that also serves as good fallback data, decorate it with
+        # allow_expired_cache=True, e.g. @use_cache(3600 * 24, allow_expired_cache=True).
+        # That serves the stale result instantly while refreshing it in the background.
+
+    async def get_artist_playlists(self, prov_artist_id: str) -> list[Playlist]:  # type: ignore[empty-body]
+        """Get a list of playlists for the given artist."""
+        # Get the playlists your service lists for the given artist: playlists made by the
+        # artist or playlists that feature the artist.
+        # Mandatory only if you reported ARTIST_PLAYLISTS in the supported_features.
+        # NOTE: At most 100 playlists are used, so do not request more than that.
         # NOTE: Because this is often static data, it is advised to apply caching here
         # to avoid too many calls to the provider's API.
         # You can use the @use_cache decorator from music_assistant.controllers.cache

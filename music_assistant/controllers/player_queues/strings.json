@@ -42,7 +42,7 @@
     },
     "crossfade_mode": {
       "label": "Crossfade mode",
-      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nStandard crossfade is a fixed overlap, for the number of seconds you set. Smart crossfade works like a radio DJ: the next song comes in when the current one winds down, whether that one stops at once or fades out slowly. With the Smart Fades analysis it also looks at the beat, key and vocals of both songs, for a transition that suits them. That needs the Smart Fades provider and an audio buffer size of Balanced or Maximum.",
+      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nStandard crossfade is a fixed overlap, for the number of seconds you set. Smart crossfade listens to both songs: the next one comes in earlier where the music would fall away, such as in a long quiet ending. With the Smart Fades analysis it also looks at the beat, key and vocals of both songs, for a transition that suits them. That needs the Smart Fades provider and an audio buffer size of Balanced or Maximum.",
       "options": {
         "standard_crossfade": "Standard crossfade",
         "smart_crossfade": "Smart crossfade",
@@ -50,20 +50,20 @@
       },
       "option_descriptions": {
         "standard_crossfade": "A fixed overlap, for the number of seconds you set.",
-        "smart_crossfade": "Follows how a song ends, like a radio DJ. With the Smart Fades analysis it also looks at beat, key and vocals.",
+        "smart_crossfade": "The next song comes in earlier where the music would fall away. With the Smart Fades analysis it also looks at beat, key and vocals.",
         "global": "Follow the default for all players."
       }
     },
     "smart_crossfade_style": {
       "label": "Smart crossfade style",
-      "description": "Automatic picks the transition that suits both songs, such as a blend on the beat. Radio style works like a radio DJ: every song plays to its own ending and the next one starts at full volume as it winds down, without matching the beat.",
+      "description": "Automatic picks the transition that suits both songs: a crossfade that keeps the music going or, with the Smart Fades analysis, a blend on the beat. Radio style works like a radio DJ: every song plays to its own ending and the next one starts at full volume as it winds down, without matching the beat.",
       "options": {
         "automatic": "Automatic",
         "radio": "Radio style",
         "global": "Global"
       },
       "option_descriptions": {
-        "automatic": "Picks the transition that suits both songs, such as a blend on the beat.",
+        "automatic": "Picks the crossfade or blend that suits both songs.",
         "radio": "Every song plays to its own ending, and the next one starts as it winds down.",
         "global": "Follow the default for all players."
       }
@@ -149,9 +149,9 @@
     },
     "default_enqueue_order_artist": {
       "label": "Order to play an artist in",
-      "description": "With an album order, an artist plays its albums in your library one after the other. Singles are left out. Top tracks, or an artist without albums in your library, play shuffled tracks.",
+      "description": "Top tracks play in the order the music service ranks them. Turn on shuffle to mix them. Tracks from your library play shuffled. With an album order, an artist plays its albums in your library one after the other. Singles are left out. It still plays tracks when only top tracks are selected, or when your library has no albums by the artist.",
       "options": {
-        "shuffled_tracks": "Shuffled tracks",
+        "shuffled_tracks": "Tracks",
         "random_albums": "Albums in random order, each album in track order",
         "albums_by_release": "Albums by release year, oldest first"
       }

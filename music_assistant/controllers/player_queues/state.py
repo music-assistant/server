@@ -92,6 +92,14 @@ class DetachedPosition(NamedTuple):
     paused: bool
 
 
+class ReportedPosition(NamedTuple):
+    """Where a player says it is in the item it plays, in seconds of media time."""
+
+    position: float
+    # how far the player can be from it, either way
+    margin: float
+
+
 @dataclass(slots=True)
 class ListeningSession:
     """Uninterrupted play of one audiobook, podcast or radio, credited to the user who added it."""

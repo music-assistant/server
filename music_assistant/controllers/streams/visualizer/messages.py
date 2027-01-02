@@ -15,6 +15,7 @@ class VisualizerType(StrEnum):
     SPECTRUM = "spectrum"
     LOUDNESS = "loudness"
     PEAK = "peak"
+    TRACK = "track"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,4 +57,35 @@ class VisualizerColors:
     palette: dict[str, list[int] | None]
 
 
-type VisualizerMessage = VisualizerFrame | VisualizerReset | VisualizerColors
+@dataclass(frozen=True, slots=True)
+class VisualizerTrack:
+    """
+    What is known of the whole item a player plays, to look ahead with.
+
+    It takes the place of the one before. Anything that is not known is None. A curve runs
+    over the whole item in steps of equal length, with a value from 0 to 255 for each.
+
+    :param start_us: The moment the start of the item is heard, or would have been, in
+        microseconds of ``time.monotonic()``. A live stream has no start.
+    :param duration: How long the item takes at the speed it is played, in seconds.
+    :param bpm: The tempo in beats per minute.
+    :param beats_per_bar: The number of beats in a bar.
+    :param key: The key, such as "F#".
+    :param mode: Whether that key is "major" or "minor".
+    :param energy: How loud the music is. The loudest step is 255.
+    :param bass: How loud the part below 120 Hz is, on the scale of energy.
+    :param vocals: How likely it is that there are vocals.
+    """
+
+    start_us: int | None = None
+    duration: float | None = None
+    bpm: float | None = None
+    beats_per_bar: int | None = None
+    key: str | None = None
+    mode: str | None = None
+    energy: bytes | None = None
+    bass: bytes | None = None
+    vocals: bytes | None = None
+
+
+type VisualizerMessage = VisualizerFrame | VisualizerReset | VisualizerColors | VisualizerTrack

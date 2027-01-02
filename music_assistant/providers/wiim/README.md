@@ -98,9 +98,10 @@ level.
 
 Only official speakers play. They support the player queue (`ENQUEUE`): the current item goes out
 with `play_media`, and the next one is handed over in advance with UPnP `SetNextAVTransportURI`,
-for gapless playback. The device gets the stream URL from `resolve_stream_url` with DIDL-Lite
-metadata. That metadata says whether the URL is served as a file, which a device can ask for in
-parts.
+for gapless playback. The event that reports the device went on to that next stream brings no
+position, so the position starts at 0 then. The device gets the stream URL from `resolve_stream_url`
+with DIDL-Lite metadata. That metadata says whether the URL is served as a file, which a device can
+ask for in parts.
 
 The speaker fetches files (`FETCHES_FILES`): it pauses, resumes and seeks by asking for a part of
 the track. It also seeks in a file by itself (`can_seek_in_file`), so a seek in such an item goes

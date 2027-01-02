@@ -90,7 +90,7 @@ FOLLOWING_THE_SETTING: list[Any] = [
     pytest.param(
         RaumfeldPlayer, {"_attr_group_members": []}, DEFAULT_LEVELS, LOSSLESS, id="raumfeld"
     ),
-    pytest.param(MediaAssistantPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="roku"),
+    pytest.param(MediaAssistantPlayer, {}, DEFAULT_LEVELS, LOSSLESS, id="roku"),
     pytest.param(WiimPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="wiim"),
     pytest.param(LinkPlayPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="wiim_linkplay"),
     pytest.param(YandexStationPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="yandex_station"),
