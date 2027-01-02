@@ -939,56 +939,67 @@ async def test_external_step_callback_roundtrip(flow_mass: MusicAssistant) -> No
     await _wait_for(lambda: callback_path not in registered_routes)
 
 
+_HOME = "http://test.local:8095"
+_EXTERNAL = "https://ma.example.org"
+_REMOTE_ID = "KDMFRYEYL3GH6YCBRKXQZRNLLA"
+
+
 @pytest.mark.parametrize(
-    ("transport", "request_host", "external_url", "server_url", "remote"),
+    ("transport", "request_host", "external_url", "remote_access", "server_url", "remote"),
     [
         pytest.param(
-            AuthTransport.DIRECT,
-            "test.local:8095",
-            None,
-            "http://test.local:8095",
-            False,
-            id="home",
+            AuthTransport.DIRECT, "test.local:8095", _EXTERNAL, True, _HOME, False, id="home"
         ),
         pytest.param(
-            AuthTransport.DIRECT,
-            "test.local:8095",
-            "https://ma.example.org",
-            "http://test.local:8095",
-            False,
-            id="home-with-external-url",
+            AuthTransport.DIRECT, "ma.example.org", _EXTERNAL, True, _EXTERNAL, False, id="external"
         ),
         pytest.param(
-            AuthTransport.DIRECT,
-            "ma.example.org",
-            "https://ma.example.org",
-            "https://ma.example.org",
+            AuthTransport.REMOTE, "127.0.0.1:8095", None, True, _HOME, True, id="remote-access"
+        ),
+        pytest.param(
+            AuthTransport.REMOTE,
+            "127.0.0.1:8095",
+            _EXTERNAL,
+            True,
+            _EXTERNAL,
+            True,
+            id="remote-access-with-external-url",
+        ),
+        pytest.param(
+            AuthTransport.INGRESS,
+            "homeassistant.local:8123",
+            _EXTERNAL,
+            True,
+            _HOME,
             False,
-            id="external-url",
+            id="home-assistant-at-home",
         ),
         pytest.param(
             AuthTransport.INGRESS,
             "ha.example.org",
-            "https://ma.example.org",
-            "http://test.local:8095",
-            False,
-            id="ingress",
-        ),
-        pytest.param(
-            AuthTransport.REMOTE,
-            "127.0.0.1:8095",
             None,
-            "http://test.local:8095",
             True,
-            id="remote-access",
+            _HOME,
+            True,
+            id="home-assistant-away",
         ),
         pytest.param(
-            AuthTransport.REMOTE,
-            "127.0.0.1:8095",
-            "https://ma.example.org",
-            "https://ma.example.org",
-            True,
-            id="remote-access-with-external-url",
+            AuthTransport.INGRESS,
+            "ha.example.org",
+            _EXTERNAL,
+            False,
+            _EXTERNAL,
+            False,
+            id="home-assistant-away-with-external-url",
+        ),
+        pytest.param(
+            AuthTransport.INGRESS,
+            "ha.example.org",
+            None,
+            False,
+            _HOME,
+            False,
+            id="home-assistant-away-without-a-way-in",
         ),
     ],
 )
@@ -997,6 +1008,7 @@ async def test_callback_follows_the_connection_of_the_user(
     transport: AuthTransport,
     request_host: str,
     external_url: str | None,
+    remote_access: bool,
     server_url: str,
     remote: bool,
 ) -> None:
@@ -1006,7 +1018,7 @@ async def test_callback_follows_the_connection_of_the_user(
     webserver.get_auth_callback_base = partial(
         WebserverController.get_auth_callback_base, webserver
     )
-    webserver.remote_access = SimpleNamespace(remote_id="KDMFRYEYL3GH6YCBRKXQZRNLLA")
+    webserver.remote_access = SimpleNamespace(remote_id=_REMOTE_ID, is_connected=remote_access)
     client = SimpleNamespace(auth_transport=transport, request_host=request_host)
     webserver.auth = SimpleNamespace(get_calling_client=lambda: client)
     set_current_client_id("client-of-the-user")
@@ -1019,7 +1031,7 @@ async def test_callback_follows_the_connection_of_the_user(
     session = flow_mass.config._setup_flows[step.flow_id].session
     callback_path = f"/setup_flow/callback/{step.flow_id}"
     assert step.url == (
-        f"https://app.music-assistant.io/setup/callback/?flow=KDMFRYEYL3GH6YCBRKXQZRNLLA.{step.flow_id}"
+        f"https://app.music-assistant.io/setup/callback/?flow={_REMOTE_ID}.{step.flow_id}"
         if remote
         else f"{server_url}{callback_path}"
     )

@@ -174,8 +174,8 @@ class SetupSession:
             that of the provider of the flow (``provider.<domain>``).
         :param server_url: The URL of this server the browser of the user can open; by default
             the Internal URL.
-        :param remote_id: The Remote ID of this server when the user is connected over Remote
-            Access, None otherwise.
+        :param remote_id: The Remote ID of this server when a sign-in has to come back over
+            Remote Access, None otherwise.
         """
         self.mass = mass
         self.flow_id = flow_id
@@ -205,8 +205,8 @@ class SetupSession:
         """
         Return the URL of this server (without trailing slash) for pages the flow serves itself.
 
-        Over Remote Access without an External URL this is the Internal URL, which the user can
-        only open at home.
+        Away from home without an External URL this is the Internal URL, which the user can only
+        open at home.
         """
         return self._server_url or self.mass.webserver.base_url
 

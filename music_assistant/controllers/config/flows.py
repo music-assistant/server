@@ -53,7 +53,11 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
 )
 from music_assistant.controllers.config.troubleshoot.player import get_group_leader_values
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.util import import_module_in_thread, load_provider_module
+from music_assistant.helpers.util import (
+    import_module_in_thread,
+    is_public_url,
+    load_provider_module,
+)
 from music_assistant.models.setup_flow import (
     AbortFlow,
     FlowReason,
@@ -577,11 +581,7 @@ class SetupFlowMixin:
         # imported here: the webserver helpers pull in the full auth stack,
         # which must not be imported with the config controller at startup
         from music_assistant.controllers.webserver.helpers.auth_middleware import (  # noqa: PLC0415
-            get_current_client_id,
             get_current_user,
-        )
-        from music_assistant.controllers.webserver.helpers.login_flow import (  # noqa: PLC0415
-            AuthTransport,
         )
 
         # the flow belongs to the user starting it; no user context means the
@@ -596,17 +596,7 @@ class SetupFlowMixin:
         ):
             await self._abort_flow(existing_flow, reason="replaced")
         flow_id = uuid4().hex
-        # a sign-in at a service has to come back to an address the user can open from where
-        # they are now, which the connection of their client tells
-        server_url: str | None = None
-        remote_id: str | None = None
-        if get_current_client_id() and (client := self.mass.webserver.auth.get_calling_client()):
-            webserver = self.mass.webserver
-            server_url = webserver.get_auth_callback_base(
-                client.auth_transport, request_host=client.request_host
-            )
-            if client.auth_transport is AuthTransport.REMOTE:
-                remote_id = webserver.remote_access.remote_id
+        server_url, remote_id = self._get_addresses_for_user()
         session = SetupSession(
             self.mass,
             flow_id,
@@ -627,6 +617,36 @@ class SetupFlowMixin:
             await self._abort_flow(flow, reason="internal_error")
             raise SetupFailedError("Setup flow did not produce a first step")
         return step
+
+    def _get_addresses_for_user(self) -> tuple[str | None, str | None]:
+        """
+        Return the server URL and the Remote ID that work from where the calling user is.
+
+        Each is None when it does not apply, as both are for a flow the server starts itself.
+        """
+        # imported here for the same reason as in _start_flow
+        from music_assistant.controllers.webserver.helpers.auth_middleware import (  # noqa: PLC0415
+            get_current_client_id,
+        )
+        from music_assistant.controllers.webserver.helpers.login_flow import (  # noqa: PLC0415
+            AuthTransport,
+        )
+
+        if not get_current_client_id():
+            return None, None
+        webserver = self.mass.webserver
+        if not (client := webserver.auth.get_calling_client()):
+            return None, None
+        transport = client.auth_transport
+        # Home Assistant opened on an internet address says nothing about where the user is, so
+        # use an address that works anywhere
+        if transport is AuthTransport.INGRESS and is_public_url(f"https://{client.request_host}"):
+            transport = AuthTransport.REMOTE
+        server_url = webserver.get_auth_callback_base(transport, request_host=client.request_host)
+        remote_access = webserver.remote_access
+        if transport is AuthTransport.REMOTE and remote_access.is_connected:
+            return server_url, remote_access.remote_id
+        return server_url, None
 
     async def _run_flow(
         self, flow: ActiveSetupFlow, flow_coro: Callable[[SetupSession], Awaitable[Any]]

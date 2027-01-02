@@ -902,8 +902,9 @@ where they are, so it follows the connection of the client that started the setu
 | --- | --- |
 | The Internal URL | `/setup_flow/callback/<flow id>` on the Internal URL |
 | The External URL | `/setup_flow/callback/<flow id>` on the External URL |
-| Home Assistant Ingress | `/setup_flow/callback/<flow id>` on the Internal URL |
 | Remote Access | `https://app.music-assistant.io/setup/callback/?flow=<Remote ID>.<flow id>` |
+| Home Assistant Ingress, opened on a local address | `/setup_flow/callback/<flow id>` on the Internal URL |
+| Home Assistant Ingress, opened on an internet address | The page of Remote Access while that is connected, else the External URL, else the Internal URL |
 
 The page on app.music-assistant.io connects to the server over WebRTC and requests the callback path
 with an `http-proxy-request`. That needs no sign-in, since the browser that comes back from the
@@ -913,7 +914,7 @@ server, so it asks the user to confirm before it delivers anything. The gateway 
 a proxied request out of its log, as it holds the authorization code.
 
 A sign-in page that the server serves itself (Apple Music, Alexa) is on `SetupSession.server_url`.
-Over Remote Access without an External URL that is the Internal URL, so these two only work at home.
+Away from home without an External URL that is the Internal URL, so these two only work at home.
 
 ### ICE Servers (STUN/TURN)
 
