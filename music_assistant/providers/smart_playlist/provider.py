@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import random
 import uuid as _uuid
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -38,7 +37,6 @@ from music_assistant_models.errors import (
     UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import (
-    Album,
     BrowseFolder,
     ItemMapping,
     MediaItemType,
@@ -120,7 +118,6 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
     _unregister_handles: list[Callable[[], None]]
     _flush_lock: asyncio.Lock
     _rules_update_lock: asyncio.Lock
-    _dynamic_album_feed_orders: dict[tuple[str, str | None], tuple[tuple[str, ...], list[str]]]
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -144,7 +141,6 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         self._unregister_handles = []
         self._flush_lock = asyncio.Lock()
         self._rules_update_lock = asyncio.Lock()
-        self._dynamic_album_feed_orders = {}
         self._rules_dir = os.path.join(self.mass.storage_path, "smart_playlists")
         if not await asyncio.to_thread(os.path.exists, self._rules_dir):
             await asyncio.to_thread(os.makedirs, self._rules_dir, exist_ok=True)
@@ -338,41 +334,6 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
             return await self._playlist_sample(resolved_id, rules)
         finally:
             _evaluating_playlists.reset(token)
-
-    async def has_dynamic_playlist_album_feed(self, prov_playlist_id: str) -> bool:
-        """
-        Return whether this dynamic playlist can safely feed complete albums.
-
-        :param prov_playlist_id: Provider-scoped playlist id.
-        """
-        _resolved_id, rules = await self._resolve_rules_for_playlist_id(prov_playlist_id)
-        if rules is None or not await self._supports_dynamic_album_feed(rules):
-            return False
-        visible_rules = await self._for_current_user(rules)
-        return await self._supports_dynamic_album_feed(visible_rules)
-
-    async def get_dynamic_playlist_album(self, prov_playlist_id: str) -> Album | None:
-        """
-        Return the next selected album for a compatible dynamic playlist.
-
-        :param prov_playlist_id: Provider-scoped playlist id.
-        """
-        resolved_id, rules = await self._resolve_rules_for_playlist_id(prov_playlist_id)
-        if rules is None or not await self._supports_dynamic_album_feed(rules):
-            return None
-        visible_rules = await self._for_current_user(rules)
-        if not await self._supports_dynamic_album_feed(visible_rules):
-            return None
-
-        source_uris = list(dict.fromkeys(visible_rules.source_uris))
-        user = get_current_user()
-        user_id = user.user_id if user else None
-        uri = self._next_dynamic_album_source_uri(resolved_id, user_id, source_uris)
-        async with self.mass.cache.handle_refresh(False):
-            album = await self.mass.music.get_item_by_uri(uri)
-        if not isinstance(album, Album):
-            raise InvalidDataError(f"Smart playlist album source {uri} did not resolve to an album")
-        return album
 
     # --- API commands ---
 
@@ -842,7 +803,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         )
 
     async def _reconcile_library(self) -> None:
-        """Restore missing smart playlists and update compatible album playlists."""
+        """Re-add smart playlists that are missing from the library (e.g. after a DB reset)."""
         for playlist_id in list(self._rules_store):
             await asyncio.sleep(0)
             try:
@@ -853,16 +814,6 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                         playlist_id, self.instance_id
                     )
                     if existing is not None:
-                        if (
-                            not existing.is_dynamic
-                            and rules.preserve_source_order
-                            and await self._supports_dynamic_album_feed(rules)
-                        ):
-                            await self._update_playlist_description(
-                                existing.item_id,
-                                existing.metadata.description,
-                                is_dynamic=True,
-                            )
                         continue
                     self.logger.info(
                         "Re-adding missing smart playlist '%s' to library", playlist_id
@@ -959,9 +910,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 )
             },
         )
-        playlist.is_dynamic = rules.is_dynamic and (
-            not rules.preserve_source_order or await self._supports_dynamic_album_feed(rules)
-        )
+        playlist.is_dynamic = rules.is_dynamic and not rules.preserve_source_order
         playlist.metadata = MediaItemMetadata(
             description=self._description_for(playlist_id, rules),
             images=await self._images_for(playlist_id, library_item),
@@ -1117,64 +1066,6 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 missing.add(uri)
         return missing
 
-    async def _supports_dynamic_album_feed(self, rules: SmartPlaylistRules) -> bool:
-        """Check whether complete-album playback preserves the rules' meaning."""
-        if (
-            not rules.is_dynamic
-            or not rules.source_uris
-            or rules.source_folder_paths
-            or self._has_track_filters(rules)
-        ):
-            return False
-        for uri in dict.fromkeys(rules.source_uris):
-            await asyncio.sleep(0)
-            media_type, _provider, _item_id = await parse_uri(uri)
-            if media_type != MediaType.ALBUM:
-                return False
-        return True
-
-    def _has_track_filters(self, rules: SmartPlaylistRules) -> bool:
-        """Return whether selected albums would need per-track filtering."""
-        return any(
-            (
-                rules.all_seed_uris(),
-                rules.genre_ids,
-                rules.artist_ids,
-                rules.album_ids,
-                rules.folder_paths,
-                rules.favorites_only,
-                rules.exclude_favorites,
-                rules.min_popularity is not None,
-                rules.year_from is not None,
-                rules.year_to is not None,
-                rules.excluded_artist_ids,
-                rules.excluded_album_ids,
-                rules.excluded_track_uris,
-                rules.excluded_genre_ids,
-                rules.album_types,
-                rules.excluded_album_types,
-                rules.explicit is not None,
-                rules.min_duration is not None,
-                rules.max_duration is not None,
-                rules.last_played_before_value is not None,
-                rules.last_played_before_unit is not None,
-            )
-        )
-
-    def _next_dynamic_album_source_uri(
-        self, playlist_id: str, user_id: str | None, source_uris: list[str]
-    ) -> str:
-        """Select albums in a shuffled cycle so refills do not immediately repeat one."""
-        key = (playlist_id, user_id)
-        source_order = tuple(source_uris)
-        previous_sources, remaining = self._dynamic_album_feed_orders.get(key, ((), []))
-        if previous_sources != source_order or not remaining:
-            remaining = list(source_uris)
-            random.shuffle(remaining)
-        uri = remaining.pop()
-        self._dynamic_album_feed_orders[key] = (source_order, remaining)
-        return uri
-
     def _description_for(self, playlist_id: str, rules: SmartPlaylistRules) -> str:
         """Return the stored AI description when enabled, else the rules summary."""
         if self.config.get_value(CONF_AI_DESCRIPTIONS) and (
@@ -1326,11 +1217,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 await self._update_playlist_description(
                     library_item.item_id,
                     self._description_for(playlist_id, rules),
-                    is_dynamic=rules.is_dynamic
-                    and (
-                        not rules.preserve_source_order
-                        or await self._supports_dynamic_album_feed(rules)
-                    ),
+                    is_dynamic=rules.is_dynamic and not rules.preserve_source_order,
                 )
             saved = True
         finally:
