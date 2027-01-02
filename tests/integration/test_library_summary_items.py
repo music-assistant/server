@@ -115,7 +115,7 @@ def _sorted_provider_mappings(item_dict: dict[str, Any]) -> list[dict[str, Any]]
 
 
 async def _seed_playlist_and_radio(mass: MusicAssistant) -> None:
-    """Add a playlist and radio station to the library (the test provider syncs neither)."""
+    """Add a playlist and radio station to the library (the test provider syncs no radio stations)."""
     test_prov = mass.get_provider("test")
     assert test_prov is not None
     image = MediaItemImage(

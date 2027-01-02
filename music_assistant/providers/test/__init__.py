@@ -175,7 +175,7 @@ class TestProvider(MusicProvider):
                 key=CONF_KEY_NUM_AUDIOBOOKS,
                 type=ConfigEntryType.INTEGER,
                 label="Number of (test) audiobooks",
-                description="Number of test audiobooks to generate",
+                description="Number of test audiobooks to generate, besides the six in nested series",
                 default_value=20,
                 required=False,
             ),
