@@ -48,7 +48,10 @@ from music_assistant.constants import (
     MEDIA_ITEM_DB_TABLES,
     VACUUM_MIN_RECLAIM_RATIO,
 )
-from music_assistant.controllers.music.constants import DB_SCHEMA_VERSION
+from music_assistant.controllers.music.constants import (
+    AUDIOBOOK_COLLECTIONS_SQL,
+    DB_SCHEMA_VERSION,
+)
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.controllers.music.migrations import (
     migrate_database,
@@ -715,6 +718,13 @@ class MusicDatabaseSetupMixin:
             await self.database.execute(
                 f"CREATE INDEX IF NOT EXISTS {db_table}_last_played_idx on {db_table}(last_played);"
             )
+
+        # the collections of all audiobooks, readable without loading their metadata
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_AUDIOBOOKS}_collections_idx "
+            f"ON {DB_TABLE_AUDIOBOOKS}({AUDIOBOOK_COLLECTIONS_SQL}) "
+            f"WHERE {AUDIOBOOK_COLLECTIONS_SQL} IS NOT NULL;"
+        )
 
         # indexes on provider_mappings table
         await self.database.execute(

@@ -77,6 +77,7 @@ from music_assistant.constants import (
     CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_AUDIOBOOKS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -86,8 +87,11 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.music.bookmarks import BookmarksController
 from music_assistant.controllers.music.constants import (
+    AUDIOBOOK_COLLECTIONS_SQL,
     BROWSE_CACHE_EXPIRATION,
     CACHE_CATEGORY_SEARCH_RESULTS,
+    COLLECTION_SEQUENCE_IS_NUMERIC_SQL,
+    COLLECTION_SEQUENCE_ORDER_SQL,
     CONF_BOUND_ACCOUNT_ID,
     CONF_DELETED_PROVIDERS,
     CONF_GENRE_REBUILD_DUE,
@@ -357,6 +361,75 @@ _PLAYLOG_ENTRY_JOIN = (
     "AND l.media_type = p.media_type AND l.provider_instance = p.provider "
     "AND l.provider_item_id = p.item_id"
 )
+
+_USER_AUDIOBOOK_PROGRESS = (
+    "p.provider = 'library' AND p.media_type = 'audiobook' AND p.userid = :userid"
+)
+# Selects the next audiobook of each collection a user can continue, with the columns of the
+# in progress query. That is a collection with a finished audiobook and none in progress; its
+# next audiobook is the first unfinished one after the one finished last.
+_NEXT_IN_COLLECTION_QUERY = f"""
+SELECT CAST(a.item_id AS TEXT) AS item_id, 'audiobook' AS media_type, a.name, NULL AS image,
+    'library' AS provider, MAX(next_book.timestamp) AS timestamp,
+    CAST(a.item_id AS TEXT) AS entry_item_id, 'library' AS entry_provider
+FROM (
+    WITH
+        started AS (
+            SELECT json_extract(iter_coll.value, '$.title') AS collection_title,
+                MAX(p.timestamp) FILTER (WHERE p.fully_played = 1) AS timestamp
+            FROM {DB_TABLE_MEDIA_PROGRESS} p
+            JOIN {DB_TABLE_AUDIOBOOKS} a ON a.item_id = CAST(p.item_id AS INTEGER),
+                json_each({AUDIOBOOK_COLLECTIONS_SQL}) AS iter_coll
+            WHERE {_USER_AUDIOBOOK_PROGRESS}
+            GROUP BY collection_title
+            HAVING MAX(p.fully_played = 1)
+                AND NOT MAX(COALESCE(p.fully_played, 0) = 0 AND p.seconds_played > 0)
+        ),
+        -- read from the collections index only. Materialized, so the lookups per book
+        -- below only run for the started collections
+        book AS MATERIALIZED (
+            SELECT a.item_id, started.collection_title, started.timestamp,
+                json_extract(iter_coll.value, '$.sequence') AS collection_sequence,
+                {COLLECTION_SEQUENCE_IS_NUMERIC_SQL} AS collection_sequence_is_numeric
+            FROM {DB_TABLE_AUDIOBOOKS} a
+            CROSS JOIN json_each({AUDIOBOOK_COLLECTIONS_SQL}) AS iter_coll
+            CROSS JOIN started
+                ON started.collection_title = json_extract(iter_coll.value, '$.title')
+            WHERE {AUDIOBOOK_COLLECTIONS_SQL} IS NOT NULL
+        ),
+        ordered AS (
+            SELECT item_id, collection_title, timestamp, finished_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY collection_title
+                    ORDER BY {COLLECTION_SEQUENCE_ORDER_SQL}, item_id
+                ) AS position
+            FROM (
+                SELECT book.*, a.name AS media_name, (
+                    SELECT p.timestamp FROM {DB_TABLE_MEDIA_PROGRESS} p
+                    WHERE p.item_id = CAST(book.item_id AS TEXT) AND {_USER_AUDIOBOOK_PROGRESS}
+                    AND p.fully_played = 1
+                ) AS finished_at
+                FROM book CROSS JOIN {DB_TABLE_AUDIOBOOKS} a ON a.item_id = book.item_id
+            )
+        )
+    SELECT item_id, timestamp, MIN(position)
+    FROM (
+        SELECT *, MAX(position) FILTER (WHERE finished_at = timestamp)
+            OVER (PARTITION BY collection_title) AS last_finished_position
+        FROM ordered
+    ) candidate
+    WHERE finished_at IS NULL AND position > last_finished_position AND EXISTS (
+        SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} m
+        WHERE m.item_id = candidate.item_id AND m.media_type = 'audiobook'
+        AND m.available = 1 AND m.in_library = 1
+        -- unary + keeps the planner on the item_id index
+        AND +m.provider_instance IN :collection_instances
+    )
+    GROUP BY collection_title
+) next_book
+CROSS JOIN {DB_TABLE_AUDIOBOOKS} a ON a.item_id = next_book.item_id
+GROUP BY a.item_id
+"""
 
 
 # Selects pairs of library track rows that are likely the same recording held twice,
@@ -1420,7 +1493,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
     @api_command("music/in_progress_items", required_scope=Scope.LIBRARY_READ)
     async def in_progress_items(
-        self, limit: int = 10, all_users: bool = False, providers: list[str] | None = None
+        self,
+        limit: int = 10,
+        all_users: bool = False,
+        providers: list[str] | None = None,
+        include_next_in_collection: bool = False,
     ) -> list[ItemMapping]:
         """
         Return a list of the Audiobooks and PodcastEpisodes that are in progress.
@@ -1431,6 +1508,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param providers: Restrict results to items reachable through one of these provider
             instance ids (OR semantics). None applies no filter; an explicit empty list
             returns no items.
+        :param include_next_in_collection: Also include the next audiobook of each collection
+            the current user finished an audiobook of and has none in progress of. Ignored
+            with all_users.
         """
         if providers is not None and not providers:
             return []
@@ -1448,7 +1528,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # We then need to check the provider mappings table.
         one_week_ago = int(utc_timestamp()) - (7 * 86400)
         query = (
-            "SELECT p.item_id, p.media_type, p.name, p.image, p.provider, "
+            "SELECT p.item_id, p.media_type, p.name, p.image, p.provider, p.timestamp, "
             f"{_PLAYLOG_ENTRY_COLUMNS} "
             f"FROM {DB_TABLE_MEDIA_PROGRESS} p {_PLAYLOG_ENTRY_JOIN} "
             "WHERE p.media_type IN ('audiobook', 'podcast_episode') "
@@ -1483,6 +1563,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 ") "
                 f"AND p.userid = '{user.user_id}' "
             )
+            if include_next_in_collection:
+                instances = set(available_providers)
+                if visible is not None:
+                    instances.intersection_update(visible)
+                if providers is not None:
+                    instances.intersection_update(providers)
+                params["collection_instances"] = list(instances)
+                params["userid"] = user.user_id
+                query += f"UNION ALL {_NEXT_IN_COLLECTION_QUERY} "
         else:
             # for a library item, we still have to verify via the provider mapping table
             # that the provider is available

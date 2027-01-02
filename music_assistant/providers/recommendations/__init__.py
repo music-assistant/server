@@ -118,7 +118,11 @@ class LibraryRecommendationsProvider(PluginProvider):
         """Get all library recommendation rows, without items."""
         return [
             _folder(
-                LibraryRowID.IN_PROGRESS, "In progress", "in_progress_items", "mdi-motion-play"
+                LibraryRowID.IN_PROGRESS,
+                "In progress",
+                "in_progress_items",
+                "mdi-motion-play",
+                supports_include_next_in_collection=True,
             ),
             _folder(
                 LibraryRowID.RECENTLY_PLAYED,
@@ -234,6 +238,7 @@ class LibraryRecommendationsProvider(PluginProvider):
         providers: list[str] | None = None,
         limit: int = 10,
         random_seed: int | None = None,
+        include_next_in_collection: bool = False,
     ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
         """
         Get the items for a single library recommendation row.
@@ -244,13 +249,19 @@ class LibraryRecommendationsProvider(PluginProvider):
             applies no filter.
         :param limit: The maximum number of items to return.
         :param random_seed: Keep the order of a random row stable across pages.
+        :param include_next_in_collection: Also list the next audiobook of each collection the
+            user can continue, on the in progress row.
         """
         if providers is not None and not providers:
             return UniqueList()
         items: Sequence[MediaItemType | ItemMapping | BrowseFolder]
         match item_id:
             case LibraryRowID.IN_PROGRESS:
-                items = await self.mass.music.in_progress_items(limit=limit, providers=providers)
+                items = await self.mass.music.in_progress_items(
+                    limit=limit,
+                    providers=providers,
+                    include_next_in_collection=include_next_in_collection,
+                )
             case LibraryRowID.RECENTLY_PLAYED:
                 items = await self.mass.music.recently_played(
                     limit=limit,
@@ -455,6 +466,7 @@ def _folder(
     icon: str,
     enabled_by_default: bool = True,
     supports_hide_played: bool = False,
+    supports_include_next_in_collection: bool = False,
 ) -> RecommendationFolder:
     """Create a recommendation folder metadata object."""
     return RecommendationFolder(
@@ -467,6 +479,7 @@ def _folder(
         uri=f"library://folder/{item_id.value}",
         supports_provider_filter=True,
         supports_hide_played=supports_hide_played,
+        supports_include_next_in_collection=supports_include_next_in_collection,
     )
 
 
