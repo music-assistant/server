@@ -515,12 +515,18 @@ class AlexaPlayer(PlayerProtocol):
                 **self._track_timing(media),
             }
 
-            # store last pushed values
+            # store last pushed values, before the push so that an update meanwhile is no repeat
             self._last_meta_checksum = meta_checksum
 
-            await api_request(
-                self.provider, "/ma/push-url", method="POST", json_data=payload, timeout=10
-            )
+            try:
+                await api_request(
+                    self.provider, "/ma/push-url", method="POST", json_data=payload, timeout=10
+                )
+            except Exception:
+                # the next update sends them again, unless newer ones are on their way
+                if self._last_meta_checksum == meta_checksum:
+                    self._last_meta_checksum = None
+                raise
 
         self.mass.create_task(
             _upload_metadata(), task_name=f"alexa_upload_metadata_{self.protocol_id}"
