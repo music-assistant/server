@@ -800,6 +800,47 @@ async def _incoming_overlap_stream(
         yield part
 
 
+def _has_expired(streamdetails: StreamDetails) -> bool:
+    """Return whether the time its provider gave the stream details has passed."""
+    return streamdetails.created_at + streamdetails.expiration <= time.time()
+
+
+def _serves_from_buffer(streamdetails: StreamDetails, seek_position_ms: int) -> bool:
+    """Return whether an item plays from the buffer it has, without opening its source."""
+    audio_buffer: AudioBuffer | None = streamdetails.buffer
+    return (
+        audio_buffer is not None
+        and not audio_buffer.has_error
+        and audio_buffer.is_valid(seek_position_ms)
+    )
+
+
+def _renew_source(streamdetails: StreamDetails, fresh: StreamDetails) -> None:
+    """
+    Point stream details at the source of fresh ones, and keep everything else they hold.
+
+    :param streamdetails: The stream details to update.
+    :param fresh: The stream details the provider gave for the same item just now.
+    """
+    streamdetails.stream_type = fresh.stream_type
+    streamdetails.audio_format = fresh.audio_format
+    streamdetails.decoded_audio_format = fresh.decoded_audio_format
+    streamdetails.path = fresh.path
+    streamdetails.data = (
+        keep_title_state(streamdetails.data, fresh.data)
+        if streamdetails.media_type == MediaType.RADIO
+        else fresh.data
+    )
+    streamdetails.size = fresh.size
+    streamdetails.extra_input_args = fresh.extra_input_args
+    streamdetails.decryption_key = fresh.decryption_key
+    streamdetails.verify_ssl = fresh.verify_ssl
+    streamdetails.can_seek = fresh.can_seek
+    streamdetails.allow_seek = fresh.allow_seek
+    streamdetails.expiration = fresh.expiration
+    streamdetails.created_at = fresh.created_at
+
+
 class _StartGain(NamedTuple):
     """The gain in dB an item starts at, and the one its estimated loudness asks for, if any."""
 
@@ -5171,10 +5212,8 @@ class StreamsAudio:
         allowed, preferred_providers = sources.allowed, sources.preferred
 
         # reuse if the buffer can serve this seek position (fast seek path)
-        buffered = bool(
-            queue_item.streamdetails
-            and queue_item.streamdetails.buffer
-            and queue_item.streamdetails.buffer.is_valid(int(seek_position * 1000))
+        buffered = queue_item.streamdetails is not None and _serves_from_buffer(
+            queue_item.streamdetails, int(seek_position * 1000)
         )
         if (
             queue_item.streamdetails
@@ -5188,8 +5227,7 @@ class StreamsAudio:
             and (
                 buffered
                 # or reuse if streamdetails hasn't expired yet (new buffer will be created)
-                or (queue_item.streamdetails.created_at + queue_item.streamdetails.expiration)
-                > time.time()
+                or not _has_expired(queue_item.streamdetails)
             )
         ):
             streamdetails = queue_item.streamdetails
@@ -5385,6 +5423,15 @@ class StreamsAudio:
         prefer_album_loudness = bool(
             initial_streamdetails and initial_streamdetails.prefer_album_loudness
         )
+        if (
+            initial_streamdetails is not None
+            and queue_item.media_item is not None
+            and _has_expired(initial_streamdetails)
+            and not _serves_from_buffer(initial_streamdetails, seek_position_ms)
+        ):
+            initial_streamdetails = await self._refresh_stream_details(
+                queue_item, initial_streamdetails, seek_position_ms
+            )
         # what left the queue's scope gives its audio, and the slot of its source, up first
         self.mass.player_queues.release_unneeded_audio(queue_item.queue_id)
         sources = await playback_sources(self.mass, queue_item)
@@ -5456,12 +5503,7 @@ class StreamsAudio:
             assert streamdetails is not None  # for type checking
             # an item that resumes from its own buffer (the reuse check of get_buffer) opens
             # no new source, so a held slot is nothing to refuse it over
-            own_buffer = streamdetails.buffer
-            resumes = (
-                own_buffer is not None
-                and not own_buffer.has_error
-                and own_buffer.is_valid(seek_position_ms)
-            )
+            resumes = _serves_from_buffer(streamdetails, seek_position_ms)
             if not resumes:
                 # what holds a slot of this provider and is needed by nothing gives it up
                 # first. Everything below is decided after that wait, so it counts what is
@@ -5634,6 +5676,42 @@ class StreamsAudio:
                 # failure: restore the blocked details and spend the rest of the budget there
                 queue_item.streamdetails = last_failed_streamdetails
                 final_pass = True
+
+    async def _refresh_stream_details(
+        self, queue_item: QueueItem, streamdetails: StreamDetails, seek_position_ms: int
+    ) -> StreamDetails:
+        """
+        Fetch the expired stream details of a queue item again, to open its source with.
+
+        :param queue_item: The queue item, which gets the details that are returned.
+        :param streamdetails: The expired stream details of the item.
+        :param seek_position_ms: Position in milliseconds the source is opened for.
+        :return: The given stream details, renewed in place, or new ones when another source
+            serves the item now.
+        :raises AudioError: If no stream details can be had.
+        """
+        item_start = streamdetails.seek_position
+        try:
+            fresh = await self.get_stream_details(
+                queue_item,
+                seek_position=seek_position_ms // 1000,
+                fade_in=streamdetails.fade_in,
+                prefer_album_loudness=streamdetails.prefer_album_loudness,
+            )
+        except AudioError:
+            raise
+        except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
+            raise AudioError(
+                f"Unable to refresh the stream details of {queue_item.name} ({type(err).__name__})"
+            ) from err
+        # the source can be opened further on than where this play of the item started
+        fresh.seek_position = item_start
+        if fresh.uri != streamdetails.uri:
+            return fresh
+        # the loudness, the gain and the play in progress are all kept with these details
+        _renew_source(streamdetails, fresh)
+        queue_item.streamdetails = streamdetails
+        return streamdetails
 
     def _may_release_audio(self, queue_item: QueueItem, audio_buffer: AudioBuffer) -> bool:
         """
@@ -6241,10 +6319,7 @@ class StreamsAudio:
             )
         await self._radio.resolve_radio_stream_details(fresh)
         # updated in place: the queue item holds these details, metadata callback included
-        streamdetails.path = fresh.path
-        streamdetails.stream_type = fresh.stream_type
-        streamdetails.audio_format = fresh.audio_format
-        streamdetails.data = keep_title_state(streamdetails.data, fresh.data)
+        _renew_source(streamdetails, fresh)
 
     def _report_crossfade_mode(
         self,
