@@ -655,12 +655,12 @@ class AudibleHelper:
         stored = await self.mass.music.artists.get_library_item_by_prov_id(
             prov_artist_id, self.provider_instance
         )
+        # another spelling of the name may be the one that carries the ASIN
         asin = next(
             (
                 mapping.details
                 for mapping in (stored.provider_mappings if stored else ())
-                if mapping.item_id == prov_artist_id
-                and mapping.provider_instance == self.provider_instance
+                if mapping.provider_domain == self.provider_domain and mapping.details
             ),
             None,
         )

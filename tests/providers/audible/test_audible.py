@@ -844,11 +844,11 @@ async def test_unknown_artist_id_is_not_found(helper: AudibleHelper, artist_id: 
     ("author", "picture", "biography"),
     [
         (
-            {"name": "Jane Doe", "profile_image_url": "https://img/jane.jpg", "bio": "Writes."},
-            "https://img/jane.jpg",
+            {"name": "J.R. Doe", "profile_image_url": "https://img/doe.jpg", "bio": "Writes."},
+            "https://img/doe.jpg",
             "Writes.",
         ),
-        ({"name": "Jane Doe"}, None, None),
+        ({"name": "J.R. Doe"}, None, None),
     ],
     ids=["known", "without-details"],
 )
@@ -872,8 +872,9 @@ async def test_author_details_are_requested_once(
     }
     library = [
         # only the second book carries the id of the author
-        {**book, "asin": "book_1", "authors": [{"name": "Jane Doe"}]},
-        {**book, "asin": "book_2", "authors": [{"asin": "author_1", "name": "Jane Doe"}]},
+        {**book, "asin": "book_1", "authors": [{"name": "J.R. Doe"}]},
+        {**book, "asin": "book_2", "authors": [{"asin": "author_1", "name": "J.R. Doe"}]},
+        {**book, "asin": "book_3", "authors": [{"name": "J. R. Doe"}]},
     ]
     music_mass.metadata.locale = "de_DE"  # type: ignore[misc]
     author_requests: list[tuple[str, str]] = []
@@ -890,8 +891,8 @@ async def test_author_details_are_requested_once(
     await provider._sync_library_audiobooks()
     assert author_requests == []
 
-    for _ in range(2):
-        artist = await provider.get_artist("author:Jane Doe")
+    for name in ("J.R. Doe", "J. R. Doe"):
+        artist = await provider.get_artist(f"author:{name}")
         assert artist.metadata.description == biography
         assert (artist.image.path if artist.image else None) == picture
     await provider.get_artist("narrator:John Roe")
