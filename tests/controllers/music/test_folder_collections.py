@@ -543,6 +543,25 @@ async def test_playing_an_author_follows_the_nested_order(mass: MusicAssistant) 
     assert [x.name for x in played] == ["First book", "Arc book", "Last book"]
 
 
+async def test_playing_an_author_includes_a_book_that_left_its_account(
+    mass: MusicAssistant,
+) -> None:
+    """A book still in the library of another account plays, though its series leaves it out."""
+    for name, sequence in (("Book 1", "1"), ("Book 2", "2")):
+        entry = MediaItemCollection(title="Saga", provider_instance=ACCOUNT_A, sequence=sequence)
+        book = _item(Audiobook, name, [entry], (ACCOUNT_A, ACCOUNT_B))
+        for mapping in book.provider_mappings:
+            mapping.in_library = name == "Book 1" or mapping.provider_instance == ACCOUNT_B
+        await mass.music.audiobooks.add_item_to_library(book)
+    books = await mass.music.audiobooks.library_items(summary=False)
+    resolver = MediaResolver(MagicMock(mass=mass))
+
+    with patch.object(mass.music.artists, "audiobooks", AsyncMock(return_value=books)):
+        played = await resolver.get_author_narrator_audiobooks(MagicMock(), None)
+
+    assert [x.name for x in played] == ["Book 2", "Book 1"]
+
+
 async def test_nested_series_sorts_like_a_flat_one(mass: MusicAssistant) -> None:
     """A nested series orders its numbers and texts the way the database orders a series."""
     for sequence in ("10a", "01", "1-3", "2", "b", "1e1", "9", None):
