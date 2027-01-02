@@ -145,6 +145,33 @@ def _filter_by_explicit(tracks: list[Track], explicit_rule: bool | None) -> list
     return tracks
 
 
+def _track_year(track: Track) -> int | None:
+    """Return the track's own release year, or its album's year when unknown."""
+    if track.metadata and track.metadata.release_date is not None:
+        return track.metadata.release_date.year
+    if track.album is not None:
+        return track.album.year
+    return None
+
+
+def _filter_by_year(tracks: list[Track], year_from: int | None, year_to: int | None) -> list[Track]:
+    """
+    Filter tracks by release year, keeping tracks whose year is unknown.
+
+    :param tracks: List of tracks to filter.
+    :param year_from: Lowest release year to include, or None for no lower bound.
+    :param year_to: Highest release year to include, or None for no upper bound.
+    """
+    if year_from is None and year_to is None:
+        return tracks
+    return [
+        t
+        for t in tracks
+        if (year := _track_year(t)) is None
+        or ((year_from is None or year >= year_from) and (year_to is None or year <= year_to))
+    ]
+
+
 def _filter_by_duration(
     tracks: list[Track], min_duration: int | None, max_duration: int | None
 ) -> list[Track]:
@@ -835,17 +862,7 @@ class SmartPlaylistProvider(PluginProvider):
 
             # Explicit filter is now handled at SQL level via _get_library_tracks()
 
-            if rules.year_from is not None or rules.year_to is not None:
-                tracks = [
-                    t
-                    for t in tracks
-                    if t.album is None
-                    or t.album.year is None
-                    or (
-                        (rules.year_from is None or t.album.year >= rules.year_from)
-                        and (rules.year_to is None or t.album.year <= rules.year_to)
-                    )
-                ]
+            tracks = _filter_by_year(tracks, rules.year_from, rules.year_to)
 
             if rules.album_types:
                 allowed_album_ids = await self._get_album_ids_for_types(rules.album_types)
@@ -925,17 +942,7 @@ class SmartPlaylistProvider(PluginProvider):
                     or not t.metadata.genres
                     or any(g.lower() in allowed_genre_names for g in t.metadata.genres)
                 ]
-        if rules.year_from is not None or rules.year_to is not None:
-            tracks = [
-                t
-                for t in tracks
-                if t.album is None
-                or t.album.year is None
-                or (
-                    (rules.year_from is None or t.album.year >= rules.year_from)
-                    and (rules.year_to is None or t.album.year <= rules.year_to)
-                )
-            ]
+        tracks = _filter_by_year(tracks, rules.year_from, rules.year_to)
         if rules.album_types:
             allowed_album_ids = await self._get_album_ids_for_types(rules.album_types)
             tracks = self._filter_by_album_ids(tracks, allowed_album_ids)
