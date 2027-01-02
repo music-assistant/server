@@ -18,11 +18,13 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from music_assistant_models.enums import MediaType
+from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import (
     Audiobook,
     ItemMapping,
     MediaItemType,
     Podcast,
+    PodcastEpisode,
     Radio,
     media_from_dict,
 )
@@ -364,6 +366,8 @@ class PlayerQueueData:
                 continue
             if cached_without_user:
                 item.userid = state_data.get("userid")
+            if isinstance(item.media_item, PodcastEpisode):
+                _set_provider_instance(item.media_item)
             if queue_id is not None:
                 item.queue_id = queue_id
             # whatever hid the item ended with the restart, so nothing would show it again
@@ -566,6 +570,26 @@ def reset_fields_of_a_move(queue_data: PlayerQueueData) -> None:
             setattr(owner, attribute, owner_field.default_factory())
         else:
             setattr(owner, attribute, owner_field.default)
+
+
+def _set_provider_instance(episode: PodcastEpisode) -> None:
+    """Set the provider instance on an episode, and its podcast, cached with only the domain."""
+    domain = episode.provider
+    instances = {
+        mapping.provider_instance
+        for mapping in episode.provider_mappings
+        if mapping.provider_domain == domain
+    }
+    if len(instances) != 1:
+        return
+    (instance,) = instances
+    for item in (episode, episode.podcast):
+        if item.provider != domain:
+            continue
+        # a podcast can carry the address of its feed instead
+        if item.uri == create_uri(item.media_type, domain, item.item_id):
+            item.uri = create_uri(item.media_type, instance, item.item_id)
+        item.provider = instance
 
 
 def _field_owner(queue_data: PlayerQueueData, name: str) -> tuple[Any, str]:

@@ -2584,7 +2584,7 @@
       }),
       'name': 'The History of Rome',
       'position': None,
-      'provider': 'opensubsonic',
+      'provider': 'xx-instance-id-xx',
       'provider_mappings': list([
         dict({
           'audio_format': dict({
@@ -2615,7 +2615,7 @@
       'version': '',
     }),
     'position': 0,
-    'provider': 'opensubsonic',
+    'provider': 'xx-instance-id-xx',
     'provider_mappings': list([
       dict({
         'audio_format': dict({
@@ -2642,7 +2642,7 @@
     'resume_position_timestamp': None,
     'season': None,
     'sort_name': '179- the end',
-    'uri': 'opensubsonic://podcast_episode/pd-5$!$pe-1860',
+    'uri': 'xx-instance-id-xx://podcast_episode/pd-5$!$pe-1860',
     'version': '',
   })
 # ---
@@ -2749,7 +2749,7 @@
       }),
       'name': 'The History of Rome',
       'position': None,
-      'provider': 'opensubsonic',
+      'provider': 'xx-instance-id-xx',
       'provider_mappings': list([
         dict({
           'audio_format': dict({
@@ -2780,7 +2780,7 @@
       'version': '',
     }),
     'position': 0,
-    'provider': 'opensubsonic',
+    'provider': 'xx-instance-id-xx',
     'provider_mappings': list([
       dict({
         'audio_format': dict({
@@ -2807,7 +2807,7 @@
     'resume_position_timestamp': None,
     'season': None,
     'sort_name': '179- the end',
-    'uri': 'opensubsonic://podcast_episode/pd-5$!$pe-1860',
+    'uri': 'xx-instance-id-xx://podcast_episode/pd-5$!$pe-1860',
     'version': '',
   })
 # ---
@@ -2914,7 +2914,7 @@
       }),
       'name': 'The History of Rome',
       'position': None,
-      'provider': 'opensubsonic',
+      'provider': 'xx-instance-id-xx',
       'provider_mappings': list([
         dict({
           'audio_format': dict({
@@ -2945,7 +2945,7 @@
       'version': '',
     }),
     'position': 0,
-    'provider': 'opensubsonic',
+    'provider': 'xx-instance-id-xx',
     'provider_mappings': list([
       dict({
         'audio_format': dict({
@@ -2972,7 +2972,7 @@
     'resume_position_timestamp': None,
     'season': None,
     'sort_name': '179- the end',
-    'uri': 'opensubsonic://podcast_episode/pd-5$!$pe-1860',
+    'uri': 'xx-instance-id-xx://podcast_episode/pd-5$!$pe-1860',
     'version': '',
   })
 # ---
@@ -3202,7 +3202,7 @@
     }),
     'name': 'The History of Rome',
     'position': None,
-    'provider': 'opensubsonic',
+    'provider': 'xx-instance-id-xx',
     'provider_mappings': list([
       dict({
         'audio_format': dict({
@@ -3285,7 +3285,7 @@
     }),
     'name': 'The History of Rome',
     'position': None,
-    'provider': 'opensubsonic',
+    'provider': 'xx-instance-id-xx',
     'provider_mappings': list([
       dict({
         'audio_format': dict({

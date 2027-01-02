@@ -11,6 +11,8 @@ from music_assistant_models.media_items import (
     AudioSource,
     ItemMapping,
     Playlist,
+    Podcast,
+    PodcastEpisode,
     ProviderMapping,
     Track,
 )
@@ -171,6 +173,54 @@ def test_cache_round_trip_keeps_an_album_song_a_mix_picked_on_its_own() -> None:
     assert restored.items[0].extra_attributes[ATTR_MIXED_IN] is True
     assert played_from_album(restored.items[0]) is not None
     assert played_as_part_of_album(restored.items[0]) is None
+
+
+@pytest.mark.parametrize(
+    ("instances", "podcast_uri", "expected_provider", "expected_podcast_uri"),
+    [
+        (["pods--a"], None, "pods--a", "pods--a://podcast/show_1"),
+        (["pods--a"], "https://feed", "pods--a", "https://feed"),
+        (["pods--a", "pods--b"], None, "pods", "pods://podcast/show_1"),
+    ],
+)
+def test_episode_cached_with_the_provider_domain_gets_its_instance(
+    instances: list[str],
+    podcast_uri: str | None,
+    expected_provider: str,
+    expected_podcast_uri: str,
+) -> None:
+    """An episode queued when its provider only set its domain is restored with the instance."""
+
+    def mappings(item_id: str) -> set[ProviderMapping]:
+        return {
+            ProviderMapping(item_id=item_id, provider_domain="pods", provider_instance=instance)
+            for instance in instances
+        }
+
+    podcast = Podcast(
+        item_id="show_1",
+        provider="pods",
+        name="Show 1",
+        uri=podcast_uri,
+        provider_mappings=mappings("show_1"),
+    )
+    episode = PodcastEpisode(
+        item_id="episode_1",
+        provider="pods",
+        name="Episode 1",
+        position=1,
+        podcast=podcast,
+        provider_mappings=mappings("episode_1"),
+    )
+    data = PlayerQueueData(queue=_queue(), items=[QueueItem.from_media_item("q1", episode)])
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+
+    media_item = restored.items[0].media_item
+    assert isinstance(media_item, PodcastEpisode)
+    assert media_item.provider == media_item.podcast.provider == expected_provider
+    assert media_item.uri == f"{expected_provider}://podcast_episode/episode_1"
+    assert media_item.podcast.uri == expected_podcast_uri
 
 
 def test_cache_round_trip_restores_the_used_up_sources() -> None:

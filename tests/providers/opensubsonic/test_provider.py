@@ -3,23 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import pathlib
 import ssl
 from datetime import datetime
-from typing import Any
-from unittest.mock import AsyncMock, Mock
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from aiohttp import ClientConnectorCertificateError, ClientConnectorSSLError
 from libopensonic import Extensions as OpenSubsonicExtensions
 from libopensonic.errors import DataNotFoundError, SonicError
 from libopensonic.media import OpenSubsonicExtension, PodcastChannel, StructuredLyrics
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError, MusicAssistantError
 
+from music_assistant.controllers.player_queues.media_resolver import MediaResolver
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.providers.opensubsonic.parsers import EP_CHAN_SEP
 from music_assistant.providers.opensubsonic.sonic_provider import CONF_BASE_URL, OpenSonicProvider
+
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
 
 
 async def test_resolve_image_translates_subsonic_error(provider: OpenSonicProvider) -> None:
@@ -813,6 +820,43 @@ async def test_podcast_episodes_positioned_by_publish_date(provider: OpenSonicPr
     # the fixture lists newest-first, so the positions run the other way
     positions = {ep.item_id.split(EP_CHAN_SEP)[1]: ep.position for ep in episodes}
     assert positions == {"pe-4805": 5, "pe-1857": 4, "pe-1858": 3, "pe-1859": 2, "pe-1860": 1}
+
+
+async def test_played_episode_is_listed_as_played_and_skipped(
+    provider: OpenSonicProvider, music_mass: MusicAssistant
+) -> None:
+    """A played episode shows as played, and autoplay passes it, also on a second account."""
+    fixture = pathlib.Path(__file__).parent / "fixtures" / "podcasts" / "gonic-sample.podcast.json"
+    channel = PodcastChannel.from_json(fixture.read_text(encoding="utf-8"))
+    await music_mass.cache._setup_database()
+    provider.mass = music_mass
+    provider._enable_podcasts = True
+    provider.conn = Mock()
+    provider.conn.get_podcasts = AsyncMock(return_value=[channel])
+    provider.conn.get_bookmarks = AsyncMock(return_value=[])
+    # the account the provider domain resolves to
+    first_account = copy.copy(provider)
+    first_account.config = Mock(instance_id="opensubsonic--first")
+    set_current_user(User(user_id="user_1", username="user_1", role=UserRole.USER))
+
+    with patch.object(
+        music_mass,
+        "get_provider",
+        side_effect=lambda provider_id, *_args, **_kwargs: (
+            provider if provider_id == provider.instance_id else first_account
+        ),
+    ):
+        # listed newest first
+        episodes = await music_mass.music.podcasts.episodes("chan-1", provider.instance_id)
+        await music_mass.music.mark_item_played(episodes[3])
+        after = await music_mass.music.podcasts.episodes("chan-1", provider.instance_id)
+        next_episode = await MediaResolver(Mock(mass=music_mass)).get_next_podcast_episode(
+            episodes[4]
+        )
+
+    assert [episode.fully_played for episode in after] == [None, None, None, True, None]
+    assert next_episode is not None
+    assert next_episode.uri == episodes[2].uri
 
 
 async def test_legacy_auth_follows_setup_data(

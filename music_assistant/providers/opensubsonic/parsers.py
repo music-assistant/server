@@ -521,7 +521,7 @@ def parse_podcast(instance_id: str, sonic_podcast: SonicPodcast) -> Podcast:
         )
     podcast = Podcast(
         item_id=sonic_podcast.id,
-        provider=SUBSONIC_DOMAIN,
+        provider=instance_id,
         name=sonic_podcast.title,
         uri=sonic_podcast.url,
         total_episodes=len(sonic_podcast.episode) if sonic_podcast.episode else 0,
@@ -567,7 +567,7 @@ def parse_epsiode(
 
     episode = PodcastEpisode(
         item_id=eid,
-        provider=SUBSONIC_DOMAIN,
+        provider=instance_id,
         name=sonic_episode.title,
         position=position,
         podcast=parse_podcast(instance_id, sonic_channel),

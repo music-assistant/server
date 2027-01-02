@@ -37,6 +37,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_LOUDNESS_MEASUREMENTS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
@@ -1484,6 +1485,10 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         # placeholders the Audible provider stored for books without a long description
         await _clear_empty_audible_descriptions(database, logger)
 
+    if prev_version <= 79:
+        # OpenSubsonic episodes were stored under the provider domain
+        await _move_opensubsonic_episodes_to_instance(database, logger)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -2345,3 +2350,46 @@ async def _clear_empty_audible_descriptions(
         )
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.warning("Could not clear the empty descriptions of Audible audiobooks: %s", err)
+
+
+async def _move_opensubsonic_episodes_to_instance(
+    database: DatabaseConnection, logger: logging.Logger
+) -> None:
+    """
+    Move the progress and plays of OpenSubsonic episodes from the domain to their instance.
+
+    When several instances hold the podcast, the stored image tells which one it was. Episodes
+    without an image then stay as they are.
+    """
+    try:
+        if not {"provider_instance", "provider_item_id"} <= await _table_columns(
+            database, DB_TABLE_PROVIDER_MAPPINGS
+        ):
+            return
+        for table in (
+            DB_TABLE_MEDIA_PROGRESS,
+            DB_TABLE_PLAY_HISTORY,
+            DB_TABLE_LISTENING_SESSIONS,
+        ):
+            if not {"media_type", "item_id", "provider", "image"} <= await _table_columns(
+                database, table
+            ):
+                continue
+            # an episode id is the podcast id and the episode's own id, joined by $!$
+            await database.execute(
+                f"UPDATE OR IGNORE {table} SET provider = podcast.provider_instance "
+                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} AS podcast "
+                f"WHERE {table}.provider = 'opensubsonic' "
+                f"AND {table}.media_type = 'podcast_episode' "
+                "AND podcast.media_type = 'podcast' AND podcast.provider_domain = 'opensubsonic' "
+                "AND podcast.provider_item_id "
+                f"= substr({table}.item_id, 1, instr({table}.item_id, '$!$') - 1) "
+                f"AND (podcast.provider_instance = CASE WHEN json_valid({table}.image) "
+                f"THEN json_extract({table}.image, '$.provider') END "
+                f"OR NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} AS other "
+                "WHERE other.media_type = 'podcast' AND other.provider_domain = 'opensubsonic' "
+                "AND other.provider_item_id = podcast.provider_item_id "
+                "AND other.provider_instance != podcast.provider_instance))"
+            )
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
+        logger.warning("Could not move the progress of OpenSubsonic episodes: %s", err)
