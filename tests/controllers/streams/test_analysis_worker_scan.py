@@ -340,6 +340,47 @@ async def test_provider_that_a_worker_has_loaded_asks_for_a_scan(rig: _Rig) -> N
     assert SETTLE_TIMER in rig.timers
 
 
+async def test_provider_that_the_server_loads_after_its_worker_connected_gets_a_scan(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker that connected before the server had its provider gets a scan once it loads."""
+    mass = cast("MagicMock", rig.controller.mass)
+    library = _Library(rig, monkeypatch, tracks=1)
+    mass.get_providers.return_value = []
+    await rig.connect_idle()
+    rig.fire_timer(SETTLE_TIMER)
+    await mass.tasks.run_background_task.call_args.kwargs["handler"]()
+    library.find_candidates.assert_not_awaited()
+
+    mass.get_providers.return_value = [rig.provider]
+    await rig.controller.on_provider_loaded(rig.provider)
+
+    assert SETTLE_TIMER in rig.timers
+    rig.fire_timer(SETTLE_TIMER)
+    assert mass.tasks.run_background_task.call_count == 2
+    scan = asyncio.ensure_future(mass.tasks.run_background_task.call_args.kwargs["handler"]())
+    await _turns()
+    assert library.decoding == ["track-0"]
+    library.let_go("track-0")
+    await scan
+    await _until(lambda: library.stored == [("track-0", DOMAIN)])
+    assert rig.provider.started == []
+
+
+async def test_provider_that_no_connected_worker_runs_asks_for_no_scan_when_it_loads(
+    rig: _Rig,
+) -> None:
+    """A provider that loads on the server starts a scan only for a worker that runs it."""
+    await rig.controller.on_provider_loaded(rig.provider)
+    assert SETTLE_TIMER not in rig.timers
+    await rig.connect_idle({DOMAIN: VERSIONS[DOMAIN]})
+    del rig.timers[SETTLE_TIMER]
+
+    await rig.controller.on_provider_loaded(rig.other)
+
+    assert SETTLE_TIMER not in rig.timers
+
+
 async def test_provider_that_a_worker_loads_during_its_scan_gets_a_scan_after_it(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -636,6 +636,16 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """Return whether a queue stream is actively serving a player right now."""
         return self.streams.output_stream_active()
 
+    async def on_provider_loaded(self, provider: AudioAnalysisProvider) -> None:
+        """
+        Handle logic when an audio analysis provider is loaded.
+
+        :param provider: The provider that finished loading.
+        """
+        if self._runs_on_worker(provider):
+            # the scan its worker asked for when it connected had no such provider to scan for
+            self._schedule_worker_scan()
+
     async def start_analysis(
         self,
         audio_buffer: AudioBuffer,
