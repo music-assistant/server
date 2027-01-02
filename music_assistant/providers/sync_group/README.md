@@ -258,7 +258,8 @@ leader does not report playing on the input, the group dissolves after the idle 
 ```
 
 The group's queue pauses the same way when its leader has no pause of its own, or one that would
-stop it: the group reports `stops_on_pause` from the protocol of its session.
+stop it: the group reports `stops_on_pause` from the protocol of its session. That includes a leader
+that can pause, but not on that protocol, such as an AirPlay speaker that leads a Sendspin session.
 
 ### Stopping Playback
 
@@ -279,7 +280,8 @@ stop it: the group reports `stops_on_pause` from the protocol of its session.
    │
 3. _dissolve_syncgroup()
    │
-   ├─► cmd_set_members on leader to remove all sync children (waits for state)
+   ├─► cmd_set_members on leader to remove all sync children (waits up to 5 s until the
+   │   leader reports that it let go of them)
    ├─► Clear leader's active_output_protocol (when leader is not still playing)
    └─► sync_leader = None
    │

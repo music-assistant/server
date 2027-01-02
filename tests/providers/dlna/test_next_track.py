@@ -14,13 +14,19 @@ from music_assistant.providers.dlna.player import DLNAPlayer
 from tests.common import MockProvider
 
 STREAM_URL = "http://192.168.1.2:8097/single/session1/queue1/q2/renderer.wav"
+# the manufacturers of a renderer that keeps its old next track, and of one that does not
+GMRENDER = "Ivo Clarysse, Henner Zeller"
+HIFI_ROSE = "CITECH"
 
 
-def _player(*, has_next_transport_uri: bool = True) -> tuple[DLNAPlayer, MagicMock]:
+def _player(
+    *, has_next_transport_uri: bool = True, manufacturer: str | None = HIFI_ROSE
+) -> tuple[DLNAPlayer, MagicMock]:
     """
     Return a renderer and its mocked device.
 
     :param has_next_transport_uri: Whether the device lists the action to set its next track.
+    :param manufacturer: The manufacturer the device reports.
     """
     provider = MockProvider("dlna", instance_id="dlna_test")
     provider.mass.streams.resolve_stream_url = AsyncMock(return_value=STREAM_URL)
@@ -29,6 +35,7 @@ def _player(*, has_next_transport_uri: bool = True) -> tuple[DLNAPlayer, MagicMo
     device.profile_device.available = True
     device.has_play_media = True
     device.has_next_transport_uri = has_next_transport_uri
+    device.manufacturer = manufacturer
     device.can_stop = False
     for command in (
         "async_set_transport_uri",
@@ -89,9 +96,23 @@ async def test_a_refused_next_track_is_left_to_the_queue() -> None:
     player.logger.error.assert_not_called()
 
 
-async def test_a_new_play_takes_back_the_next_track_of_the_play_before() -> None:
-    """A renderer keeps its next track across a stop, and would play it after the new media."""
-    player, device = _player()
+@pytest.mark.parametrize("manufacturer", [HIFI_ROSE, "Linkplay Technology Inc.", None])
+async def test_a_new_play_only_hands_over_its_own_media(manufacturer: str | None) -> None:
+    """A renderer is not handed an empty next track, as some play nothing after it."""
+    player, device = _player(manufacturer=manufacturer)
+    media = PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="q1")
+
+    with patch.object(DLNAPlayer, "update_state"):
+        await player.play_media(media)
+
+    device.async_set_next_transport_uri.assert_not_awaited()
+    assert device.async_set_transport_uri.await_args.args[0] == STREAM_URL
+    device.async_play.assert_awaited_once()
+
+
+async def test_a_new_play_takes_back_the_next_track_of_a_renderer_that_keeps_it() -> None:
+    """A renderer that keeps its next track would go on into it after the new media."""
+    player, device = _player(manufacturer=GMRENDER)
     commands = MagicMock()
     commands.attach_mock(device.async_set_next_transport_uri, "next_uri")
     commands.attach_mock(device.async_set_transport_uri, "uri")
@@ -104,9 +125,9 @@ async def test_a_new_play_takes_back_the_next_track_of_the_play_before() -> None
     assert commands.mock_calls[1].args[0] == STREAM_URL
 
 
-async def test_a_renderer_that_keeps_its_next_track_still_plays() -> None:
+async def test_a_renderer_that_refuses_to_give_up_its_next_track_still_plays() -> None:
     """A renderer that refuses to give up its next track is played to all the same."""
-    player, device = _player()
+    player, device = _player(manufacturer=GMRENDER)
     device.async_set_next_transport_uri.side_effect = UpnpResponseError(status=500)
     media = PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="q1")
 
@@ -119,7 +140,7 @@ async def test_a_renderer_that_keeps_its_next_track_still_plays() -> None:
 
 async def test_a_renderer_without_the_next_track_action_is_not_asked_to_clear_it() -> None:
     """A renderer that cannot be handed a next track has none to take back."""
-    player, device = _player(has_next_transport_uri=False)
+    player, device = _player(has_next_transport_uri=False, manufacturer=GMRENDER)
     media = PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="q1")
 
     with patch.object(DLNAPlayer, "update_state"):

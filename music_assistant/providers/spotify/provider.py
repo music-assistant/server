@@ -986,13 +986,9 @@ class SpotifyProvider(MusicProvider):
 
         # Liked songs are read with the same session as the library sync,
         # so both share their cached pages
-        # For other playlists, call get_playlist first to trigger the fallback logic
-        # and populate the cache for which token to use
         if is_liked_songs:
             use_global = False
         else:
-            # This call is cached and will determine/cache if global token is needed
-            await self.get_playlist(prov_playlist_id)
             use_global = await self._playlist_requires_global_token(prov_playlist_id)
 
         page_size = 50
@@ -1258,9 +1254,7 @@ class SpotifyProvider(MusicProvider):
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return content details for the given track/episode/audiobook when it will be streamed."""
         if media_type == MediaType.AUDIOBOOK and self.audiobooks_supported:
-            chapters_data = await self._get_audiobook_chapters_data(item_id)
-            if not chapters_data:
-                raise MediaNotFoundError(f"No chapters found for audiobook {item_id}")
+            chapters_data = await self._get_playable_audiobook_chapters(item_id)
 
             # Calculate total duration and convert to seconds for StreamDetails
             total_duration_ms = sum(chapter.get("duration_ms", 0) for chapter in chapters_data)
@@ -1315,12 +1309,8 @@ class SpotifyProvider(MusicProvider):
             return None
         if not alternative_available and not self._leaves_playback_elsewhere:
             return None
-        try:
-            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
-                playback = await self._get_data("me/player")
-        except Exception as err:  # noqa: BLE001 - see the comment below
+        if (playback := await self._get_playback()) is None:
             # not knowing where the account plays must not keep the item from playing
-            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
             return None
         device = playback.get("device") or {}
         if not playback.get("is_playing") or device.get("name") == SOLOIST_DEVICE_NAME:
@@ -1328,6 +1318,11 @@ class SpotifyProvider(MusicProvider):
         device_name = str(device.get("name") or "another device")
         self.logger.debug("This Spotify account plays on %s", device_name)
         return device_name
+
+    async def account_is_idle(self) -> bool:
+        """Return whether Spotify confirms that no device plays this account or holds it paused."""
+        playback = await self._get_playback()
+        return playback is not None and not playback.get("device")
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
@@ -2031,7 +2026,11 @@ class SpotifyProvider(MusicProvider):
         :returns: True if the playlist requires global token.
         """
         cache_key = f"playlist_global_token_{prov_playlist_id}"
-        return bool(await self.mass.cache.get(cache_key, provider=self.instance_id))
+        # which session may read a playlist does not change with its contents, so a refresh
+        # does not try the developer session again
+        return bool(
+            await self.mass.cache.get(cache_key, provider=self.instance_id, allow_bypass=False)
+        )
 
     async def _set_playlist_requires_global_token(self, prov_playlist_id: str) -> None:
         """
@@ -2271,6 +2270,32 @@ class SpotifyProvider(MusicProvider):
         position_ms = resume_point.get("resume_position_ms", 0)
         episode.fully_played = fully_played or None
         episode.resume_position_ms = position_ms if position_ms > 0 else None
+
+    async def _get_playable_audiobook_chapters(
+        self, prov_audiobook_id: str
+    ) -> list[dict[str, Any]]:
+        """
+        Get the raw chapter data of an audiobook this account may play.
+
+        :param prov_audiobook_id: Spotify audiobook ID.
+        :raises MediaNotFoundError: If Spotify lists no chapters for the audiobook.
+        :raises AudioError: If Spotify does not let this account play any of the chapters.
+        """
+        chapters_data = await self._get_audiobook_chapters_data(prov_audiobook_id)
+        if chapters_data and not _has_playable_chapter(chapters_data):
+            # the chapters are cached for long and the account may have gained access since
+            async with self.mass.cache.handle_refresh(True):
+                chapters_data = await self._get_audiobook_chapters_data(prov_audiobook_id)
+        if not chapters_data:
+            raise MediaNotFoundError(f"No chapters found for audiobook {prov_audiobook_id}")
+        if not _has_playable_chapter(chapters_data):
+            raise AudioError(
+                f"Audiobook {prov_audiobook_id} is not available with {self.name}",
+                translation_key="audiobook_not_playable",
+                translation_owner="provider.spotify",
+                translation_args=[self.name],
+            )
+        return chapters_data
 
     @use_cache()
     async def _get_audiobook_chapters_data(self, prov_audiobook_id: str) -> list[dict[str, Any]]:
@@ -2545,6 +2570,15 @@ class SpotifyProvider(MusicProvider):
         _res = await self._get_data(endpoint, **kwargs)
         return {"etag": _res.get("etag"), "total": _res.get("total", 0)}
 
+    async def _get_playback(self) -> dict[str, Any] | None:
+        """Return what this account plays and where, empty for nowhere, None if unknown."""
+        try:
+            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
+                return await self._get_data("me/player")
+        except Exception as err:  # noqa: BLE001 - every caller copes with not knowing
+            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
+            return None
+
     async def _get_data(self, endpoint: str, **kwargs: Any) -> dict[str, Any]:
         """
         Get data from api.
@@ -2795,6 +2829,11 @@ def _spotify_uri(streamdetails: StreamDetails) -> str:
     """Return the canonical Spotify URI of a track or podcast episode."""
     media_type = "episode" if streamdetails.media_type == MediaType.PODCAST_EPISODE else "track"
     return f"spotify:{media_type}:{streamdetails.item_id}"
+
+
+def _has_playable_chapter(chapters_data: list[dict[str, Any]]) -> bool:
+    """Return whether the account may play at least one of the given audiobook chapters."""
+    return any(chapter.get("is_playable", True) for chapter in chapters_data)
 
 
 def _count_added_on_top(

@@ -26,6 +26,7 @@ from music_assistant.providers.sendspin.calibration_session import (
     is_eligible,
     resolve_sendspin_protocol,
 )
+from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 from tests.providers.sendspin.calibration_harness import (
     make_calibration_track,
     stub_live_sources,
@@ -1207,7 +1208,7 @@ async def test_start_rejects_a_duplicated_target() -> None:
     ("overrides", "expected"),
     [
         ({}, True),
-        ({"type": PlayerType.STEREO_PAIR}, True),
+        ({"type": PlayerType.MULTI_CHANNEL}, True),
         ({"domain": "sonos"}, False),
         ({"available": False}, False),
         ({"type": PlayerType.GROUP}, False),
@@ -1239,6 +1240,23 @@ async def test_a_physical_speaker_is_eligible_and_resolves_to_its_sendspin_clien
     resolved = resolve_sendspin_protocol(speaker)
     assert resolved is not None
     assert resolved.protocol_id == "ss_client"
+
+
+async def test_a_set_the_device_keeps_in_sync_is_eligible() -> None:
+    """A stereo pair or home theater set of the device plays through one Sendspin output."""
+    home_theater = _make_speaker("home_theater", type=PlayerType.MULTI_CHANNEL)
+
+    assert is_eligible(_make_mass(home_theater), home_theater) is True
+
+
+async def test_a_set_built_from_sendspin_speakers_is_not_eligible() -> None:
+    """Each speaker of such a set has an output delay of its own, so one delay does not fit it."""
+    built_set = _make_player("built_set", type=PlayerType.MULTI_CHANNEL)
+    protocol = MagicMock(spec=SendspinMultiChannelPlayer)
+    protocol.protocol_id = "built_set"
+    built_set.get_output_protocol = MagicMock(return_value=protocol)
+
+    assert is_eligible(_make_mass(built_set), built_set) is False
 
 
 async def test_a_web_player_resolves_to_itself() -> None:

@@ -753,7 +753,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             fully_played = bool(getattr(plex_track, "viewCount", 0) > 0)
             timestamp = getattr(plex_track, "lastViewedAt", None)
             if timestamp is not None and timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=UTC)
+                timestamp = timestamp.astimezone(UTC)
             resume_position_ms = getattr(plex_track, "viewOffset", 0) or 0
             return fully_played, resume_position_ms, timestamp
         else:
@@ -779,12 +779,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id,
             )
 
-        fully_played = bool(getattr(plex_album, "viewCount", 0) > 0)
         timestamp = getattr(plex_album, "lastViewedAt", None)
         if timestamp is not None and timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=UTC)
+            timestamp = timestamp.astimezone(UTC)
 
-        resume_position_ms = await self._calc_resume_position_ms(plex_album, fully_played)
+        fully_played, resume_position_ms = await self._get_album_progress(plex_album, media_type)
         return fully_played, resume_position_ms, timestamp
 
     async def on_playback_progress(
@@ -813,11 +812,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         is_playing: bool = False,
     ) -> None:
         """
-        Handle callback when an audiobook or podcast has been played.
+        Handle callback when an audiobook or podcast episode has been played.
 
         Syncs progress back to the Plex server using the timeline/progress API.
 
-        :param media_type: The media type (AUDIOBOOK or PODCAST).
+        :param media_type: The media type (AUDIOBOOK or PODCAST_EPISODE).
         :param prov_item_id: The provider-specific item id.
         :param fully_played: True when the item has been played to the end.
         :param position: Last known position in seconds.
@@ -825,25 +824,21 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         :param is_playing: True when currently playing.
         """
         library_type = self._get_library_type()
+        # an audiobook is an album in Plex, an episode is a track
+        plex_type: type[PlexAlbum | PlexTrack] = PlexAlbum
         if media_type == MediaType.AUDIOBOOK and library_type == LIBRARY_TYPE_AUDIOBOOKS:
-            album_key = prov_item_id.removeprefix(AUDIOBOOK_PREFIX)
-        elif media_type == MediaType.PODCAST and library_type == LIBRARY_TYPE_PODCASTS:
-            album_key = prov_item_id.removeprefix(PODCAST_PREFIX)
+            plex_key = prov_item_id.removeprefix(AUDIOBOOK_PREFIX)
         elif media_type == MediaType.PODCAST_EPISODE and library_type == LIBRARY_TYPE_PODCASTS:
-            episode_key = prov_item_id.removeprefix(PODCAST_EPISODE_PREFIX)
-            plex_track = cast(
-                "PlexTrack",
-                await self._run_async(self._plex_library.fetchItem, episode_key, PlexTrack),
-            )
-            album_key = str(plex_track.parentKey)
+            plex_key = prov_item_id.removeprefix(PODCAST_EPISODE_PREFIX)
+            plex_type = PlexTrack
         else:
+            # a podcast is reported as played when it starts, only its episodes tell the progress
             return
 
         try:
-            plex_album = cast(
-                "PlexAlbum",
-                await self._run_async(self._plex_library.fetchItem, album_key, PlexAlbum),
-            )
+            plex_item = await self._run_async(self._plex_library.fetchItem, plex_key, plex_type)
+        except ProviderUnavailableError:
+            raise
         except plexapi.exceptions.NotFound:
             self.logger.warning(
                 "Failed to fetch %s %s for played sync", media_type.value, prov_item_id
@@ -859,19 +854,23 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             return
 
         if fully_played:
-            await self._run_async(plex_album.markPlayed)
+            await self._run_async(plex_item.markPlayed)
             self.logger.debug("Marked %s %s as played in Plex", media_type.value, prov_item_id)
             return
 
         if position <= 0:
-            await self._run_async(plex_album.markUnplayed)
+            await self._run_async(plex_item.markUnplayed)
             self.logger.debug("Marked %s %s as unplayed in Plex", media_type.value, prov_item_id)
             return
 
         try:
-            target_track, target_offset_ms = await self._find_track_for_position(
-                plex_album, position
-            )
+            target_track: PlexTrack | None
+            if media_type == MediaType.PODCAST_EPISODE:
+                target_track, target_offset_ms = plex_item, position * 1000
+            else:
+                target_track, target_offset_ms = await self._find_track_for_position(
+                    plex_item, position
+                )
             if target_track is None:
                 return
 
@@ -2316,15 +2315,27 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             episode.metadata.description = plex_track.summary
         return episode
 
-    async def _calc_resume_position_ms(self, plex_album: PlexAlbum, fully_played: bool) -> int:
-        """Calculate resume position from per-track viewOffset values."""
+    async def _get_album_progress(
+        self, plex_album: PlexAlbum, media_type: MediaType
+    ) -> tuple[bool, int]:
+        """Return completion and the resume position in milliseconds."""
         plex_tracks = cast("list[PlexTrack]", await self._run_async(plex_album.tracks))
         plex_tracks.sort(key=lambda t: (t.parentIndex or 0, t.trackNumber or 0))
 
+        # Plex increments the album play count even when only one chapter has played,
+        # so a book in several files is finished once its last chapter has played.
+        check_chapters = media_type == MediaType.AUDIOBOOK and len(plex_tracks) > 1
+        if check_chapters:
+            fully_played = bool(plex_tracks[-1].viewCount)
+        else:
+            fully_played = plex_album.viewCount > 0
+
         # Per-track durations and viewOffset are in milliseconds (Plex native).
         resume_position_ms = 0
+        last_played_end_ms = 0
         cumulative_ms = 0
         for plex_track in plex_tracks:
+            await asyncio.sleep(0)
             track_offset = getattr(plex_track, "viewOffset", 0) or 0
             if track_offset > 0:
                 # Use the last non-zero offset — for sequential listening this
@@ -2332,12 +2343,16 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 # skipping better than first-match.
                 resume_position_ms = cumulative_ms + track_offset
             cumulative_ms += getattr(plex_track, "duration", 0) or 0
+            if check_chapters and plex_track.viewCount:
+                last_played_end_ms = cumulative_ms
 
-        if resume_position_ms == 0 and fully_played:
-            album_duration = getattr(plex_album, "duration", 0) or 0
-            resume_position_ms = int(album_duration)
+        if resume_position_ms == 0:
+            if fully_played:
+                resume_position_ms = int(getattr(plex_album, "duration", 0) or 0)
+            else:
+                resume_position_ms = last_played_end_ms
 
-        return resume_position_ms
+        return fully_played, resume_position_ms
 
     async def _find_track_for_position(
         self, plex_album: PlexAlbum, position: int

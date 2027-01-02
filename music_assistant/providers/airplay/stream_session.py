@@ -31,6 +31,7 @@ from .constants import (
     AIRPLAY_LATE_JOIN_RING_MIN_SECONDS,
     AIRPLAY_MEMBER_WRITE_GRACE,
     AIRPLAY_MEMBER_WRITE_GRACE_STEP,
+    AIRPLAY_RECONNECT_DELAY,
     AIRPLAY_REPLACEMENT_EOF_TIMEOUT,
     AIRPLAY_REPLACEMENT_POLL_INTERVAL,
     AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL,
@@ -1498,9 +1499,30 @@ class AirPlayStreamSession:
             raise
 
     async def _wait_for_connection(self, airplay_player: AirPlayPlayer) -> None:
-        """Wait for a member's stream to connect to its device."""
-        if airplay_player.stream:
-            await airplay_player.stream.wait_for_connection()
+        """
+        Wait for a member's stream to connect to its device.
+
+        A member that plays alone gets one new connection when the device reset the first.
+        """
+        if (stream := airplay_player.stream) is None:
+            return
+        try:
+            await stream.wait_for_connection()
+        except TimeoutError:
+            if len(self.sync_clients) > 1 or not stream.connection_reset:
+                raise
+            self.prov.logger.info(
+                "%s reset the connection while it was being set up, connecting once more",
+                airplay_player.display_name,
+            )
+            await self.stop_client(airplay_player, reason="connection reset")
+            await asyncio.sleep(AIRPLAY_RECONNECT_DELAY)
+            # the session can be stopped, or another stream take the player over, meanwhile
+            if airplay_player not in self.sync_clients or airplay_player.stream is not stream:
+                raise
+            await self._start_client(airplay_player, self.use_shared_ptp)
+            if airplay_player.stream:
+                await airplay_player.stream.wait_for_connection()
 
     async def _start_client(self, airplay_player: AirPlayPlayer, use_shared_ptp: bool) -> None:
         """

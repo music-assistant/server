@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 from abc import ABC, abstractmethod
+from base64 import b64encode
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -19,7 +21,7 @@ from hass_client.exceptions import BaseHassClientError, NotConnected
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
 from mashumaro import DataClassDictMixin, field_options
 from music_assistant_models.auth import AuthProviderType, User, UserRole
-from music_assistant_models.errors import AuthenticationFailed, RateLimited
+from music_assistant_models.errors import AuthenticationFailed, InvalidDataError, RateLimited
 from music_assistant_models.translations import resolve_translation
 
 from music_assistant.constants import (
@@ -28,6 +30,11 @@ from music_assistant.constants import (
     MASS_LOGGER_NAME,
 )
 from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.images import (
+    detect_image_content_format,
+    get_image_thumb,
+    invalidate_cached_image,
+)
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.helpers.util import is_public_url, join_task
 
@@ -54,6 +61,13 @@ HA_NETWORK_URLS_TTL: Final = 300
 HA_NETWORK_URLS_RETRY: Final = 30
 # Longest username and password a password sign-in accepts
 CREDENTIAL_MAX_LENGTH: Final = 1024
+# The longest side in pixels, and the longest data URL, of a stored Home Assistant picture
+HA_PICTURE_SIZE: Final = 128
+HA_PICTURE_MAX_LENGTH: Final = 32 * 1024
+# Seconds before a Home Assistant picture that could not be stored is read again
+HA_PICTURE_RETRY_DELAY: Final = 300
+HA_UPLOADED_PICTURE_PREFIX: Final = "/api/image/serve/"
+HTTP_URL_RE: Final = re.compile(r"https?://[^/]+(?P<path>/.*)")
 HA_LINK_REFUSED_MESSAGE: Final = (
     "This Home Assistant account can not be linked to the Music Assistant account with the "
     "same username. Please ask an administrator."
@@ -78,7 +92,7 @@ async def get_ha_user_details(
     mass: MusicAssistant, ha_user_id: str, wait_timeout: float = 10.0
 ) -> tuple[str | None, str | None, str | None]:
     """
-    Get user username, display name and avatar URL from Home Assistant.
+    Get user username, display name and picture path from Home Assistant.
 
     Uses the existing HA provider connection (which has admin access) to fetch
     user details from config/auth/list and the person entity.
@@ -86,7 +100,7 @@ async def get_ha_user_details(
     :param mass: MusicAssistant instance.
     :param ha_user_id: Home Assistant user ID.
     :param wait_timeout: Maximum time to wait for HA provider to become available (default 10s).
-    :return: Tuple of (username, display_name, avatar_url) or all None if not found.
+    :return: Tuple of (username, display_name, picture_path) or all None if not found.
     """
     # Wait for the HA provider to become available using event-based signaling
     try:
@@ -158,7 +172,7 @@ async def get_or_create_ha_user(
     ha_user_id: str,
     username: str,
     display_name: str | None,
-    avatar_url: str | None,
+    picture_path: str | None,
     *,
     allow_create: bool,
 ) -> User | None:
@@ -166,14 +180,17 @@ async def get_or_create_ha_user(
     Get the user of a Home Assistant account, linking or creating it as needed.
 
     A user not yet linked to the Home Assistant account is matched by username. An enabled
-    user gets its display name and avatar refreshed from the given details, a disabled user
-    is returned untouched for the caller to refuse.
+    user gets its display name refreshed from the given details, a disabled user is returned
+    untouched for the caller to refuse.
+
+    An enabled user without a picture gets the one of Home Assistant, which is stored in the
+    background: the returned user does not have it yet.
 
     :param mass: MusicAssistant instance.
     :param ha_user_id: Home Assistant user ID.
     :param username: Username to match an unlinked user by, and to create a new user with.
     :param display_name: Display name from Home Assistant, if any.
-    :param avatar_url: Avatar URL from Home Assistant, if any.
+    :param picture_path: Path of the user's picture on Home Assistant, if any.
     :param allow_create: Whether to create a user when none matches.
     :return: The user, which may be a disabled one, or None if none matches and
         allow_create is False.
@@ -204,12 +221,9 @@ async def get_or_create_ha_user(
                 user.user_id,
             )
         # Update user with HA details if available (HA is source of truth)
-        if display_name or avatar_url:
-            user = await auth.update_user(
-                user,
-                display_name=display_name,
-                avatar_url=avatar_url,
-            )
+        if display_name:
+            user = await auth.update_user(user, display_name=display_name)
+        _schedule_ha_picture(mass, user, picture_path)
         return user
 
     if not allow_create:
@@ -233,12 +247,12 @@ async def get_or_create_ha_user(
         username=username,
         role=role,
         display_name=display_name or username,
-        avatar_url=avatar_url,
     )
 
     # Link to Home Assistant
     await auth.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, ha_user_id)
 
+    _schedule_ha_picture(mass, user, picture_path)
     return user
 
 
@@ -835,8 +849,8 @@ class HomeAssistantOAuthProvider(LoginProvider):
             if not ha_user_id:
                 raise AuthenticationFailed("Failed to get user ID from Home Assistant")  # noqa: TRY301 - passed through below
 
-            # Get username, display name and avatar from HA provider (has admin access)
-            username, display_name, avatar_url = await get_ha_user_details(self.mass, ha_user_id)
+            # Get username, display name and picture path from HA provider (has admin access)
+            username, display_name, picture_path = await get_ha_user_details(self.mass, ha_user_id)
 
             # Fall back to HA user ID as username if not found
             if not username:
@@ -844,7 +858,7 @@ class HomeAssistantOAuthProvider(LoginProvider):
                 username = ha_user_id
 
             # Get or create user
-            user = await self._get_or_create_user(username, display_name, ha_user_id, avatar_url)
+            user = await self._get_or_create_user(username, display_name, ha_user_id, picture_path)
         except AuthenticationFailed:
             raise
         except Exception as err:
@@ -1049,7 +1063,7 @@ class HomeAssistantOAuthProvider(LoginProvider):
         username: str,
         display_name: str | None,
         ha_user_id: str,
-        avatar_url: str | None = None,
+        picture_path: str | None = None,
     ) -> User | None:
         """
         Get or create the user signing in with a Home Assistant account.
@@ -1057,7 +1071,7 @@ class HomeAssistantOAuthProvider(LoginProvider):
         :param username: Username from Home Assistant.
         :param display_name: Display name from Home Assistant.
         :param ha_user_id: Home Assistant user ID.
-        :param avatar_url: Avatar URL from Home Assistant person entity.
+        :param picture_path: Path of the user's picture on Home Assistant, if any.
         :return: The user, which may be a disabled one, or None if a new user may not register.
         """
         return await get_or_create_ha_user(
@@ -1065,7 +1079,7 @@ class HomeAssistantOAuthProvider(LoginProvider):
             ha_user_id,
             username,
             display_name,
-            avatar_url,
+            picture_path,
             allow_create=self.allow_self_registration,
         )
 
@@ -1107,3 +1121,79 @@ async def _ensure_ha_username_link_allowed(
     raise HomeAssistantLinkRefused(
         HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
     )
+
+
+def _schedule_ha_picture(mass: MusicAssistant, user: User, picture_path: str | None) -> None:
+    """
+    Store the Home Assistant picture of a user in the background, if the user needs one.
+
+    :param mass: MusicAssistant instance.
+    :param user: The user that signs in.
+    :param picture_path: Path of the user's picture on Home Assistant, if any.
+    """
+    if not picture_path or not _takes_ha_picture(user, picture_path):
+        return
+    # this runs on every Ingress request, so a picture that can not be stored has to wait
+    if time.monotonic() < mass.webserver.auth.ha_picture_retry_at.get(user.user_id, 0):
+        return
+    mass.create_task(
+        _store_ha_picture(mass, user.user_id, picture_path),
+        task_id=f"ha_picture.{user.user_id}",
+        task_name="store Home Assistant picture",
+    )
+
+
+async def _store_ha_picture(mass: MusicAssistant, user_id: str, picture_path: str) -> None:
+    """
+    Read the picture of a user from Home Assistant and store it with the user.
+
+    :param mass: MusicAssistant instance.
+    :param user_id: The ID of the user.
+    :param picture_path: Path of the user's picture on Home Assistant.
+    """
+    auth = mass.webserver.auth
+    try:
+        picture = await _read_ha_picture(mass, picture_path)
+        # the user may have set another picture during the read
+        user = await auth.get_user(user_id)
+        if user and _takes_ha_picture(user, picture_path):
+            await auth.update_user(user, avatar_url=picture)
+        auth.ha_picture_retry_at.pop(user_id, None)
+    except Exception as err:  # noqa: BLE001 - the picture is optional, a sign-in works without
+        auth.ha_picture_retry_at[user_id] = time.monotonic() + HA_PICTURE_RETRY_DELAY
+        LOGGER.debug("Could not store the Home Assistant picture of user %s: %s", user_id, err)
+
+
+async def _read_ha_picture(mass: MusicAssistant, picture_path: str) -> str:
+    """
+    Return a picture on the connected Home Assistant as the data URL of a small JPEG.
+
+    :param mass: MusicAssistant instance.
+    :param picture_path: Path of the picture on Home Assistant.
+    :raises InvalidDataError: If the picture does not become a JPEG within the size limit.
+    """
+    # a file in the www folder of Home Assistant can be replaced under the same path
+    await invalidate_cached_image(mass, "hass", picture_path)
+    thumb = await get_image_thumb(
+        mass, picture_path, HA_PICTURE_SIZE, "hass", "JPEG", flatten_transparency=True
+    )
+    if detect_image_content_format(thumb) != "jpg":
+        raise InvalidDataError("the picture can not be converted to JPEG")
+    data_url = f"data:image/jpeg;base64,{b64encode(thumb).decode('ascii')}"
+    if len(data_url) > HA_PICTURE_MAX_LENGTH:
+        raise InvalidDataError("the picture is too large")
+    return data_url
+
+
+def _takes_ha_picture(user: User, picture_path: str) -> bool:
+    """
+    Return whether the user has no picture, or only the address of one on Home Assistant.
+
+    :param user: The user.
+    :param picture_path: Path of the user's picture on Home Assistant.
+    """
+    if not user.avatar_url:
+        return True
+    if not (url := HTTP_URL_RE.fullmatch(user.avatar_url)):
+        return False
+    return url["path"] == picture_path or url["path"].startswith(HA_UPLOADED_PICTURE_PREFIX)

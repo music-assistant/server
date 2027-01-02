@@ -31,6 +31,7 @@ from music_assistant.helpers.shared_playback import (
 )
 
 from .constants import MAX_SENDSPIN_STATIC_DELAY
+from .multi_channel import SendspinMultiChannelPlayer
 
 if TYPE_CHECKING:
     import logging
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
 ANCHOR_DISPLAY_NAME = "Sendspin Calibration"
 
 # An allowlist: Sendspin also registers display, visualizer and light players.
-CALIBRATABLE_PLAYER_TYPES = (PlayerType.PLAYER, PlayerType.STEREO_PAIR)
+CALIBRATABLE_PLAYER_TYPES = (PlayerType.PLAYER, PlayerType.MULTI_CHANNEL)
 
 # States in which a player is considered busy with the user's own content.
 BUSY_PLAYBACK_STATES = (PlaybackState.PLAYING, PlaybackState.PAUSED)
@@ -785,8 +786,11 @@ def is_eligible(mass: MusicAssistant, player: Player) -> bool:
     """
     if not player.state.available:
         return False
-    if resolve_sendspin_protocol(player) is None:
+    if (protocol := resolve_sendspin_protocol(player)) is None:
         # only a speaker that renders over Sendspin can be given a Sendspin static delay
+        return False
+    if isinstance(protocol, SendspinMultiChannelPlayer):
+        # each speaker of a set built in Music Assistant has an output delay of its own
         return False
     if player.state.type not in CALIBRATABLE_PLAYER_TYPES:
         return False

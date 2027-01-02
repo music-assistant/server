@@ -254,7 +254,16 @@ class SyncGroupPlayer(PlayerProtocol):
     def stops_on_pause(self) -> bool:
         """Return whether a pause would stop the leader, which can not resume what it plays."""
         session = self._active_session_protocol()
-        return session is not None and session.stops_on_pause
+        if session is None:
+            return False
+        if session.stops_on_pause:
+            return True
+        # the leader can have PAUSE on another protocol than the one the session plays on,
+        # such as an AirPlay speaker that leads a Sendspin session through its bridge
+        return (
+            PlayerFeature.PAUSE in self.supported_features
+            and PlayerFeature.PAUSE not in session.supported_features
+        )
 
     @property
     def active_source(self) -> str | None:
@@ -1096,7 +1105,7 @@ class SyncGroupPlayer(PlayerProtocol):
         allowed_members = cast("list[str]", self.config.get_value(CONF_ALLOWED_MEMBERS, []) or [])
         return not allowed_members or player_id in allowed_members
 
-    async def _form_syncgroup(
+    async def _form_syncgroup(  # noqa: PLR0915
         self, *, new_content: bool = False
     ) -> tuple[PlayerProtocol, object] | None:
         """
@@ -1168,6 +1177,9 @@ class SyncGroupPlayer(PlayerProtocol):
                     # the group was dissolved or re-led while we waited —
                     # this form attempt is stale, abort
                     return None
+            if leader_recorded:
+                # whom it can group with follows what the other players report with a delay
+                leader.refresh_state()
             # The leader is settled now, so its compatibility list is meaningful: drop the
             # members it can not play in sync with (e.g. one that joined while the leader
             # was still slaved and set_members had nothing to validate against). A leader
@@ -1326,7 +1338,11 @@ class SyncGroupPlayer(PlayerProtocol):
                         # use _handle_set_members directly to avoid the redirect loop
                         # (cmd_set_members redirects sync-leader targets back to this syncgroup)
                         async with self.mass.players.wait_for_player_update(
-                            group_leader.player_id, timeout=5
+                            group_leader.player_id,
+                            attribute_name=ATTR_GROUP_MEMBERS,
+                            # a state change holds the members as a tuple
+                            attribute_value=(),
+                            timeout=5,
                         ):
                             await self.mass.players._handle_set_members(
                                 group_leader, player_ids_to_remove=sync_children
@@ -1346,8 +1362,8 @@ class SyncGroupPlayer(PlayerProtocol):
                     self.mass.players.schedule_active_output_protocol_clear(group_leader)
             if leader_to_stop:
                 await self._stop_departing_leader(leader_to_stop)
-                # the group sees its leader go idle, which schedules it again
-                self._cancel_idle_grace_timer()
+            # the group sees its leader go idle, which schedules it again
+            self._cancel_idle_grace_timer()
             # Clear the leader's active protocol once it stops playing; the controller's
             # clearing in _handle_cmd_stop is skipped for a still-grouped protocol player.
             if sync_leader:
