@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import time
+from datetime import UTC, datetime
 from functools import partial
 from types import MethodType
 from typing import Any, cast
@@ -58,6 +59,7 @@ from music_assistant.providers.smart_playlist import (
     CONF_AI_ENGINE,
     MAX_AI_DESCRIPTION_BYTES,
     SmartPlaylistProvider,
+    _filter_by_year,
 )
 from music_assistant.providers.smart_playlist.helpers import (
     LOGIC_AND,
@@ -493,6 +495,25 @@ def _make_mock_track(
     track.metadata.explicit = explicit
 
     return track
+
+
+def test_year_filter_prefers_track_release_date_over_album_year() -> None:
+    """The Year rule uses a track's own release date and falls back to its album's year."""
+    tracks = []
+    for item_id, release_date, album_year in (
+        ("1", datetime(1975, 1, 1, tzinfo=UTC), 2011),
+        ("2", None, 2011),
+        ("3", None, 1978),
+        ("4", None, None),
+    ):
+        track = _make_mock_track(item_id, f"library://track/{item_id}")
+        track.metadata.release_date = release_date
+        track.album.year = album_year
+        tracks.append(track)
+
+    result = _filter_by_year(cast("list[Track]", tracks), 1970, 1979)
+
+    assert [t.item_id for t in result] == ["1", "3", "4"]
 
 
 @pytest.mark.asyncio
