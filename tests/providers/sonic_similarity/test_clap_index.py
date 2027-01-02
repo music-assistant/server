@@ -1,14 +1,15 @@
 """
 Smoke tests for the optional 1024-dim CLAP usearch index helper.
 
-Round-trip coverage: deterministic labels, add/contains/get, and
-persistence to the sonic_similarity_clap.usearch filename stem under
-the configured storage_path.
+Round-trip coverage: deterministic labels, add/contains/get, the format
+directions that are taken out of every embedding, and persistence to the
+sonic_similarity_clap filename stem under the configured storage_path.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -23,6 +24,8 @@ from music_assistant.providers.sonic_similarity.clap_index import (
     CLAP_EMBEDDING_DIM,
     ClapIndex,
     derive_label,
+    load_format_directions,
+    remove_format_directions,
 )
 
 if TYPE_CHECKING:
@@ -49,6 +52,62 @@ def _unit_vec(seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
     v = rng.standard_normal(CLAP_EMBEDDING_DIM).astype(np.float32)
     return v / np.linalg.norm(v)
+
+
+def _write_index_files(tmp_path: Path, stem: str, vectors: dict[str, np.ndarray]) -> list[Path]:
+    """Write index and keys files under the given stem, holding the vectors as they are."""
+    from usearch.index import (  # type: ignore[attr-defined]  # noqa: PLC0415
+        Index,
+        MetricKind,
+        ScalarKind,
+    )
+
+    index = Index(ndim=CLAP_EMBEDDING_DIM, metric=MetricKind.Cos, dtype=ScalarKind.F16)
+    keys: dict[str, list[Any]] = {}
+    for analysis_id, (item_id, vec) in enumerate(vectors.items(), start=1):
+        label = derive_label("spotify", item_id)
+        index.add(label, vec)
+        keys[str(label)] = ["spotify", item_id, analysis_id]
+    index_path = tmp_path / f"{stem}.usearch"
+    keys_path = tmp_path / f"{stem}_keys.json"
+    index.save(str(index_path))
+    keys_path.write_text(json.dumps(keys), encoding="utf-8")
+    return [index_path, keys_path]
+
+
+def test_format_directions_are_orthonormal() -> None:
+    """Taking the directions out one by one, as the index does, needs them at right angles."""
+    directions = load_format_directions()
+    assert directions.shape[1:] == (CLAP_EMBEDDING_DIM,)
+    np.testing.assert_allclose(directions @ directions.T, np.eye(len(directions)), atol=1e-6)
+
+
+def test_embedding_loses_what_lies_along_a_format_direction() -> None:
+    """Two copies of one track that differ along a format direction end up equal."""
+    directions = load_format_directions()
+    vec = _unit_vec(1)
+    for direction in directions:
+        cleaned = remove_format_directions(vec + 3 * direction)
+        np.testing.assert_allclose(cleaned @ directions.T, 0, atol=1e-6)
+        np.testing.assert_allclose(cleaned, remove_format_directions(vec), atol=1e-6)
+
+
+def test_embedding_at_right_angles_to_the_format_directions_is_unchanged() -> None:
+    """An embedding without any format cue comes back as it went in."""
+    directions = load_format_directions()
+    # the last column of Q is at right angles to every column before it
+    q, _ = np.linalg.qr(np.vstack([directions, _unit_vec(1)]).T)
+    vec = q[:, -1].astype(np.float32)
+    np.testing.assert_allclose(vec @ directions.T, 0, atol=1e-6)
+
+    np.testing.assert_allclose(remove_format_directions(vec), vec, atol=1e-6)
+
+
+def test_embedding_without_format_directions_has_unit_length() -> None:
+    """The result has length one, whatever the length of the embedding."""
+    directions = load_format_directions()
+    for vec in (7.5 * _unit_vec(1), 0.01 * _unit_vec(2) + directions[0], _unit_vec(3)):
+        assert np.linalg.norm(remove_format_directions(vec)) == pytest.approx(1.0, abs=1e-6)
 
 
 def test_derive_label_is_deterministic_and_provider_aware() -> None:
@@ -79,8 +138,8 @@ async def test_round_trip_persists_under_sonic_similarity_stem(
     assert stored_vec.shape == (CLAP_EMBEDDING_DIM,)
 
     await idx.save()
-    assert (tmp_path / "sonic_similarity_clap.usearch").exists()
-    assert (tmp_path / "sonic_similarity_clap_keys.json").exists()
+    assert sorted(tmp_path.iterdir()) == sorted([idx._index_path, idx._keys_path])
+    assert idx._index_path.name.startswith("sonic_similarity_clap_")
 
 
 @pytest.mark.asyncio
@@ -102,7 +161,88 @@ async def test_saved_index_reloads_with_its_embeddings(
     for item_id, vec in vectors.items():
         stored = reloaded.get_embedding("spotify", item_id)
         assert stored is not None
-        np.testing.assert_allclose(stored, vec, atol=1e-3)
+        np.testing.assert_allclose(stored, remove_format_directions(vec), atol=1e-3)
+
+
+@pytest.mark.asyncio
+async def test_add_stores_the_embedding_without_the_format_directions(
+    tmp_path: Path, logger: logging.Logger
+) -> None:
+    """What the index holds is the embedding with the format directions taken out."""
+    directions = load_format_directions()
+    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    await idx.load()
+    vec = _unit_vec(1) + 3 * directions[1]
+
+    await idx.add("spotify", "track", vec)
+
+    stored = idx.get_embedding("spotify", "track")
+    assert stored is not None
+    np.testing.assert_allclose(stored @ directions.T, 0, atol=1e-3)
+    np.testing.assert_allclose(stored, remove_format_directions(_unit_vec(1)), atol=1e-3)
+
+
+@pytest.mark.asyncio
+async def test_search_ranks_the_same_music_over_the_same_file_format(
+    tmp_path: Path, logger: logging.Logger
+) -> None:
+    """A shared format direction does not bring two tracks closer together."""
+    format_cue = 2 * load_format_directions()[0]
+    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    await idx.load()
+    await idx.add("spotify", "seed", _unit_vec(1) + format_cue)
+    await idx.add("spotify", "same_music", _unit_vec(1) + 0.3 * _unit_vec(3))
+    await idx.add("spotify", "same_format", _unit_vec(2) + format_cue)
+    seed = idx.get_embedding("spotify", "seed")
+    assert seed is not None
+
+    matches = await idx.search(seed, 3)
+
+    assert [match.item_id for match in matches] == ["seed", "same_music", "same_format"]
+
+
+@pytest.mark.asyncio
+async def test_search_takes_the_format_directions_out_of_the_query(
+    tmp_path: Path, logger: logging.Logger
+) -> None:
+    """A query that was never in the index gets the distances of its format-free self."""
+    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    await idx.load()
+    for seed in range(5):
+        await idx.add("spotify", f"track{seed}", _unit_vec(seed))
+    query = _unit_vec(0) + 0.5 * _unit_vec(9)
+
+    with_cue = await idx.search(query + 2 * load_format_directions()[0], 5)
+    without_cue = await idx.search(query, 5)
+
+    assert [match.item_id for match in with_cue] == [match.item_id for match in without_cue]
+    np.testing.assert_allclose(
+        [match.distance for match in with_cue],
+        [match.distance for match in without_cue],
+        atol=1e-3,
+    )
+
+
+@pytest.mark.asyncio
+async def test_index_files_with_raw_embeddings_are_not_loaded(
+    tmp_path: Path, logger: logging.Logger
+) -> None:
+    """Embeddings stored with their format directions never end up next to ones without."""
+    old_files = _write_index_files(
+        tmp_path, "sonic_similarity_clap", {"track1": _unit_vec(1), "track2": _unit_vec(2)}
+    )
+
+    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    await idx.load()
+
+    assert len(idx) == 0
+    assert not idx.contains("spotify", "track1")
+    assert idx.get_analysis_id("spotify", "track1") is None
+    assert [path for path in old_files if path.exists()] == []
+
+    await idx.add("spotify", "track1", _unit_vec(1), 1)
+    await idx.save()
+    assert sorted(tmp_path.iterdir()) == sorted([idx._index_path, idx._keys_path])
 
 
 @pytest.mark.asyncio
@@ -128,7 +268,7 @@ async def test_get_embedding_o1_lookup_matches_provider(
     stored = idx.get_embedding("spotify", "track_xyz")
     assert stored is not None
     assert stored.shape == (CLAP_EMBEDDING_DIM,)
-    np.testing.assert_allclose(stored, vec, atol=1e-3)
+    np.testing.assert_allclose(stored, remove_format_directions(vec), atol=1e-3)
 
     # Same item_id under a different provider derives a different label → miss.
     assert idx.get_embedding("tidal", "track_xyz") is None
@@ -144,8 +284,8 @@ async def test_save_does_not_leave_tmp_file_behind(tmp_path: Path, logger: loggi
 
     await idx.save()
 
-    assert not (tmp_path / "sonic_similarity_clap_keys.json.tmp").exists()
-    assert (tmp_path / "sonic_similarity_clap_keys.json").exists()
+    assert not idx._keys_path.with_name(idx._keys_path.name + ".tmp").exists()
+    assert idx._keys_path.exists()
 
 
 @pytest.mark.asyncio
@@ -174,7 +314,7 @@ async def test_failed_index_save_leaves_the_keys_as_they_were(
     assert reloaded.get_analysis_id("spotify", "track1") == 1
     stored = reloaded.get_embedding("spotify", "track1")
     assert stored is not None
-    np.testing.assert_allclose(stored, _unit_vec(1), atol=1e-3)
+    np.testing.assert_allclose(stored, remove_format_directions(_unit_vec(1)), atol=1e-3)
 
 
 @pytest.mark.asyncio
@@ -225,8 +365,7 @@ async def test_close_waits_for_a_save_whose_task_was_cancelled(
     release.set()
     await close_task
 
-    keys_path = tmp_path / "sonic_similarity_clap_keys.json"
-    assert "track1" in keys_path.read_text(encoding="utf-8")
+    assert "track1" in idx._keys_path.read_text(encoding="utf-8")
     assert idx._index is None
 
 
@@ -290,15 +429,15 @@ async def test_corrupt_index_with_valid_keys_drops_keys_to_avoid_phantom_contain
     tmp_path: Path, logger: logging.Logger
 ) -> None:
     """A corrupt .usearch file alongside a valid keys file must clear both, not strand contains()."""
-    keys_path = tmp_path / "sonic_similarity_clap_keys.json"
-    index_path = tmp_path / "sonic_similarity_clap.usearch"
+    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    keys_path = idx._keys_path
+    index_path = idx._index_path
     # Plausible-shaped keys file referencing a label that no index backs.
     stale_label = derive_label("spotify", "phantom_track")
     keys_path.write_text(f'{{"{stale_label}": ["spotify", "phantom_track"]}}', encoding="utf-8")
     # Garbage bytes — usearch.load() will raise.
     index_path.write_bytes(b"not a usearch index")
 
-    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
     await idx.load()
 
     assert len(idx) == 0
@@ -312,11 +451,11 @@ async def test_missing_index_with_orphan_keys_drops_keys_to_avoid_phantom_contai
     tmp_path: Path, logger: logging.Logger
 ) -> None:
     """A keys file present without its index is meaningless — must be cleaned up on load."""
-    keys_path = tmp_path / "sonic_similarity_clap_keys.json"
+    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    keys_path = idx._keys_path
     stale_label = derive_label("tidal", "orphan_track")
     keys_path.write_text(f'{{"{stale_label}": ["tidal", "orphan_track"]}}', encoding="utf-8")
 
-    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
     await idx.load()
 
     assert len(idx) == 0

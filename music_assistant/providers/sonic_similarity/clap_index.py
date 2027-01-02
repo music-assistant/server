@@ -11,9 +11,10 @@ mandatory 18-dim weighted-Euclidean index. It is enabled per-instance
 via the enable_clap_index config entry; when disabled, no file is
 created and no embeddings are loaded.
 
-Storage lives under mass.storage_path as two sibling files:
-  sonic_similarity_clap.usearch        — HNSW graph + f16 vectors
-  sonic_similarity_clap_keys.json      — label → [provider, item_id, analysis_id]
+Storage lives under mass.storage_path as two sibling files, <tag> being a
+short hash of the format directions:
+  sonic_similarity_clap_<tag>.usearch        — HNSW graph + f16 vectors
+  sonic_similarity_clap_<tag>_keys.json      — label → [provider, item_id, analysis_id]
 
 The source of truth is the persisted AudioAnalysisData.clap_embedding field,
 populated by sonic_analysis; this index is a derived cache rebuilt
@@ -23,6 +24,14 @@ may be missing or null, and that embedding is then checked. Saves are
 debounced: at least SAVE_MIN_ADDS adds AND at least
 SAVE_MIN_INTERVAL_SECONDS since the last save, plus an unconditional flush
 on close.
+
+The index does not hold an embedding as it is stored. Lossy encoding moves an
+embedding along a few fixed directions (format_directions.npy), and with those
+left in, the tracks of one file format rank together. They are taken out of
+every embedding that enters the index and of every query. Embeddings with and
+without them, or with other directions taken out, must never share an index:
+that is what the tag in the file names is for. Files under another name are
+removed on load, and the next rebuild fills the index from the stored analyses.
 """
 
 from __future__ import annotations
@@ -32,8 +41,9 @@ import hashlib
 import json
 import threading
 import time
+from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -50,6 +60,7 @@ if TYPE_CHECKING:
 CLAP_EMBEDDING_DIM: int = 1024
 SAVE_MIN_ADDS: int = 1000
 SAVE_MIN_INTERVAL_SECONDS: float = 60.0
+FORMAT_DIRECTIONS_PATH: Path = Path(__file__).parent / "format_directions.npy"
 
 
 def derive_label(provider: str, item_id: str) -> int:
@@ -66,6 +77,29 @@ def derive_label(provider: str, item_id: str) -> int:
     """
     digest = hashlib.sha1(f"{provider}\x00{item_id}".encode()).digest()
     return int.from_bytes(digest[:8], byteorder="big", signed=False)
+
+
+@cache
+def load_format_directions() -> np.ndarray:
+    """
+    Return the directions along which lossy encoding moves a CLAP embedding.
+
+    Orthonormal rows of 1024 numbers. The first call reads them from disk, so
+    make it from a worker thread.
+    """
+    return cast("np.ndarray", np.load(FORMAT_DIRECTIONS_PATH))
+
+
+def remove_format_directions(embedding: np.ndarray) -> np.ndarray:
+    """
+    Return a CLAP embedding without its file format cue, at unit length.
+
+    :param embedding: 1024-dim CLAP embedding of audio or of a text.
+    """
+    directions = load_format_directions()
+    vec = embedding - (embedding @ directions.T) @ directions
+    norm = float(np.linalg.norm(vec))
+    return cast("np.ndarray", vec / norm) if norm else vec
 
 
 class ClapIndex:
@@ -123,9 +157,11 @@ class ClapIndex:
         """
         Insert or replace a track's CLAP embedding.
 
+        The index holds it without the format directions.
+
         :param provider: Music provider domain.
         :param item_id: Provider-specific track identifier.
-        :param embedding: 1024-dim CLAP audio embedding.
+        :param embedding: 1024-dim CLAP audio embedding, as stored with the analysis.
         :param analysis_id: Id of the stored analysis the embedding comes from.
         """
         if self._index is None:
@@ -145,7 +181,7 @@ class ClapIndex:
             )
             return
 
-        vec = np.asarray(embedding, dtype=np.float32)
+        vec = remove_format_directions(np.asarray(embedding, dtype=np.float32))
         if not await asyncio.to_thread(self._add_sync, label, vec, provider, item_id, analysis_id):
             return
         self._dirty_adds += 1
@@ -162,7 +198,9 @@ class ClapIndex:
 
     def get_embedding(self, provider: str, item_id: str) -> np.ndarray | None:
         """
-        Return the stored embedding for a (provider, item_id), or None if absent.
+        Return the embedding the index holds for a (provider, item_id), or None if absent.
+
+        That is the track's embedding without the format directions.
 
         O(1) via the derived label; prefer this on hot paths where the provider
         is known. Use get_embedding_by_item_id only when it isn't.
@@ -202,13 +240,17 @@ class ClapIndex:
         """
         Return the top-k nearest ScoredCandidate results.
 
-        :param embedding: 1024-dim query embedding (from CLAP text encoder).
+        The distance of a result is the cosine distance between the query and the
+        track, both without the format directions.
+
+        :param embedding: 1024-dim query embedding: from the CLAP text encoder, or
+            a track's embedding read back from this index.
         :param k: Max number of neighbors to return.
         """
         # pinned in a local: teardown runs on a worker thread and can land between reads
         if (index := self._index) is None or len(index) == 0:
             return []
-        vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        vec = remove_format_directions(np.asarray(embedding, dtype=np.float32).reshape(-1))
         matches = await asyncio.to_thread(self._search_sync, vec, k)
         results: list[ScoredCandidate] = []
         for label, distance in matches:
@@ -233,11 +275,13 @@ class ClapIndex:
 
     @property
     def _index_path(self) -> Path:
-        return Path(self._mass.storage_path) / f"{self._filename_stem}.usearch"
+        return Path(self._mass.storage_path) / f"{self._filename_stem}_{_directions_tag()}.usearch"
 
     @property
     def _keys_path(self) -> Path:
-        return Path(self._mass.storage_path) / f"{self._filename_stem}_keys.json"
+        return (
+            Path(self._mass.storage_path) / f"{self._filename_stem}_{_directions_tag()}_keys.json"
+        )
 
     def _load_sync(self) -> None:
         from usearch.index import (  # type: ignore[attr-defined]  # noqa: PLC0415
@@ -245,6 +289,9 @@ class ClapIndex:
             MetricKind,
             ScalarKind,
         )
+
+        # read from disk here, off the event loop: add() and search() use them on it
+        load_format_directions()
 
         with self._lock:
             self._index = Index(
@@ -254,6 +301,22 @@ class ClapIndex:
             )
             self._reverse = {}
             self._analysis_ids = {}
+
+            # Files under another name hold embeddings with other format directions taken
+            # out, or with none. They are not loaded, so the next rebuild reads every
+            # stored analysis into this index.
+            stale = [
+                path
+                for path in Path(self._mass.storage_path).glob(f"{self._filename_stem}*")
+                if path not in (self._index_path, self._keys_path)
+            ]
+            for path in stale:
+                path.unlink(missing_ok=True)
+            if stale:
+                self._logger.info(
+                    "Removed the Character index files of another version; "
+                    "the next rebuild fills the index from the stored analyses"
+                )
 
             # Index + keys are paired: a populated reverse map without a backing
             # index makes contains() lie and permanently blocks rebuilds from
@@ -401,3 +464,9 @@ class ClapIndex:
         if time.monotonic() - self._last_save < SAVE_MIN_INTERVAL_SECONDS:
             return
         await self.save()
+
+
+@cache
+def _directions_tag() -> str:
+    """Return the part of the index file names that identifies the format directions."""
+    return hashlib.sha1(load_format_directions().tobytes()).hexdigest()[:8]

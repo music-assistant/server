@@ -14,7 +14,11 @@ from music_assistant_models.enums import ProviderType
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.music_provider import MusicProvider
-from music_assistant.providers.sonic_similarity.clap_index import CLAP_EMBEDDING_DIM, ClapIndex
+from music_assistant.providers.sonic_similarity.clap_index import (
+    CLAP_EMBEDDING_DIM,
+    ClapIndex,
+    remove_format_directions,
+)
 from music_assistant.providers.sonic_similarity.constants import (
     AA_PROVIDER_DOMAIN,
     ACTION_REBUILD_18DIM,
@@ -140,14 +144,14 @@ async def test_only_the_changed_analyses_are_read(
 
 
 async def test_index_files_without_analysis_ids_are_corrected_on_load(
-    analysis: AudioAnalysisController, start_plugin: Callable[[], Any], tmp_path: Path
+    analysis: AudioAnalysisController, start_plugin: Callable[[], Any]
 ) -> None:
     """Index files that hold no analysis ids load, and end up with the stored fingerprints."""
     await _store(analysis, "again", seed=1)
     await _store(analysis, "other", seed=2)
     plugin = await start_plugin()
+    keys_path = plugin._clap_index._keys_path
     await plugin.unload()
-    keys_path = tmp_path / "sonic_similarity_clap_keys.json"
     entries = json.loads(keys_path.read_text(encoding="utf-8"))
     keys_path.write_text(
         json.dumps({label: entry[:2] for label, entry in entries.items()}), encoding="utf-8"
@@ -165,13 +169,13 @@ async def test_index_files_without_analysis_ids_are_corrected_on_load(
 
 
 async def test_keys_older_than_the_index_are_corrected_on_load(
-    analysis: AudioAnalysisController, start_plugin: Callable[[], Any], tmp_path: Path
+    analysis: AudioAnalysisController, start_plugin: Callable[[], Any]
 ) -> None:
     """A stop between the two file writes of a save is repaired by the next start."""
     await _store(analysis, "again", seed=1)
     plugin = await start_plugin()
+    keys_path = plugin._clap_index._keys_path
     await plugin.unload()
-    keys_path = tmp_path / "sonic_similarity_clap_keys.json"
     older_keys = keys_path.read_text(encoding="utf-8")
     await _store(analysis, "again", seed=3, version=2)
     await _store(analysis, "new", seed=4)
@@ -184,6 +188,43 @@ async def test_keys_older_than_the_index_are_corrected_on_load(
     _assert_fingerprint(plugin, "again", seed=3)
     _assert_fingerprint(plugin, "new", seed=4)
     assert len(plugin._clap_index) == 2
+
+
+async def test_index_with_raw_fingerprints_is_built_again_from_the_stored_analyses(
+    analysis: AudioAnalysisController, start_plugin: Callable[[], Any], tmp_path: Path
+) -> None:
+    """An index that holds the fingerprints as stored is replaced whole, with no analysis changed."""
+    from usearch.index import (  # type: ignore[attr-defined]  # noqa: PLC0415
+        Index,
+        MetricKind,
+        ScalarKind,
+    )
+
+    await _store(analysis, "one", seed=1)
+    await _store(analysis, "two", seed=2)
+    plugin = await start_plugin()
+    keys_path = plugin._clap_index._keys_path
+    index_path = plugin._clap_index._index_path
+    await plugin.unload()
+    # the same tracks and analysis ids, but with the fingerprints as they are stored
+    old_keys_path = tmp_path / "sonic_similarity_clap_keys.json"
+    old_index_path = tmp_path / "sonic_similarity_clap.usearch"
+    keys_path.rename(old_keys_path)
+    index_path.unlink()
+    old_index = Index(ndim=CLAP_EMBEDDING_DIM, metric=MetricKind.Cos, dtype=ScalarKind.F16)
+    for label, (_, item_id, _) in json.loads(old_keys_path.read_text(encoding="utf-8")).items():
+        old_index.add(int(label), _fingerprint({"one": 1, "two": 2}[item_id]))
+    old_index.save(str(old_index_path))
+    read = _spy_on_read_rows(analysis)
+
+    plugin = await start_plugin()
+
+    assert sorted(read) == ["one", "two"]
+    _assert_fingerprint(plugin, "one", seed=1)
+    _assert_fingerprint(plugin, "two", seed=2)
+    assert len(plugin._clap_index) == 2
+    assert not old_index_path.exists()
+    assert not old_keys_path.exists()
 
 
 async def test_track_without_a_stored_analysis_leaves_the_character_index(
@@ -264,7 +305,10 @@ def _assert_fingerprint(plugin: Any, item_id: str, *, seed: int) -> None:
     stored = plugin._clap_index.get_embedding(PROVIDER, item_id)
     assert stored is not None
     np.testing.assert_allclose(
-        stored, _fingerprint(seed), atol=1e-3, err_msg=f"unexpected fingerprint for {item_id}"
+        stored,
+        remove_format_directions(_fingerprint(seed)),
+        atol=1e-3,
+        err_msg=f"unexpected fingerprint for {item_id}",
     )
 
 
