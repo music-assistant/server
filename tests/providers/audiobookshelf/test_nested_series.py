@@ -144,9 +144,9 @@ def test_series_ancestors(
         ),
         (
             False,
-            "5",
+            "",
             [
-                MediaItemCollection(title="Cosmere", sequence="5"),
+                MediaItemCollection(title="Cosmere"),
                 MediaItemCollection(title="Mistborn", sequence="2"),
                 MediaItemCollection(title="Discworld", sequence="4"),
             ],
