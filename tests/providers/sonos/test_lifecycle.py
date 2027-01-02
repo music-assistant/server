@@ -15,7 +15,7 @@ from music_assistant_models.constants import (
 from music_assistant_models.enums import IdentifierType, MediaType, PlayerFeature, ProtocolRole
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import CONF_POWER_CONTROL
+from music_assistant.constants import CONF_POWER_CONTROL, MAIN_ZONE
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
 from music_assistant.providers.sonos.const import (
     DEVICE_FEATURE_PORTABLE,
@@ -77,6 +77,7 @@ async def _attach_speaker(scenario: Scenario, *, portable: bool = True) -> Sonos
             "device": {
                 "id": UID,
                 "name": "Speaker A",
+                "model": "S27" if portable else "S39",
                 "modelDisplayName": "Roam" if portable else "Era 100",
                 "capabilities": [SonosCapability.PLAYBACK],
                 "deviceFeatures": [
@@ -100,6 +101,13 @@ async def _attach_speaker(scenario: Scenario, *, portable: bool = True) -> Sonos
         await protocol.setup()
     await scenario.settle()
     return protocol
+
+
+async def test_a_speaker_is_known_by_its_model_name_and_number(scenario: Scenario) -> None:
+    """The number tells two generations of a model apart, which share their name."""
+    protocol = await _attach_speaker(scenario)
+
+    assert (protocol.device_info.model, protocol.device_info.model_id) == ("Roam", "S27")
 
 
 async def test_a_zone_of_an_amp_multi_is_reached_on_its_own_ports(scenario: Scenario) -> None:
@@ -151,6 +159,7 @@ async def test_a_new_speaker_is_the_native_protocol_of_a_minted_player(
     assert player.get_role(UID) == ProtocolRole.NATIVE
     assert (IdentifierType.UUID, UID) in protocol.identifiers
     assert (IdentifierType.MAC_ADDRESS, "F0:F6:C1:CC:8D:04") in protocol.identifiers
+    assert (IdentifierType.ZONE, MAIN_ZONE) in protocol.identifiers
 
 
 async def test_a_new_speaker_sleeps_as_powered_off_by_the_power_control_of_its_player(
@@ -195,18 +204,19 @@ async def test_a_speaker_on_mains_power_has_no_power_control_of_its_own(
     assert protocol.player.state.power_control == expected
 
 
-async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
+async def test_a_new_speaker_fetches_its_cloud_queue_under_the_queue_id(
     scenario: Scenario,
 ) -> None:
-    """The cloud queue a speaker is handed is served under the id of its protocol."""
+    """The cloud queue a speaker is handed is served under the id of its queue and its tag."""
     protocol = await _attach_speaker(scenario)
     assert protocol.player is not None
     group = cast("MagicMock", protocol.client.player.group)
     group.play_cloud_queue = AsyncMock()
+    queue_id = scenario.mass.player_queues.queue_id_for(protocol.player.player_id)
     media = PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
-        source_id=protocol.player.player_id,
+        source_id=queue_id,
         queue_item_id="item_a",
         queue_session_id="session_a",
     )
@@ -214,9 +224,11 @@ async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     await protocol.play_media(media)
 
     cloud_queue_url = group.play_cloud_queue.call_args.args[0]
-    assert cloud_queue_url.endswith(f"/sonos_queue/{UID}/v2.3/")
+    assert cloud_queue_url.endswith(
+        f"/sonos_queue/{queue_id}/{protocol.cloud_queue_path_tag}/v2.3/"
+    )
     # the queue it plays is the queue of its player
-    assert protocol.cloud_queue_id == protocol.player.player_id
+    assert protocol.cloud_queue_id == queue_id
 
 
 async def test_a_speaker_listens_to_its_events_only_while_attached(scenario: Scenario) -> None:

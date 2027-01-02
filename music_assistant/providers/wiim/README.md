@@ -98,11 +98,12 @@ level.
 
 Only official speakers play. They support the player queue (`ENQUEUE`): the current item goes out
 with `play_media`, and the next one is handed over in advance with UPnP `SetNextAVTransportURI`,
-for gapless playback. The device gets the stream URL from `resolve_stream_url` with DIDL-Lite
-metadata. That metadata says whether the URL is served as a file, which a device can ask for in
-parts.
+for gapless playback. The event that reports the device went on to that next stream brings no
+position, so the position starts at 0 then. The device gets the stream URL from `resolve_stream_url`
+with DIDL-Lite metadata. That metadata says whether the URL is served as a file, which a device can
+ask for in parts.
 
-The speaker fetches files (`fetches_files`): it pauses, resumes and seeks by asking for a part of
+The speaker fetches files (`FETCHES_FILES`): it pauses, resumes and seeks by asking for a part of
 the track. It also seeks in a file by itself (`can_seek_in_file`), so a seek in such an item goes
 to the device instead of starting a new stream. When it asks for its file again after a seek of its
 own, the position is read back after one second, as the device sends no event for that seek.
@@ -217,20 +218,23 @@ that did not take effect raises.
 
 Native grouping and audio-protocol grouping can both be possible for one device. A generic device
 sets `prefer_native_grouping` while its API is reachable, so it groups natively before its DLNA or
-AirPlay output does. A group that already plays over an audio protocol that groups members, such as
-AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising its AirPlay
-receiver, so a native follower could not stay in that session once its leader leaves. A group on
-DLNA, which does not group, or on no protocol yet takes it natively. An official speaker does not
-set it, so the player controller picks the grouping method by its usual order (see the
-[Player Controller README](../../controllers/players/README.md)). `is_native_group_compatible`
-limits native grouping to the peers `can_group_with` offers.
+AirPlay output does. A group that plays, or is about to play, over an audio protocol that groups
+members, such as AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising
+its AirPlay receiver, so a native follower could not stay in that session once its leader leaves. A
+group on DLNA, which does not group, or that needs no audio protocol takes it natively. An official
+speaker does not set it, so the player controller picks the grouping method by its usual order (see
+the [Player Controller README](../../controllers/players/README.md)).
+`is_native_group_compatible` limits native grouping to the peers `can_group_with` offers.
 
 ### Stereo Pairs
 
 A stereo pair made in the WiiM Home app (a native set) is one player: the leader's. Its leader
 reports the set channel of each set speaker while the pair plays alone, and the left or right
 channel while the pair is part of a larger group. The coordinator keeps the set per leader in the
-persistent cache, so it is still known after a restart while the pair is grouped. The leader then
+persistent cache, so it is still known after a restart while the pair is grouped, and while the
+leader is offline or disabled. The set is forgotten when the player of its leader is removed for
+good (`on_protocol_removed`), and at the provider start when its leader has no stored config; its
+other speakers can then get a player of their own. The leader of a known set
 reports the set's channel layout (stereo for a pair) and the multi-channel player type. The player
 of a set speaker is removed (`remove_absorbed_players`), and discovery looks again for a speaker
 that left the set. Set speakers are no group members and no grouping candidates. A pair can only
@@ -244,6 +248,9 @@ would take it apart.
   affected, and neither is a session the device runs itself: when the polled status names the
   vendor of another app (see Active Source), the report is taken, because core ignores the source
   of an idle player.
+- **Stopped input.** A device that stops on an input (Line In, Optical In) stays on it, and
+  switching to that same input again does not start it. Selecting the input the device is already
+  on therefore also sends a play. Bluetooth is left out, because a play there can start the phone.
 - **Stale position on a new stream.** Right after a handover the device can report the new stream at
   its end, or at the position the previous content was at. A position is only taken once it fits
   the time since the handover, with 2 seconds of slack, for at most 10 seconds.

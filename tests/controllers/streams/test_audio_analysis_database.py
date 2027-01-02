@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import pathlib
 import sqlite3
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.audio_analysis import AudioAnalysisCoverage
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import ProviderUnavailableError
 from music_assistant_models.media_items import AudioFormat, ProviderMapping, Track
+from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.audio_analysis as audio_analysis_mod
 from music_assistant.constants import (
+    DB_TABLE_ARTISTS,
     DB_TABLE_AUDIO_ANALYSIS,
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_SETTINGS,
+    DB_TABLE_TRACK_ARTISTS,
+    UNKNOWN_ARTIST,
 )
 from music_assistant.controllers.streams.audio_analysis import (
     LOUDNESS_ANALYSIS_DOMAIN,
@@ -42,7 +47,10 @@ from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Coroutine
+
+UNKNOWN_ARTIST_ID = 1
+KNOWN_ARTIST_ID = 2
 
 
 @pytest.fixture
@@ -51,9 +59,11 @@ async def library_db(tmp_path: pathlib.Path) -> AsyncGenerator[DatabaseConnectio
     db = DatabaseConnection(str(tmp_path / "library.db"))
     await db.setup()
     await db.execute(
-        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}("
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}(item_id INTEGER, "
         "provider_item_id TEXT, provider_instance TEXT, provider_domain TEXT, media_type TEXT)"
     )
+    await db.execute(f"CREATE TABLE {DB_TABLE_ARTISTS}(item_id INTEGER PRIMARY KEY, name TEXT)")
+    await db.execute(f"CREATE TABLE {DB_TABLE_TRACK_ARTISTS}(track_id INTEGER, artist_id INTEGER)")
     await db.commit()
     yield db
     await db.close()
@@ -107,7 +117,9 @@ async def _assert_analysis_unavailable(ctrl: AudioAnalysisController) -> None:
     assert await ctrl.get_extra_data_for_album_tracks(["t0"], "fs--a", "sonic_analysis") == []
     for operation in (
         ctrl.delete_audio_analysis("t0", "fs--a"),
+        ctrl.delete_supplied_loudness("fs--a"),
         ctrl.get_audio_analysis_count("sonic_analysis"),
+        ctrl.get_audio_analysis_count_and_latest_id("sonic_analysis"),
         ctrl.get_audio_analysis_version("t0", "fs--a", "sonic_analysis"),
         ctrl.get_coverage("sonic_analysis"),
         ctrl.get_failures(),
@@ -335,6 +347,40 @@ async def test_delete_measured_loudness_keeps_other_analysis(
 
 
 @pytest.mark.asyncio
+async def test_delete_supplied_loudness_keeps_other_analysis(ctrl: AudioAnalysisController) -> None:
+    """Only what the provider supplied goes, for all of its items."""
+    await ctrl.setup_database()
+    for item_id, provider, domain in (
+        ("t1", "tidal", "provider_loudness"),
+        ("t1", "tidal", "loudness_analysis"),
+        ("t1", "tidal", "smart_fades"),
+        ("t2", "tidal", "provider_loudness"),
+        ("t1", "qobuz", "provider_loudness"),
+    ):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": "track",
+                "item_id": item_id,
+                "provider": provider,
+                "aa_provider_domain": domain,
+                "header": "{}",
+                "payload": b"",
+                "analysis_version": 1,
+            },
+        )
+
+    await ctrl.delete_supplied_loudness("tidal")
+
+    rows = await ctrl.database.get_rows(AA_TABLE_ANALYSIS, limit=0)
+    assert sorted((r["item_id"], r["provider"], r["aa_provider_domain"]) for r in rows) == [
+        ("t1", "qobuz", "provider_loudness"),
+        ("t1", "tidal", "loudness_analysis"),
+        ("t1", "tidal", "smart_fades"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_candidate_queries_read_library_keys_through_temp_table(
     ctrl: AudioAnalysisController, library_db: DatabaseConnection
 ) -> None:
@@ -384,6 +430,112 @@ async def test_candidate_queries_read_library_keys_through_temp_table(
         "SELECT * FROM temp.candidate_tracks", limit=0
     )
     assert leftover == []
+
+
+@pytest.mark.asyncio
+async def test_candidates_without_a_known_artist_come_first(
+    ctrl: AudioAnalysisController, library_db: DatabaseConnection
+) -> None:
+    """Tracks whose only artist is unknown lead the candidates; the count is unchanged."""
+    await ctrl.setup_database()
+    ctrl.mass.providers = [MagicMock(domain="filesystem_local", available=True)]  # type: ignore[misc]
+    await _insert_artists(library_db)
+    # the tracks without a known artist sort last by their file name
+    await _insert_track(library_db, 1, "a1", KNOWN_ARTIST_ID)
+    await _insert_track(library_db, 2, "a2")
+    await _insert_track(library_db, 3, "z1", UNKNOWN_ARTIST_ID)
+    await _insert_track(library_db, 4, "z2", UNKNOWN_ARTIST_ID, KNOWN_ARTIST_ID)
+    await _insert_track(library_db, 5, "z3", UNKNOWN_ARTIST_ID)
+    await library_db.commit()
+
+    candidates = await ctrl._find_candidates_missing_analysis({"sonic_analysis": 1}, limit=0)
+
+    assert [c["item_id"] for c in candidates] == ["z1", "z3", "a1", "a2", "z2"]
+    assert await ctrl._count_candidates_missing_analysis("sonic_analysis", 1) == 5
+
+
+@pytest.mark.asyncio
+async def test_background_scan_gets_past_declined_tracks_without_a_known_artist(
+    ctrl: AudioAnalysisController,
+    library_db: DatabaseConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tracks at the head of the list that their provider declines never hold back the rest."""
+    await ctrl.setup_database()
+    await _insert_artists(library_db)
+    await _insert_track(library_db, 1, "a1", KNOWN_ARTIST_ID)
+    await _insert_track(library_db, 2, "a2", KNOWN_ARTIST_ID)
+    await _insert_track(library_db, 3, "z1", UNKNOWN_ARTIST_ID)
+    await _insert_track(library_db, 4, "z2", UNKNOWN_ARTIST_ID)
+    await library_db.commit()
+    # an earlier lookup found no match: the row is below the current version, so the track
+    # is a candidate every night while the provider declines it during its cooldown
+    for item_id in ("z1", "z2"):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": "track",
+                "item_id": item_id,
+                "provider": "filesystem_local--x",
+                "aa_provider_domain": "acoustid_lookup",
+                "header": "{}",
+                "payload": b"",
+                "analysis_version": -1,
+            },
+        )
+    await ctrl.database.commit()
+
+    offered: list[str] = []
+
+    async def _start_analysis(*, streamdetails: StreamDetails, **_kwargs: object) -> bool:
+        offered.append(streamdetails.item_id)
+        return not streamdetails.item_id.startswith("z")
+
+    acoustid = MagicMock(spec=AudioAnalysisProvider)
+    acoustid.domain = acoustid.instance_id = acoustid.name = "acoustid_lookup"
+    acoustid.available = True
+    acoustid.unloading = False
+    acoustid.analysis_version = 1
+    acoustid.media_types = frozenset({MediaType.TRACK})
+    acoustid.start_analysis = AsyncMock(side_effect=_start_analysis)
+    monkeypatch.setattr(AudioAnalysisController, "providers", property(lambda _self: [acoustid]))
+    monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR", 0.0)
+
+    filesystem = MagicMock(domain="filesystem_local", available=True)
+    filesystem.get_stream_details = AsyncMock(
+        side_effect=lambda item_id, _media_type: StreamDetails(
+            provider="filesystem_local--x",
+            item_id=item_id,
+            audio_format=AudioFormat(content_type=ContentType.FLAC),
+            media_type=MediaType.TRACK,
+            stream_type=StreamType.LOCAL_FILE,
+            path=f"/music/{item_id}.flac",
+        )
+    )
+    mass = cast("MagicMock", ctrl.mass)
+    mass.providers = [filesystem]
+    mass.get_provider = MagicMock(return_value=filesystem)
+    mass.config.get_raw_core_config_value = MagicMock(return_value=1)
+
+    def _create_task(coro: Coroutine[Any, Any, Any]) -> MagicMock:
+        coro.close()
+        return MagicMock(spec=asyncio.Task)
+
+    mass.create_task = MagicMock(side_effect=_create_task)
+    streamed: list[str] = []
+
+    async def _media_stream(
+        streamdetails: StreamDetails, _pcm_format: AudioFormat, **_kwargs: object
+    ) -> AsyncGenerator[bytes]:
+        streamed.append(streamdetails.item_id)
+        yield b"\x00" * 64
+
+    mass.streams.audio.get_media_stream = _media_stream
+
+    await ctrl._run_background_scan()
+
+    assert offered == ["z1", "z2", "a1", "a2"]
+    assert streamed == ["a1", "a2"]
 
 
 async def test_coverage_reads_analysis_rows_through_covering_indexes(
@@ -447,6 +599,54 @@ async def test_analysis_count_and_rows_hold_the_tracks_of_one_domain(
 
     assert count == 2
     assert sorted(row["item_id"] for row in rows) == ["t1", "t2"]
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_analysis_gets_a_new_id(
+    ctrl: AudioAnalysisController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Storing an analysis again changes its id and the latest id, but not the count."""
+    monkeypatch.setattr(audio_analysis_mod, "_ANALYSIS_ROWS_BATCH_SIZE", 2)
+    await ctrl.setup_database()
+    count_and_latest_id = ctrl.get_audio_analysis_count_and_latest_id
+    assert await count_and_latest_id(SONIC_ANALYSIS_DOMAIN) == (0, 0)
+    music_provider = MagicMock(spec=MusicProvider, is_streaming_provider=False)
+    music_provider.instance_id = "fs--a"
+    ctrl.mass.get_provider = MagicMock(return_value=music_provider)  # type: ignore[method-assign]
+
+    async def _store(item_id: str, domain: str = SONIC_ANALYSIS_DOMAIN) -> None:
+        await ctrl.set_audio_analysis(item_id, "fs--a", domain, AudioAnalysisData(bpm=120.0))
+
+    async def _ids() -> dict[str, int]:
+        return {
+            item_id: analysis_id
+            async for item_id, provider, analysis_id in ctrl.iter_audio_analysis_ids(
+                SONIC_ANALYSIS_DOMAIN
+            )
+            if provider == "fs--a"
+        }
+
+    for item_id in ("t1", "t2", "t3", "t4"):
+        await _store(item_id)
+    before = await _ids()
+    assert await count_and_latest_id(SONIC_ANALYSIS_DOMAIN) == (4, before["t4"])
+
+    await _store("t2")
+    await _store("t2", SMART_FADES_ANALYSIS_DOMAIN)
+
+    after = await _ids()
+    assert after["t2"] > before["t4"]
+    assert after == {**before, "t2": after["t2"]}
+    assert await count_and_latest_id(SONIC_ANALYSIS_DOMAIN) == (4, after["t2"])
+    wanted = [after["t1"], after["t2"], after["t4"]]
+    rows = [
+        row
+        async for row in ctrl.iter_audio_analysis_rows(SONIC_ANALYSIS_DOMAIN, analysis_ids=wanted)
+    ]
+    assert sorted(row["item_id"] for row in rows) == ["t1", "t2", "t4"]
+    assert [
+        row async for row in ctrl.iter_audio_analysis_rows(SONIC_ANALYSIS_DOMAIN, analysis_ids=[])
+    ] == []
 
 
 @pytest.mark.asyncio
@@ -656,6 +856,30 @@ async def test_setup_database_on_file_without_settings_table(
     assert version is not None
     assert int(version["value"]) == AA_DB_SCHEMA_VERSION
     assert not (tmp_path / f"{AA_DB_FILENAME}.corrupt").exists()
+
+
+async def _insert_artists(library_db: DatabaseConnection) -> None:
+    for item_id, name in ((UNKNOWN_ARTIST_ID, UNKNOWN_ARTIST), (KNOWN_ARTIST_ID, "Artist A")):
+        await library_db.insert(DB_TABLE_ARTISTS, {"item_id": item_id, "name": name})
+
+
+async def _insert_track(
+    library_db: DatabaseConnection, item_id: int, provider_item_id: str, *artist_ids: int
+) -> None:
+    await library_db.insert(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {
+            "item_id": item_id,
+            "provider_item_id": provider_item_id,
+            "provider_instance": "filesystem_local--x",
+            "provider_domain": "filesystem_local",
+            "media_type": "track",
+        },
+    )
+    for artist_id in artist_ids:
+        await library_db.insert(
+            DB_TABLE_TRACK_ARTISTS, {"track_id": item_id, "artist_id": artist_id}
+        )
 
 
 def _music_provider(instance_id: str, domain: str, streaming: bool) -> MagicMock:

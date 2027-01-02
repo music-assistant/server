@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import struct
 import time
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -14,8 +13,11 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
-from music_assistant.providers.sonic_analysis import SonicAnalysisProvider, SonicSessionData
 from music_assistant.providers.sonic_analysis.clap_prompts import SCALAR_PROMPT_PAIRS
+from music_assistant.providers.sonic_analysis.provider import (
+    SonicAnalysisProvider,
+    SonicSessionData,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -53,7 +55,6 @@ def _make_provider() -> tuple[SonicAnalysisProvider, AsyncMock, AsyncMock]:
     p._clap_model = None
     p._clap_prompt_order = []
     p._clap_text_embeddings = None
-    p.analysis_version = 1
     p.post_analysis = post_analysis_mock  # type: ignore[method-assign]
     return p, set_aa_mock, post_analysis_mock
 
@@ -70,11 +71,11 @@ def _make_streamdetails(item_id: str = "track-1") -> MagicMock:
 
 def _make_audio_format(
     sample_rate: int = 22050,
-    bit_depth: int = 16,
+    bit_depth: int = 32,
     channels: int = 1,
-    content_type: ContentType = ContentType.PCM_S16LE,
+    content_type: ContentType = ContentType.PCM_F32LE,
 ) -> AudioFormat:
-    """Return a real AudioFormat for 16-bit mono PCM."""
+    """Return a real AudioFormat for mono float PCM."""
     return AudioFormat(
         content_type=content_type,
         sample_rate=sample_rate,
@@ -90,8 +91,8 @@ def _make_pcm_sine(
     """Generate a simple sine-wave PCM block sufficient for one 10-second feature block."""
     n = int(sample_rate * duration_sec)
     t = np.linspace(0, duration_sec, n, endpoint=False)
-    wave = (np.sin(2 * np.pi * 440 * t) * 0.5 * 32767).astype(np.int16)
-    return struct.pack(f"<{n}h", *wave)
+    wave: np.ndarray = np.sin(2 * np.pi * 440 * t) * 0.5
+    return wave.astype(np.float32).tobytes()
 
 
 def _make_session(
@@ -99,7 +100,7 @@ def _make_session(
     session_id: str,
     *,
     sample_rate: int = 22050,
-    bit_depth: int = 16,
+    bit_depth: int = 32,
     channels: int = 1,
 ) -> SonicSessionData:
     """
@@ -160,6 +161,7 @@ async def test_finalize_calls_set_audio_analysis_and_post_analysis() -> None:
     call_kwargs = set_aa.call_args.kwargs
     assert call_kwargs["item_id"] == session.streamdetails.item_id
     assert call_kwargs["aa_provider_domain"] == provider.domain
+    assert call_kwargs["analysis_version"] == 2
     analysis_arg = call_kwargs["analysis"]
     assert isinstance(analysis_arg, AudioAnalysisData)
     assert analysis_arg.duration is not None

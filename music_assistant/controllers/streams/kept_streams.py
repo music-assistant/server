@@ -57,22 +57,54 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         """Initialize instance."""
         self._streams: dict[str, dict[KeptStreamKey, StreamT]] = {}
 
-    def get(self, player_id: str, key: KeptStreamKey) -> StreamT | None:
+    def get(self, player_id: str, key: KeptStreamKey, *, any_start: bool = False) -> StreamT | None:
         """
         Return the kept stream a player fetches an item as, if it exists.
 
         :param player_id: The id the player fetches the stream under.
         :param key: The item and the playback it belongs to.
+        :param any_start: Whether a stream of the item from another position will do, for a
+            part of a play that started before the item's start moved to its next play.
         """
-        streams = self._streams.get(player_id, {})
-        if (stream := streams.get(key)) is not None:
+        if (stream := self.get_exact(player_id, key)) is not None:
             return stream
+        streams = self._streams.get(player_id, {})
         # a fade into a track moves the position the track starts at
         return next(
             (
                 stream
                 for known, stream in streams.items()
-                if stream.mix is not None and known[:3] == key[:3]
+                if (any_start or stream.mix is not None) and known[:3] == key[:3]
+            ),
+            None,
+        )
+
+    def get_exact(self, player_id: str, key: KeptStreamKey) -> StreamT | None:
+        """
+        Return the kept stream a player fetches an item as from the position the key names.
+
+        :param player_id: The id the player fetches the stream under.
+        :param key: The item, the playback it belongs to and the position its stream starts at.
+        """
+        return self._streams.get(player_id, {}).get(key)
+
+    def start_after_fade(self, session_id: str, owner_id: str, item_id: str) -> float | None:
+        """
+        Return the position in an item its kept stream counts from, if a fade leads into it.
+
+        :param session_id: The playback session the item belongs to.
+        :param owner_id: The queue the item is on.
+        :param item_id: The queue item.
+        :return: The position in seconds, None when no stream is kept that starts with a fade.
+        """
+        return next(
+            (
+                stream.mix.start_after_fade
+                for streams in self._streams.values()
+                for known, stream in streams.items()
+                if known[:3] == (session_id, owner_id, item_id)
+                and stream.mix is not None
+                and stream.mix.start_after_fade is not None
             ),
             None,
         )
@@ -95,6 +127,18 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         for known in list(streams)[:-MAX_KEPT_MIXES_PER_PLAYER]:
             if streams[known].mix is not None and known in unread:
                 streams.pop(known).close()
+
+    def discard(self, player_id: str, stream: StreamT) -> None:
+        """
+        Stop keeping a stream a player fetches, and give up what it keeps.
+
+        :param player_id: The id the player fetches the stream under.
+        :param stream: The stream to let go of.
+        """
+        streams = self._streams.get(player_id, {})
+        for key in [key for key, kept in streams.items() if kept is stream]:
+            del streams[key]
+        stream.close()
 
     def release(self, owner_id: str, current_session_id: str | None) -> None:
         """

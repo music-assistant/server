@@ -19,7 +19,7 @@ from torchaudio.transforms import SpectralCentroid
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.util import is_arm, system_meets_requirements
+from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
     ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS,
@@ -27,13 +27,13 @@ from music_assistant.models.audio_analysis_provider import (
 )
 
 from . import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
+from .constants import ANALYSIS_VERSION
 from .dbn_postprocessor import DBNDownBeatTracker
 from .feature_extractor import AdvancedBeatFeatureExtractor
 from .helpers import (
     aggregate_series_to_bins,
     calculate_overall_bpm,
     compute_band_rms_frames,
-    decode_pcm_chunk_to_mono,
 )
 from .resources.skey_model import KEY_MAP as SKEY_KEY_MAP
 from .resources.skey_model import VQT, ChromaNet, CropCQT, load_skey_components
@@ -114,11 +114,11 @@ class SmartFadesProvider(AudioAnalysisProvider):
     """Smart fades audio analysis provider using Beat This for beat tracking."""
 
     max_analysis_duration = ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS
-    # v3: FireRed AED vocal activity
-    analysis_version = 3
+    analysis_version = ANALYSIS_VERSION
     # We only want to analyze tracks
     media_types = frozenset({MediaType.TRACK})
     has_unloadable_models = True
+    takes_analysis_audio = True
 
     def __init__(
         self,
@@ -166,9 +166,8 @@ class SmartFadesProvider(AudioAnalysisProvider):
         if not data:
             return
 
-        pcm_mono = await self._run_offloaded(
-            decode_pcm_chunk_to_mono, data.input_audio_format, pcm_chunk
-        )
+        # copied, as torch wants writable memory
+        pcm_mono = np.frombuffer(pcm_chunk, dtype=np.float32).copy()
         if pcm_mono.size == 0:
             return
 
@@ -216,15 +215,6 @@ class SmartFadesProvider(AudioAnalysisProvider):
                 "Check your internet connection or try again later."
             )
             raise SetupFailedError(msg) from err
-        # torch aarch64 wheels advertise fbgemm in supported_engines but its kernels are x86-only.
-        preference = ("qnnpack", "fbgemm") if is_arm() else ("fbgemm", "qnnpack")
-        supported_engines = torch.backends.quantized.supported_engines
-        quantized_engine = next((e for e in preference if e in supported_engines), None)
-        if quantized_engine is not None and torch.backends.quantized.engine != quantized_engine:
-            torch.backends.quantized.engine = quantized_engine
-        beat_this_model.model = torch.ao.quantization.quantize_dynamic(  # type: ignore[no-untyped-call]
-            beat_this_model.model, {torch.nn.Linear}, dtype=torch.qint8
-        )
         beat_this_post_processor = DBNDownBeatTracker(
             beats_per_bar=[3, 4], min_bpm=55, max_bpm=215, fps=50
         )
@@ -516,7 +506,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
         data: SmartFadesData,
         last: bool,
     ) -> None:
-        """Resample source PCM to 16 kHz and extract FireRed fbank features."""
+        """Resample PCM to 16 kHz and extract FireRed fbank features."""
         fbank = data.vocal_fbank
         resampler = data.vocal_resampler
         if fbank is None:

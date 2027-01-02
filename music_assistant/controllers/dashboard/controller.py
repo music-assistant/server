@@ -6,6 +6,7 @@ import asyncio
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 from weakref import WeakValueDictionary
@@ -21,6 +22,7 @@ from music_assistant_models.errors import (
 )
 
 from music_assistant.constants import APP_MA_HOST
+from music_assistant.controllers.webserver.auth import TOKEN_GUEST_EXPIRATION
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_client_id,
     get_current_user,
@@ -37,6 +39,11 @@ if TYPE_CHECKING:
 DASHBOARD_VIEWER_USERNAME = "dashboard_viewer"
 DASHBOARD_VIEWER_DISPLAY_NAME = "Dashboard Viewer"
 DASHBOARD_CODE_EXPIRY_HOURS = 1
+# A viewer can exchange the code for a full guest token just before the code expires.
+URL_DASHBOARD_EXPIRY_SECONDS = timedelta(
+    hours=DASHBOARD_CODE_EXPIRY_HOURS, days=TOKEN_GUEST_EXPIRATION
+).total_seconds()
+URL_DASHBOARD_ID_PREFIX = "url_"
 # every real dashboard type, i.e. what a registration supports when not given explicitly
 ALL_DASHBOARD_TYPES = frozenset(t for t in DashboardType if t != DashboardType.UNKNOWN)
 
@@ -90,6 +97,8 @@ class DashboardController(CoreController):
         self._casts: dict[str, _Cast] = {}
         # launches in flight; each one suspends the key of the cast it replaces
         self._pending_casts: dict[str, _Cast] = {}
+        # URL dashboards follow the owner's preferences but never appear in the session list.
+        self._url_dashboards: dict[str, _Cast] = {}
         self._settings_providers: list[tuple[DashboardType, frozenset[str]]] = []
         self.register_settings_provider(
             DashboardType.NOW_PLAYING, frozenset({NOW_PLAYING_WAVEFORM_KEY})
@@ -276,6 +285,9 @@ class DashboardController(CoreController):
         """
         Return a fully-qualified dashboard URL for a client to load itself.
 
+        With no matching display, a user holding the users.invite scope gets a URL
+        dashboard that follows their dashboard settings.
+
         :param dashboard: Dashboard to load.
         :param player_id: Player to show, required when dashboard is NOW_PLAYING.
         :param prefer_local: Return the plain local base url form (native LAN viewers
@@ -283,12 +295,9 @@ class DashboardController(CoreController):
         :raises InsufficientPermissions: If the caller has neither the required scope
             nor a matching active session of its own.
         """
-        allowed, own_dashboard_id = self._can_resolve_url_for_caller(dashboard, player_id)
-        if not allowed:
-            msg = "Insufficient permissions to resolve a dashboard url"
-            raise InsufficientPermissions(msg)
+        dashboard_id = self._resolve_caller_dashboard_id(dashboard, player_id)
         return await self.resolve_dashboard_url(
-            dashboard, player_id, dashboard_id=own_dashboard_id, prefer_local=prefer_local
+            dashboard, player_id, dashboard_id=dashboard_id, prefer_local=prefer_local
         )
 
     def register_dashboard_handler(
@@ -418,14 +427,15 @@ class DashboardController(CoreController):
 
         By default an https base url or else an https external url (reverse-proxied server,
         same origin) is preferred over remote access (the app.music-assistant.io signaling
-        portal), as cast receivers require https. With ``prefer_local`` the server's own base
-        url is always returned, plain http included: native apps on the LAN are not bound by
-        the cast receiver's https requirement. In-server consumers (e.g. the chromecast
-        provider) call this to resolve the url themselves.
+        portal), as cast receivers require https. The portal url also carries the server's
+        local base url, for viewers that can connect to it directly. With ``prefer_local``
+        the server's own base url is always returned, plain http included: native apps on
+        the LAN are not bound by the cast receiver's https requirement. In-server consumers
+        (e.g. the chromecast provider) call this to resolve the url themselves.
 
         :param dashboard: Dashboard to show.
         :param player_id: Player to show, required when dashboard is NOW_PLAYING.
-        :param dashboard_id: The endpoint's registered dashboard id, carried in the url
+        :param dashboard_id: The id of the cast the url is for, carried in the url
             so the viewer can identify its own session (e.g. for viewer_preferences).
         :param prefer_local: Return the plain local base url instead of the https/remote form.
         :raises ActionUnavailable: If no https base url, https external url or remote access is
@@ -459,7 +469,12 @@ class DashboardController(CoreController):
             query = {"dashboard": dashboard_code, "path": route}
             return f"{https_url}?{urlencode(query)}"
 
-        query = {"remote_id": remote_access.remote_id, "dashboard": dashboard_code, "path": route}
+        query = {
+            "remote_id": remote_access.remote_id,
+            "local_url": base_url,
+            "dashboard": dashboard_code,
+            "path": route,
+        }
         channel = self._frontend_channel()
         return f"{APP_MA_HOST}/{channel}/?{urlencode(query)}"
 
@@ -494,17 +509,10 @@ class DashboardController(CoreController):
         self._casts[dashboard_id] = cast
         self._signal_sessions_updated()
 
-    def _can_resolve_url_for_caller(
+    def _resolve_caller_dashboard_id(
         self, dashboard: DashboardType, player_id: str | None
-    ) -> tuple[bool, str | None]:
-        """
-        Return whether the current caller may resolve a dashboard url for itself.
-
-        :param dashboard: Dashboard the caller wants a url for.
-        :param player_id: Player the caller wants a url for, when dashboard is NOW_PLAYING.
-        :return: (allowed, the caller's own dashboard id when it resolves the url for
-            its own active session, else None).
-        """
+    ) -> str | None:
+        """Resolve the caller's display or create a URL dashboard if permitted."""
         client_id = get_current_client_id()
         if client_id is not None:
             match_id = None
@@ -521,15 +529,37 @@ class DashboardController(CoreController):
                     continue
                 if match_id is not None:
                     # The connection may show this dashboard, but we cannot tell which display.
-                    return True, None
+                    return None
                 match_id = dashboard_id
             if match_id is not None:
-                return True, match_id
+                return match_id
 
         user = get_current_user()
         if user is not None and has_scope(user, Scope.USERS_INVITE):
-            return True, None
-        return False, None
+            return self._create_url_dashboard(dashboard, player_id, user.user_id)
+        msg = "Insufficient permissions to resolve a dashboard url"
+        raise InsufficientPermissions(msg)
+
+    def _create_url_dashboard(
+        self, dashboard: DashboardType, player_id: str | None, owner_id: str
+    ) -> str:
+        """Create a URL dashboard and return its id."""
+        dashboard_id = URL_DASHBOARD_ID_PREFIX + secrets.token_urlsafe(VIEWER_KEY_BYTES)
+        session = DashboardSession(
+            dashboard_id=dashboard_id,
+            name="URL dashboard",
+            dashboard=dashboard,
+            player_id=player_id,
+        )
+        self._url_dashboards[dashboard_id] = _Cast(
+            session=session,
+            viewer_key=secrets.token_urlsafe(VIEWER_KEY_BYTES),
+            owner_id=owner_id,
+        )
+        self.mass.call_later(
+            URL_DASHBOARD_EXPIRY_SECONDS, self._url_dashboards.pop, dashboard_id, None
+        )
+        return dashboard_id
 
     async def _get_dashboard_code(self) -> str:
         """Mint a fresh one-time code a cast receiver can exchange for a viewer token."""
@@ -606,12 +636,20 @@ class DashboardController(CoreController):
         return [cast.session for cast in self._casts.values()]
 
     def _current_cast(self, dashboard_id: str) -> _Cast | None:
-        """Return the cast whose viewer key is valid: a launch in flight, else the one on screen."""
-        return self._pending_casts.get(dashboard_id) or self._casts.get(dashboard_id)
+        """Return the cast with the valid viewer key for a registered or URL dashboard."""
+        return (
+            self._pending_casts.get(dashboard_id)
+            or self._casts.get(dashboard_id)
+            or self._url_dashboards.get(dashboard_id)
+        )
 
     def _active_casts(self) -> list[_Cast]:
-        """Return all casts on screen or being launched."""
-        return [*self._casts.values(), *self._pending_casts.values()]
+        """Return active and pending casts, including URL dashboards."""
+        return [
+            *self._casts.values(),
+            *self._pending_casts.values(),
+            *self._url_dashboards.values(),
+        ]
 
     def _settings_keys(self, dashboard: DashboardType) -> frozenset[str]:
         """Return all preference keys registered for a dashboard type."""

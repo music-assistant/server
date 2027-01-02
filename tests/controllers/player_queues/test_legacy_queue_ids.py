@@ -11,6 +11,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "kitchen"
 LEGACY_ID = "old_kitchen"
@@ -22,7 +23,7 @@ def _controller() -> tuple[PlayerQueuesController, PlayerQueueData]:
     legacy_ids = {LEGACY_ID: QUEUE_ID}
     # the player is paused on its own queue, which has no stream session anymore
     player = SimpleNamespace(playback_state=PlaybackState.PAUSED, active_source=QUEUE_ID)
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.mass = SimpleNamespace(  # type: ignore[assignment]
         players=SimpleNamespace(
             resolve_player_id=lambda player_id: legacy_ids.get(player_id, player_id),

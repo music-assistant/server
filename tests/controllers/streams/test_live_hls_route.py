@@ -470,6 +470,20 @@ async def test_every_part_of_a_live_stream_allows_any_origin(live_rig: _LiveRig)
     assert all(part.headers["Access-Control-Allow-Origin"] == "*" for part in parts)
 
 
+async def test_a_live_stream_has_one_playlist(live_rig: _LiveRig) -> None:
+    """The playlist a multivariant one names is a 404, also while the stream runs."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+    playlist = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
+
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch_item(rig, "media.m3u8")
+
+    assert "STREAM-INF" not in playlist
+
+
 async def test_a_live_stream_starts_with_its_playlist(live_rig: _LiveRig) -> None:
     """A probe starts nothing, and a part of a stream that is not there is a 404."""
     rig = live_rig
@@ -581,6 +595,61 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     assert rig.ctrl._live_sources._open_audio_source_stream.await_count == 2
     await rig.release()
     source_stream.aclose.assert_awaited()
+
+
+async def test_a_live_stream_of_an_item_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
+    """It follows DSP changes while it plays, as a plain stream of the item does."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    await _played(rig, _fetch_item, 1)
+
+    assert rig.ctrl.audio.select_pcm_format.call_args.kwargs["dsp_stage"] is True
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    # its head start is rounded up to whole segments, which the bound of a change counts
+    assert call.kwargs["head_start"] == 12
+
+
+async def test_a_live_stream_of_a_live_source_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
+    """It follows DSP changes too, and plays outside the playback sessions of the queue."""
+    rig = live_rig
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
+    )
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    rig.ctrl._live_sources._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.rig.player.live_stream_head_start.return_value = 0
+    source_stream = MagicMock()
+    source_stream.stream.side_effect = lambda pcm_format: rig.rig.buffer.get_stream(
+        output_format=pcm_format, seek_position_ms=0, exact_seek=True
+    )
+    source_stream.aclose = AsyncMock()
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(return_value=source_stream)
+
+    async def _fetch_source(rig: _LiveRig, part: str) -> web.StreamResponse:
+        request = _part_request(
+            "source", part, session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+        )
+        return await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    answered_body(await _fetch_source(rig, "index.m3u8"))
+    await _played(rig, _fetch_source, 1)
+
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] is None
+    assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] is None
 
 
 async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig) -> None:
@@ -933,13 +1002,14 @@ async def test_a_player_that_takes_flac_as_a_stream_too_gets_no_live_hls() -> No
     )
 
 
-async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream() -> None:
-    """BluOS plays a VOD playlist itself, but can not play a live one."""
+async def test_a_bluesound_player_gets_no_flac_as_hls() -> None:
+    """A track, the flow stream and a radio station go out to BluOS as a plain FLAC stream."""
     rig = await _live_rig(5, 5)
     player = rig.rig.player
-    player.playable_formats = protocol_with_config(
-        BluesoundPlayer, {}, EVERY_OPTION
-    ).playable_formats
+    # what the real player declares, which decides how its audio goes out
+    bluesound = protocol_with_config(BluesoundPlayer, {}, EVERY_OPTION)
+    player.playable_formats = bluesound.playable_formats
+    player.playback_quirks = bluesound.declared_playback_quirks
     item_url = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
     track = PlayerMedia(
         uri="library://track/1",
@@ -957,8 +1027,8 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
     )
 
     assert not rig.ctrl._item_delivery.streams_as_hls(player, ContentType.FLAC)
-    assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.HLS
-    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == f"{item_url}/index.m3u8"
+    assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.STREAM
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == item_url
     player.flow_mode = True
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == (
         f"{BASE_URL}/flow/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"

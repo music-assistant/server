@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -176,6 +177,10 @@ class _Harness:
         assert item_gain is not None
         return item_gain.start_gain
 
+    async def source_loudness(self, queue_item: MagicMock) -> float | None:
+        """Return the loudness the audio of an item is taken to have."""
+        return await self.controller.get_source_loudness(queue_item.streamdetails)
+
     async def stream_filters(self, queue_item: MagicMock) -> list[str]:
         """Stream a queue item and return the filter chain applied to its buffer."""
         async for _ in self.controller.get_queue_item_stream(queue_item, PCM_FORMAT):
@@ -208,8 +213,14 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
             filter_params: list[str] | None = None,
             exact_seek: bool = False,
             gain_stage: GainStage | None = None,
+            channel_conform: bool = True,
+            lead_in: object = None,
+            start_on_lead_in: bool = True,
+            filter_gain: float = 0.0,
+            playing: object = None,
         ) -> AsyncGenerator[bytes]:
-            del output_format, seek_position_ms, exact_seek
+            del output_format, seek_position_ms, exact_seek, channel_conform
+            del lead_in, start_on_lead_in, filter_gain, playing
             test_harness.filter_params = filter_params or []
             test_harness.gain_stage = gain_stage
             if test_harness.while_streaming is not None:
@@ -436,6 +447,13 @@ async def test_a_positive_estimated_gain_is_limited(harness: _Harness) -> None:
 
     assert await harness.stream_filters(queue_item) == [LIMITER]
     assert harness.estimated_gain(queue_item) == 7.0
+    assert await harness.source_loudness(queue_item) == -21.0
+    # a value of its own takes the place of the estimate
+    queue_item.streamdetails.loudness = -20.0
+    assert await harness.source_loudness(queue_item) == -20.0
+    # and says nothing of audio that its source brought to another level
+    harness.mass.streams.source_normalizes_audio.return_value = True
+    assert await harness.source_loudness(queue_item) is None
 
 
 @pytest.mark.asyncio
@@ -462,6 +480,7 @@ async def test_an_item_without_any_estimate_plays_at_the_fixed_gain(
 
     assert await harness.stream_filters(queue_item) == [LIMITER]
     assert harness.estimated_gain(queue_item) == expected_gain
+    assert await harness.source_loudness(queue_item) is None
 
 
 @pytest.mark.asyncio
@@ -858,22 +877,21 @@ async def test_a_track_its_queue_no_longer_holds_gets_no_loudness_of_its_album(
 @pytest.mark.parametrize(
     ("preference", "loudness", "expected", "expected_mode"),
     [
-        # each track on its own: the estimate of related audio
+        # the whole album alike, also a track with a value of its own
         pytest.param(
             VolumeNormalizationMode.FALLBACK_DYNAMIC,
             None,
-            [LIMITER],
+            ["volume=-4.0dB"],
             VolumeNormalizationMode.DYNAMIC,
             id="automatic",
         ),
         pytest.param(
             VolumeNormalizationMode.FALLBACK_DYNAMIC,
             -20.0,
-            ["volume=6.0dB", LIMITER],
-            VolumeNormalizationMode.MEASUREMENT_ONLY,
+            ["volume=-4.0dB"],
+            VolumeNormalizationMode.DYNAMIC,
             id="automatic, measured",
         ),
-        # the whole album alike, also a track with a value of its own
         pytest.param(
             VolumeNormalizationMode.MEASUREMENT_ONLY,
             -20.0,
@@ -952,8 +970,7 @@ async def test_the_loudness_of_the_album_and_the_estimate_share_one_wait(
     loop = asyncio.get_running_loop()
     started = loop.time()
 
-    assert await harness.stream_filters(queue_item) == [LIMITER]
-    assert harness.estimated_gain(queue_item) == FIXED_GAIN_TRACKS
+    assert await harness.stream_filters(queue_item) == [f"volume={FIXED_GAIN_TRACKS}dB"]
     assert loop.time() - started <= LOUDNESS_ESTIMATE_WAIT_SECONDS + 0.01
     assert album_cancelled.is_set()
     assert estimate_cancelled.is_set()
@@ -1017,16 +1034,235 @@ async def test_a_track_of_an_album_keeps_the_gain_it_started_with(harness: _Harn
     """A track that started on an estimate keeps it when the album's loudness turns up later."""
     harness.album_loudness.return_value = None
     queue_item = harness.album_item()
-    await harness.stream_filters(queue_item)
-    assert harness.estimated_gain(queue_item) == -4.0
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
 
     # the album gets its value, and the track is streamed again: a seek, for instance
     harness.album_loudness.return_value = ALBUM_LOUDNESS
 
-    assert await harness.stream_filters(queue_item) == [LIMITER]
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
     assert queue_item.streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
-    assert harness.estimated_gain(queue_item) == -4.0
     harness.album_loudness.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order",
+    [
+        pytest.param([0, 1, 2], id="in order"),
+        pytest.param([1, 0, 2], id="back to the track before the first one"),
+        pytest.param([0, 2, 1], id="a track skipped and played later"),
+    ],
+)
+async def test_the_tracks_of_an_album_share_the_gain_it_started_at(
+    harness: _Harness, order: list[int]
+) -> None:
+    """Until its loudness is known, an album plays at one gain, whatever is known of its tracks."""
+    harness.album_loudness.return_value = None
+    # the intro is quiet and the track after it is loud
+    harness.queue = [harness.album_item(loudness) for loudness in (-30.0, -7.0, None)]
+
+    applied = []
+    for index in order:
+        applied.append(await harness.stream_filters(harness.queue[index]))
+        # what is known of related audio changes while the album plays
+        harness.related.return_value = RelatedLoudness(-7.0, RelatedLoudnessBasis.ALBUM, 1)
+
+    # neither a correction nor a limiter that could change the level within the album
+    assert applied == [["volume=-4.0dB"]] * 3
+    assert harness.gain_stage is None
+    harness.related.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_track_of_an_album_resolved_again_keeps_the_gain_of_the_album(
+    harness: _Harness,
+) -> None:
+    """A track whose stream details were replaced goes on at the gain the album plays at."""
+    harness.album_loudness.return_value = None
+    harness.queue = [harness.album_item(), harness.album_item()]
+    for queue_item in harness.queue:
+        await harness.stream_filters(queue_item)
+    harness.related.return_value = RelatedLoudness(-7.0, RelatedLoudnessBasis.ALBUM, 1)
+
+    # resumed after its stream details expired
+    paused = harness.queue[1]
+    paused.streamdetails = harness.stream_details(loudness=-7.0)
+    paused.streamdetails.prefer_album_loudness = True
+
+    assert await harness.stream_filters(paused) == ["volume=-4.0dB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_play",
+    [pytest.param([0, 1, 2], id="repeat"), pytest.param([1, 2], id="back to a skipped intro")],
+)
+async def test_an_album_that_starts_over_plays_at_its_loudness_once_that_is_known(
+    harness: _Harness, first_play: list[int]
+) -> None:
+    """The estimate holds for one play of the album, not for as long as the queue repeats it."""
+    harness.album_loudness.return_value = None
+    harness.queue = [harness.album_item() for _ in range(3)]
+    for index in first_play:
+        assert await harness.stream_filters(harness.queue[index]) == ["volume=-4.0dB"]
+    harness.album_loudness.return_value = ALBUM_LOUDNESS
+
+    applied = []
+    for queue_item in harness.queue:
+        # the stream details of the first play have expired
+        queue_item.streamdetails = harness.stream_details()
+        queue_item.streamdetails.prefer_album_loudness = True
+        applied.append(await harness.stream_filters(queue_item))
+
+    assert applied == [["volume=-2.0dB"]] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", [False, True], ids=["at the next track", "resumed first"])
+async def test_a_changed_target_loudness_applies_from_the_next_track_of_an_album(
+    harness: _Harness, resumed: bool
+) -> None:
+    """The tracks after a change of the target share a gain that is chosen for the new one."""
+    harness.album_loudness.return_value = None
+    harness.queue = [harness.album_item() for _ in range(3)]
+    applied = [await harness.stream_filters(harness.queue[0])]
+    if resumed:
+        # its stream details are used again, with the target as it is now
+        harness.queue[0].streamdetails.target_loudness = TARGET_LOUDNESS - 6
+        assert await harness.stream_filters(harness.queue[0]) == applied[0]
+    for queue_item in harness.queue[1:]:
+        queue_item.streamdetails.target_loudness = TARGET_LOUDNESS - 6
+        applied.append(await harness.stream_filters(queue_item))
+        harness.related.return_value = RelatedLoudness(-7.0, RelatedLoudnessBasis.ALBUM, 1)
+
+    assert applied == [["volume=-4.0dB"], ["volume=-10.0dB"], ["volume=-10.0dB"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["another album", "mixed in", "repeated on its own"])
+async def test_an_item_outside_the_album_run_does_not_set_its_gain(
+    harness: _Harness, case: str
+) -> None:
+    """Only a track that plays as part of the same album hands its gain on."""
+    harness.album_loudness.return_value = None
+    previous = harness.album_item()
+    if case == "another album":
+        previous.origin = QueueItemOrigin(container=OTHER_ALBUM)
+    else:
+        previous.streamdetails.prefer_album_loudness = False
+        previous.extra_attributes = {ATTR_MIXED_IN: True} if case == "mixed in" else {}
+    queue_item = harness.album_item()
+    harness.queue = [previous, queue_item]
+    await harness.stream_filters(previous)
+    harness.related.return_value = RelatedLoudness(-7.0, RelatedLoudnessBasis.ALBUM, 1)
+
+    # -14 - (-7) = -7 dB
+    assert await harness.stream_filters(queue_item) == ["volume=-7.0dB"]
+
+
+@pytest.mark.asyncio
+async def test_a_track_repeated_on_its_own_does_not_take_over_the_gain_of_its_album(
+    harness: _Harness,
+) -> None:
+    """A track that plays on its own gets an estimate and a correction of its own."""
+    harness.album_loudness.return_value = None
+    previous = harness.album_item()
+    queue_item = harness.album_item()
+    harness.queue = [previous, queue_item]
+    await harness.stream_filters(previous)
+    harness.related.return_value = RelatedLoudness(-7.0, RelatedLoudnessBasis.ALBUM, 1)
+    queue_item.streamdetails.prefer_album_loudness = False
+
+    assert await harness.stream_filters(queue_item) == [LIMITER]
+    assert harness.estimated_gain(queue_item) == -7.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("related", "expected_gain"),
+    [
+        pytest.param(RELATED, -4.0, id="the rest of the album wins"),
+        # the track's own -9 LUFS: -14 - (-9) = -5 dB
+        pytest.param(
+            RelatedLoudness(-10.0, RelatedLoudnessBasis.ARTIST, 9), -5.0, id="over the artist"
+        ),
+        pytest.param(None, -5.0, id="over the fixed gain"),
+    ],
+)
+async def test_the_own_loudness_of_a_track_stands_in_for_that_of_its_album(
+    harness: _Harness, related: RelatedLoudness | None, expected_gain: float
+) -> None:
+    """With nothing else known of the album, its gain comes from the track it starts with."""
+    harness.album_loudness.return_value = None
+    harness.related.return_value = related
+
+    assert await harness.stream_filters(harness.album_item(-9.0)) == [f"volume={expected_gain}dB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channels", "loudness", "expected"),
+    [
+        pytest.param(1, -29.2, ["volume=0.0dB"], id="mono"),
+        pytest.param(2, -29.2, ["volume=0.0dB"], id="stereo"),
+        pytest.param(6, -29.2, ["volume=7.66dB", LIMITER], id="5.1"),
+        pytest.param(8, -29.2, ["volume=9.89dB", LIMITER], id="7.1"),
+        # -14 - (-19) = 5 dB
+        pytest.param(6, -19.0, ["volume=5.0dB", LIMITER], id="5.1 under the limit"),
+        pytest.param(6, -10.0, ["volume=-4.0dB"], id="5.1 turned down"),
+    ],
+)
+async def test_an_album_never_plays_louder_than_mastered_on_an_estimate(
+    harness: _Harness, channels: int, loudness: float, expected: list[str]
+) -> None:
+    """A quiet album is turned up by no more than the fold to its stereo mix turned it down."""
+    harness.album_loudness.return_value = None
+    harness.related.return_value = RelatedLoudness(loudness, RelatedLoudnessBasis.ALBUM, 1)
+    queue_item = harness.album_item()
+    queue_item.streamdetails.audio_format = replace(PCM_FORMAT, channels=channels)
+
+    assert await harness.stream_filters(queue_item) == expected
+    assert await harness.source_loudness(queue_item) == loudness
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channels", [(6, 2), (2, 6), (6, 2, 6), (2, 6, 2, 8)])
+async def test_each_track_of_an_album_keeps_its_own_limit(
+    harness: _Harness, channels: tuple[int, ...]
+) -> None:
+    """Stereo and multi-channel tracks of one album each get their own limit, in any order."""
+    harness.album_loudness.return_value = None
+    harness.related.return_value = RelatedLoudness(-29.2, RelatedLoudnessBasis.ALBUM, 1)
+    harness.queue = [harness.album_item() for _ in channels]
+    for queue_item, count in zip(harness.queue, channels, strict=True):
+        queue_item.streamdetails.audio_format = replace(PCM_FORMAT, channels=count)
+
+    applied = [await harness.stream_filters(queue_item) for queue_item in harness.queue]
+
+    limited = {
+        2: ["volume=0.0dB"],
+        6: ["volume=7.66dB", LIMITER],
+        8: ["volume=9.89dB", LIMITER],
+    }
+    assert applied == [limited[count] for count in channels]
+    harness.related.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_album_on_the_fixed_gain_plays_all_of_its_tracks_at_it(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without an estimate every track of an album plays at the fixed gain, which has no limit."""
+    monkeypatch.setitem(globals(), "FIXED_GAIN_TRACKS", 3.0)
+    harness.album_loudness.return_value = None
+    harness.related.return_value = None
+    harness.queue = [harness.album_item(), harness.album_item()]
+    harness.queue[0].streamdetails.audio_format = replace(PCM_FORMAT, channels=6)
+
+    applied = [await harness.stream_filters(queue_item) for queue_item in harness.queue]
+
+    assert applied == [["volume=3.0dB", LIMITER]] * 2
+    harness.related.assert_awaited_once()
 
 
 @pytest.mark.asyncio

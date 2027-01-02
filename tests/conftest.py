@@ -1,6 +1,7 @@
 """Fixtures for testing Music Assistant."""
 
 import asyncio
+import gc
 import logging
 import os
 import pathlib
@@ -11,6 +12,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
+from music_assistant_models import config_entries
 from music_assistant_models import helpers as models_helpers
 
 from music_assistant.controllers.cache import CacheController
@@ -23,6 +25,7 @@ from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.controllers.translations import TranslationController
+from music_assistant.helpers.aiohttp_client import _get_resolver
 from music_assistant.helpers.compare import set_keep_remasters_apart
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
@@ -32,26 +35,9 @@ from tests.distinct_queue_ids import DistinctQueueIdsPlugin
 NUMBA_CACHE_DIR = pytest.StashKey[tempfile.TemporaryDirectory[str]]()
 
 
-def pytest_addoption(parser: pytest.Parser) -> None:
-    """Add the options of this test suite."""
-    parser.addoption(
-        "--distinct-queue-ids",
-        action="store_true",
-        default=False,
-        help=(
-            "Check that queue and player ids cross through the binding of the queue controller "
-            "(queue_id_for, player_id_for): give the queue of player X the id 'queueof_X', fail "
-            "a test in which a queue id reaches the player registry or the player locks of the "
-            "players controller, and list at the end where a queue was looked up by a player "
-            "id. Tests that use one id for both fail in this mode for that reason alone. See "
-            "music_assistant/controllers/player_queues/README.md."
-        ),
-    )
-
-
 def pytest_configure(config: pytest.Config) -> None:
     """
-    Give this test process its own numba kernel cache, and start the queue id mode if asked.
+    Give this test process its own numba kernel cache, and start the queue id detectors.
 
     librosa compiles its numba kernels with ``cache=True`` into a directory shared by
     every process on the machine. numba updates that cache's index non-atomically, so
@@ -63,9 +49,8 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[NUMBA_CACHE_DIR] = cache_dir
     # numba reads this once, when it is imported; nothing here imports it that early.
     os.environ["NUMBA_CACHE_DIR"] = cache_dir.name
-    # before collection, so the stand-ins that copy the binding at import get the mode's too
-    if config.getoption("distinct_queue_ids"):
-        config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
+    # before collection, so a controller made at import is watched too
+    config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -87,6 +72,51 @@ def pytest_report_to_serializable() -> Generator[None, object, object]:
     return utf8_safe(data)
 
 
+@pytest.fixture(autouse=True, scope="module")
+def freeze_objects_alive_at_file_start() -> None:
+    """Leave the objects that are alive when a test file starts out of garbage collection."""
+    # A full collection holds the whole process still while it walks every object it tracks:
+    # seconds on a CI runner once a process holds the millions of objects of thousands of
+    # tests, inside whatever test runs then. Frozen objects are skipped, but their cycles are
+    # not collected either, so this runs per file and not per test: the objects of a test
+    # are often still referenced as the next test starts.
+    # The models package reaches the config controller of the last server through these
+    # callbacks, and a server that is frozen here would never be collected.
+    config_entries.ENCRYPT_CALLBACK = None
+    config_entries.DECRYPT_CALLBACK = None
+    gc.collect()
+    gc.freeze()
+
+
+@pytest.fixture(autouse=True)
+def forget_dns_resolvers_of_servers() -> Generator[None]:
+    """
+    Forget the DNS resolver the HTTP client helper keeps per server.
+
+    The helper keeps it for the life of the process, with the server as key. A test run makes
+    thousands of servers, and each one that opened an HTTP session would stay alive, with all
+    it holds, until the run ends.
+    """
+    yield
+    _get_resolver.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def forget_tracebacks_of_error_parameters(request: pytest.FixtureRequest) -> Generator[None]:
+    """
+    Forget the traceback of an error that a test got as a parameter.
+
+    pytest keeps the parameters of every test until the run ends. An error that was raised
+    keeps the frames it went through, and those keep the server of the test alive.
+    """
+    yield
+    if (callspec := getattr(request.node, "callspec", None)) is None:
+        return
+    for value in callspec.params.values():
+        if isinstance(value, BaseException):
+            value.__traceback__ = None
+
+
 @pytest.fixture(autouse=True)
 def isolate_models_global_cache() -> Generator[None]:
     """
@@ -101,6 +131,15 @@ def isolate_models_global_cache() -> Generator[None]:
     """
     yield
     models_helpers._global_cache.clear()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def keep_hosted_provider_proxy_off() -> Generator[None]:
+    """Keep the hosted provider proxy off, so that no test reaches it."""
+    # for the whole session: a server shared by a class or module is made before its first test
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("music_assistant.controllers.provider_proxy.controller.PROXY_BASE_URL", "")
+        yield
 
 
 @pytest.fixture(autouse=True)

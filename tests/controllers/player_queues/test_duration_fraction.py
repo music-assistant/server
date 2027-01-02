@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
@@ -50,7 +51,7 @@ def _queue_item(duration: float, seek_position: int = 0) -> QueueItem:
 
 def _controller(queue_item: QueueItem) -> PlayerQueuesController:
     """Build a bare controller that holds the queue item, with all beyond the queue stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Player", available=True, items=1

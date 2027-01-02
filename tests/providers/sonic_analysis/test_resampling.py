@@ -10,13 +10,13 @@ import soxr
 from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
-import music_assistant.providers.sonic_analysis as sonic_mod
-from music_assistant.providers.sonic_analysis import (
+import music_assistant.providers.sonic_analysis.provider as sonic_mod
+from music_assistant.providers.sonic_analysis.helpers import extract_block_features as _real_extract
+from music_assistant.providers.sonic_analysis.provider import (
     ANALYSIS_SAMPLE_RATE,
     SonicAnalysisProvider,
     SonicSessionData,
 )
-from music_assistant.providers.sonic_analysis.helpers import extract_block_features as _real_extract
 
 
 def _make_provider() -> SonicAnalysisProvider:
@@ -37,7 +37,6 @@ def _make_provider() -> SonicAnalysisProvider:
     p._clap_model = MagicMock()
     p._clap_prompt_order = []
     p._clap_text_embeddings = None
-    p.analysis_version = 1
     p.post_analysis = AsyncMock()  # type: ignore[method-assign]
     p.config = MagicMock()
     p.config.get_value = MagicMock(return_value="fast")
@@ -55,11 +54,11 @@ def _make_streamdetails(duration: float | None = 60.0) -> MagicMock:
 
 
 def _make_audio_format(sample_rate: int) -> AudioFormat:
-    """Return a 16-bit mono PCM AudioFormat at the given sample rate."""
+    """Return the mono float AudioFormat the provider gets at the given sample rate."""
     return AudioFormat(
-        content_type=ContentType.PCM_S16LE,
+        content_type=ContentType.PCM_F32LE,
         sample_rate=sample_rate,
-        bit_depth=16,
+        bit_depth=32,
         channels=1,
     )
 
@@ -124,7 +123,7 @@ async def test_process_pcm_chunk_resamples_before_feature_extraction() -> None:
     """
     process_pcm_chunk must resample 44100 Hz audio to 22050 Hz before calling extract_block_features.
 
-    Feeds exactly one 10-second block at 44100 Hz (block_bytes = 44100*2*1*10 bytes).
+    Feeds exactly one 10-second block at 44100 Hz (block_bytes = 44100*4*1*10 bytes).
     extract_block_features must be called with audio whose length is approximately
     ANALYSIS_SAMPLE_RATE * 10 samples, not 44100 * 10 samples.
     """
@@ -132,10 +131,10 @@ async def test_process_pcm_chunk_resamples_before_feature_extraction() -> None:
     session_id = "sess-resample-check"
     await _start_session(provider, session_id, 44100)
 
-    # One full 10s block at 44100 Hz, 16-bit mono
+    # One full 10s block at 44100 Hz, mono float
     n_samples = 44100 * 10
     audio_f32 = (np.sin(2 * np.pi * 440 * np.arange(n_samples) / 44100) * 0.5).astype(np.float32)
-    pcm_bytes = (audio_f32 * 32767).astype(np.int16).tobytes()
+    pcm_bytes = audio_f32.tobytes()
 
     captured_lengths: list[int] = []
 

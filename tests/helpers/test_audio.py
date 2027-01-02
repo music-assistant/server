@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import struct
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,11 +23,13 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     create_streaming_wave_header,
     get_measured_duration,
+    get_mime_type,
+    pcm_to_float,
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
 )
-from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
+from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from tests.common import MockProvider, attach_mock, mock_player_mass, virtual_loop_clock
 
 if TYPE_CHECKING:
@@ -56,6 +60,16 @@ def test_mp3_content_length_uses_encoder_bitrate() -> None:
     ) == int(((DEFAULT_MP3_BIT_RATE * 1000) / 8) * seconds)
 
 
+@pytest.mark.parametrize("data_size", [0, 12000, 2**32])
+def test_known_wav_sizes_ignore_the_streaming_quirk(data_size: int) -> None:
+    """A known size, even zero, always describes a file rather than an open-ended stream."""
+    wav = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24)
+    header = create_streaming_wave_header(wav, data_size, zero_wav_data_size=True)
+
+    assert int.from_bytes(header[4:8], "little") == min(data_size + 36, 0xFFFFFFFF)
+    assert int.from_bytes(header[40:44], "little") == min(data_size, 0xFFFFFFFF)
+
+
 def test_wav_content_length_counts_its_header() -> None:
     """A WAV stream is its samples behind a header of 44 bytes."""
     wav = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24)
@@ -64,6 +78,22 @@ def test_wav_content_length_counts_its_header() -> None:
     assert calculate_content_length(wav, 10) == 44 + 10 * 48000 * 6
     assert calculate_content_length(pcm, 10) == 10 * 48000 * 6
     assert len(create_streaming_wave_header(wav)) == 44
+
+
+@pytest.mark.parametrize(
+    ("content_type", "mime_type"),
+    [
+        (ContentType.WAV, "audio/wav"),
+        (ContentType.PCM_S24LE, "audio/pcm;codec=pcm;rate=96000;bitrate=24;channels=2"),
+        (ContentType.FLAC, "audio/flac"),
+        (ContentType.MP3, "audio/mpeg"),
+    ],
+)
+def test_mime_type_of_a_stream_format(content_type: ContentType, mime_type: str) -> None:
+    """A WAV stream is named without its format, raw PCM states it for the player."""
+    fmt = AudioFormat(content_type=content_type, sample_rate=96000, bit_depth=24)
+
+    assert get_mime_type(fmt.output_format_str) == mime_type
 
 
 def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> None:
@@ -168,12 +198,12 @@ def test_build_concat_filelist_starts_the_first_part_at_the_inpoint() -> None:
 
 
 def test_no_code_builds_a_loudnorm_filter() -> None:
-    """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
+    """Reject FFmpeg's loudnorm filter, not the Python package pyloudnorm."""
     package = Path(audio_helper.__file__).parents[1]
     offenders = [
         str(path.relative_to(package))
         for path in sorted(package.rglob("*.py"))
-        if "loudnorm" in path.read_text(encoding="utf-8")
+        if re.search(r"\bloudnorm\b", path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
 
@@ -353,6 +383,68 @@ async def test_an_error_of_the_source_reaches_the_stream_consumer() -> None:
     assert await anext(stream) == _audio(0.05)
     with pytest.raises(RuntimeError, match="source failed"):
         await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_holds_after_the_burst_until_its_start_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a later start time the head start passes at once and the rest waits for it."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(4):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    received = 0
+    # the chunks received when the pacer waits, and how long it waits
+    waits: list[tuple[int, float]] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append((received, delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    start_time = asyncio.get_running_loop().time() + 1000
+    async for _ in realtime_pcm_pacer(
+        _instant_producer(), pcm_format, initial_burst_s=0.2, start_time=start_time
+    ):
+        received += 1
+
+    # the chunk that crosses the burst passes before the pacer waits, for its start time
+    assert waits[0][0] == 3
+    assert waits[0][1] > 999
+
+
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_makes_up_a_stall_no_faster_than_its_catchup() -> None:
+    """Output that fell behind after a slow read passes at the catch-up speed, not at once."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(20):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    loop = asyncio.get_running_loop()
+    paced = realtime_pcm_pacer(_instant_producer(), pcm_format, initial_burst_s=0, catchup=2)
+    await anext(paced)
+    await asyncio.sleep(0.6)
+    resumed = loop.time()
+    for _ in range(6):
+        await anext(paced)
+    await paced.aclose()
+
+    # 0.5s behind, the six chunks take about 0.25s at 2x instead of passing at once
+    assert loop.time() - resumed > 0.15
 
 
 _CD_QUALITY = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
@@ -542,8 +634,11 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.FIXED_GAIN,
             id="fixed, album known",
         ),
-        # until the album has a value, Automatic plays each track on its own
-        pytest.param(_AUTOMATIC, -12.0, None, _MEASURED, id="automatic, track known"),
+        # until the album has a value, every method treats all of its tracks alike, also one with
+        # a value of its own
+        pytest.param(
+            _AUTOMATIC, -12.0, None, VolumeNormalizationMode.DYNAMIC, id="automatic, track known"
+        ),
         pytest.param(
             _AUTOMATIC, None, None, VolumeNormalizationMode.DYNAMIC, id="automatic, none known"
         ),
@@ -551,10 +646,9 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.DYNAMIC,
             -12.0,
             None,
-            _MEASURED,
+            VolumeNormalizationMode.DYNAMIC,
             id="stored dynamic, track known",
         ),
-        # the other methods treat the whole album alike, also a track with a value of its own
         pytest.param(
             _MEASURED, -12.0, None, VolumeNormalizationMode.DISABLED, id="measured, track known"
         ),
@@ -644,6 +738,45 @@ def test_normalization_mode_of_a_track_played_on_its_own_ignores_its_album(
 def test_content_length_of_one_second(fmt: AudioFormat, expected: int) -> None:
     """AIFF counts as raw audio, a known bit rate gives the size directly, FLAC is estimated."""
     assert audio_helper.calculate_content_length(fmt) == expected
+
+
+@pytest.mark.parametrize(
+    ("content_type", "sample_size"),
+    [(ContentType.PCM_S16LE, 2), (ContentType.PCM_S24LE, 3), (ContentType.PCM_S32LE, 4)],
+)
+async def test_integer_pcm_becomes_the_floats_ffmpeg_makes(
+    content_type: ContentType, sample_size: int
+) -> None:
+    """Each sample is the one ffmpeg makes of it, also at both ends of the scale."""
+    extremes = b"\x00" * (sample_size - 1) + b"\x80" + b"\xff" * (sample_size - 1) + b"\x7f"
+    pcm = extremes + bytes(i * i // 7 % 256 for i in range(4800 * sample_size))
+
+    async def _source() -> AsyncGenerator[bytes]:
+        yield pcm
+
+    converted = get_ffmpeg_stream(
+        audio_input=_source(),
+        input_format=AudioFormat(content_type=content_type, bit_depth=sample_size * 8),
+        output_format=AudioFormat(content_type=ContentType.PCM_F32LE, bit_depth=32),
+    )
+    assert pcm_to_float(pcm, content_type).tobytes() == b"".join(
+        [chunk async for chunk in converted]
+    )
+
+
+def test_floating_point_pcm_becomes_a_writable_copy() -> None:
+    """The samples can be changed without changing the audio they come from."""
+    pcm = struct.pack("<2f", 0.5, -1.0)
+    samples = pcm_to_float(pcm, ContentType.PCM_F32LE)
+    samples *= 0.5
+    assert samples.tolist() == [0.25, -0.5]
+    assert pcm == struct.pack("<2f", 0.5, -1.0)
+
+
+def test_only_pcm_becomes_floats() -> None:
+    """Audio in another encoding is refused rather than read as samples."""
+    with pytest.raises(ValueError, match="No PCM samples"):
+        pcm_to_float(bytes(8), ContentType.FLAC)
 
 
 async def test_a_measured_duration_is_written_only_when_it_changes(mass: MusicAssistant) -> None:

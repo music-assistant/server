@@ -29,10 +29,18 @@ from music_assistant_models.enums import (
     SortField,
 )
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
-from music_assistant_models.media_items import Album, Artist, BrowseFolder, MediaItemMetadata, Track
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    BrowseFolder,
+    MediaItemLyrics,
+    MediaItemMetadata,
+    Track,
+)
 
 from music_assistant.constants import (
     CONF_LANGUAGE,
+    CONF_PROVIDERS,
     DB_TABLE_ALBUM_ARTISTS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
@@ -53,8 +61,7 @@ from music_assistant.controllers.tasks.context import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.images import cleanup_thumb_cache
-from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
-from music_assistant.helpers.throttle_retry import Throttler
+from music_assistant.helpers.lyrics import TrackLyrics, extract_lrc_lyrics, normalize_lrc_lyrics
 from music_assistant.helpers.util import try_parse_int
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.music_provider import MusicProvider
@@ -72,11 +79,14 @@ from .constants import (
     LOCALES,
     METADATA_LOOKUP_TASK_ID_PREFIX,
     METADATA_SCAN_BATCH_SIZE,
+    MISSING_METADATA_SCAN_BATCH_SIZE,
     MISSING_METADATA_SCAN_TASK_ID,
+    MUSICBRAINZ_LINK_AWAY_MARGIN,
     MUSICBRAINZ_LINK_BATCH_SIZE,
     MUSICBRAINZ_LINK_DOMAINS,
     MUSICBRAINZ_LINK_ITEM_INTERVAL,
     MUSICBRAINZ_LINK_ITEM_TIMEOUT,
+    MUSICBRAINZ_LINK_SYNC_DELAY,
     MUSICBRAINZ_LINK_TASK_ID,
     MUSICBRAINZ_RELINK_TASK_ID_PREFIX,
     PLAYLIST_METADATA_SCAN_TASK_ID,
@@ -112,6 +122,49 @@ class _LinkPhase:
     params: dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class _LinkedProvider:
+    """
+    A music provider MusicBrainz links to, and when it missed lookups.
+
+    :param seen: Items looked up until this time lack its links.
+    :param away_from: Items looked up from this time on lack them too, None without an outage.
+    :param away_until: When the outage ended, None while it lasts.
+    """
+
+    seen: int
+    away_from: int | None = None
+    away_until: int | None = None
+
+    @property
+    def is_away(self) -> bool:
+        """Return whether the provider was not available at the last link run."""
+        return self.away_from is not None and self.away_until is None
+
+    def missed(self, looked_up: int | None) -> bool:
+        """Return whether the provider missed a lookup at the given time, None for no lookup."""
+        # an id taken from tags or a local server leaves the marker unset: never linked at all
+        if looked_up is None or looked_up <= self.seen:
+            return True
+        if self.away_from is None or self.away_until is None:
+            return False
+        return self.away_from <= looked_up <= self.away_until
+
+    def query_params(self, domain: str) -> dict[str, str | int | None]:
+        """Return the parameters of :func:`_relink_query` for the provider."""
+        return {
+            "domain": domain,
+            "seen": self.seen,
+            "away_from": self.away_from,
+            "away_until": self.away_until,
+        }
+
+    def to_entry(self, domain: str) -> str:
+        """Return the provider as stored in the config, which has no value type for a map."""
+        dates = (self.seen, self.away_from, self.away_until)
+        return ":".join([domain, *(str(date) for date in dates if date is not None)])
+
+
 class MetaDataController(
     ImageProxyMixin, RadioArtworkMixin, MetadataEnrichmentMixin, CoreController
 ):
@@ -130,7 +183,6 @@ class MetaDataController(
             "Music Assistant's core controller which handles all metadata for music."
         )
         self.manifest.icon = "book-information-variant"
-        self._throttler = Throttler(1, 30)
         # image-id bookkeeping, all bounded by _IMAGE_ID_LRU_MAX and sharing the
         # same key/id string objects so the combined footprint stays small:
         # - _image_id_forward: (provider, path) -> image_id memo so serializing a
@@ -328,67 +380,66 @@ class MetaDataController(
         :param force_refresh: Refresh the metadata even if it was refreshed recently.
         :return: The item, or None when the item given by its uri is no longer in the library.
         """
-        async with self._throttler:
-            # the refresh fills the household's library item from all its sources
-            with system_auth_context():
-                # an item given by its uri is read once it is its turn, as it may change meanwhile
-                async with self.cache.handle_refresh(force_refresh):
-                    if isinstance(item, str):
-                        try:
-                            retrieved_item = await self.mass.music.get_item_by_uri(item)
-                        except MediaNotFoundError:
-                            # a library item can be removed, or merged into another, while its
-                            # update waits
-                            if not item.startswith("library://"):
-                                raise
-                            self.logger.debug("%s was removed from the library, skipping", item)
-                            return None
-                        if isinstance(retrieved_item, BrowseFolder):
-                            raise TypeError("Cannot update metadata on a BrowseFolder item.")
-                        item = retrieved_item
+        # the refresh fills the household's library item from all its sources
+        with system_auth_context():
+            # an item given by its uri is read once it is its turn, as it may change meanwhile
+            async with self.cache.handle_refresh(force_refresh):
+                if isinstance(item, str):
+                    try:
+                        retrieved_item = await self.mass.music.get_item_by_uri(item)
+                    except MediaNotFoundError:
+                        # a library item can be removed, or merged into another, while its
+                        # update waits
+                        if not item.startswith("library://"):
+                            raise
+                        self.logger.debug("%s was removed from the library, skipping", item)
+                        return None
+                    if isinstance(retrieved_item, BrowseFolder):
+                        raise TypeError("Cannot update metadata on a BrowseFolder item.")
+                    item = retrieved_item
 
-                if item.provider != "library":
-                    # this shouldn't happen but just in case.
-                    raise RuntimeError("Metadata can only be updated for library items")
+            if item.provider != "library":
+                # this shouldn't happen but just in case.
+                raise RuntimeError("Metadata can only be updated for library items")
 
-                try:
-                    if item.media_type == MediaType.ARTIST:
-                        await self._update_artist_metadata(
-                            cast("Artist", item), force_refresh=force_refresh
-                        )
-                        item = await self.mass.music.artists.get_merged_library_item(
-                            cast("Artist", item)
-                        )
-                    if item.media_type == MediaType.ALBUM:
-                        await self._update_album_metadata(
-                            cast("Album", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.TRACK:
-                        await self._update_track_metadata(
-                            cast("Track", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.PLAYLIST:
-                        await self._update_playlist_metadata(
-                            cast("Playlist", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.AUDIOBOOK:
-                        await self._update_audiobook_metadata(
-                            cast("Audiobook", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.PODCAST:
-                        await self._update_podcast_metadata(
-                            cast("Podcast", item), force_refresh=force_refresh
-                        )
-                except MediaNotFoundError:
-                    # the item can be removed from the library, or merged into another, while its
-                    # update runs
-                    if await self._in_library(item):
-                        raise
-                    self.logger.debug(
-                        "%s %s was removed from the library, skipping",
-                        item.media_type.value,
-                        item.name,
+            try:
+                if item.media_type == MediaType.ARTIST:
+                    await self._update_artist_metadata(
+                        cast("Artist", item), force_refresh=force_refresh
                     )
+                    item = await self.mass.music.artists.get_merged_library_item(
+                        cast("Artist", item)
+                    )
+                if item.media_type == MediaType.ALBUM:
+                    await self._update_album_metadata(
+                        cast("Album", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.TRACK:
+                    await self._update_track_metadata(
+                        cast("Track", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.PLAYLIST:
+                    await self._update_playlist_metadata(
+                        cast("Playlist", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.AUDIOBOOK:
+                    await self._update_audiobook_metadata(
+                        cast("Audiobook", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.PODCAST:
+                    await self._update_podcast_metadata(
+                        cast("Podcast", item), force_refresh=force_refresh
+                    )
+            except MediaNotFoundError:
+                # the item can be removed from the library, or merged into another, while its
+                # update runs
+                if await self._in_library(item):
+                    raise
+                self.logger.debug(
+                    "%s %s was removed from the library, skipping",
+                    item.media_type.value,
+                    item.name,
+                )
         return item
 
     def schedule_update_metadata(self, item: MediaItemType) -> None:
@@ -426,6 +477,8 @@ class MetaDataController(
             translation_key="update_metadata",
             translation_args=[item.name],
             translation_owner=self.translation_owner,
+            # the user opened the item, so it goes ahead of other background work
+            priority=True,
             metadata={
                 "task_domain": "metadata_lookup",
                 "item_uri": uri,
@@ -478,10 +531,26 @@ class MetaDataController(
 
         Returns a tuple of (lyrics, lrc_lyrics) if found.
         """
-        lyrics, lrc_lyrics = await self._get_track_lyrics(track)
+        lyrics = await self._get_track_lyrics(track)
         # on-demand lookups are not stored in the library db, so normalize on the way out
         # promoting LRC formatted text stored in the plain lyrics tag
-        return lyrics, normalize_lrc_lyrics(lrc_lyrics or extract_lrc_lyrics(lyrics))
+        return lyrics.plain, normalize_lrc_lyrics(lyrics.lrc or extract_lrc_lyrics(lyrics.plain))
+
+    @api_command(
+        "metadata/get_track_word_lyrics",
+        required_scope=Scope.LIBRARY_READ,
+        allow_impersonation=True,
+    )
+    async def get_track_word_lyrics(self, track: Track) -> list[MediaItemLyrics] | None:
+        """
+        Get word-level lyrics for given track from metadata providers.
+
+        Returns one entry per kind of lyrics (such as the main lyrics or a translation),
+        or None if no word-level lyrics were found.
+
+        :param track: The track to get the word-level lyrics for.
+        """
+        return (await self._get_track_lyrics(track)).word
 
     async def get_diagnostics(self) -> dict[str, SerializableType] | None:
         """Return diagnostics info for this controller to include in diagnostics reports."""
@@ -500,10 +569,10 @@ class MetaDataController(
     async def _get_track_lyrics(
         self,
         track: Track,
-    ) -> tuple[str | None, str | None]:
-        """Look up (lyrics, lrc_lyrics) for the given track."""
-        has_lrc, lyrics = self._select_track_lyrics(track.metadata, (None, None))
-        if has_lrc:
+    ) -> TrackLyrics:
+        """Look up plain, line-synced and word-level lyrics for the given track."""
+        has_timed, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
+        if has_timed:
             return lyrics
 
         if track.provider == "library":
@@ -512,8 +581,8 @@ class MetaDataController(
             track = await self.mass.music.tracks.get(
                 track.item_id, "library", allow_update_metadata=False
             )
-            _, lyrics = self._select_track_lyrics(track.metadata, (None, None))
-            if lyrics[0] or lyrics[1]:
+            _, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
+            if lyrics.plain or lyrics.lrc or lyrics.word:
                 for mapping in track.provider_mappings:
                     source = self.mass.get_provider(
                         mapping.provider_instance, provider_type=MusicProvider
@@ -522,7 +591,7 @@ class MetaDataController(
                         return lyrics
             with system_auth_context():
                 await self._update_track_metadata(track, force_refresh=False)
-            _, lyrics = self._select_track_lyrics(track.metadata, (None, None))
+            _, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
             return lyrics
 
         # prefer lyrics from the track's own provider
@@ -542,8 +611,8 @@ class MetaDataController(
             full_track = await self.mass.music.tracks.get_provider_item(
                 track.item_id, track.provider
             )
-            has_lrc, lyrics = self._select_track_lyrics(full_track.metadata, lyrics)
-            if has_lrc or (not track_provider.is_streaming_provider and lyrics[0]):
+            has_timed, lyrics = self._select_track_lyrics(full_track.metadata, lyrics)
+            if has_timed or (not track_provider.is_streaming_provider and lyrics.plain):
                 return lyrics
 
         # fallback to other metadata providers
@@ -564,8 +633,8 @@ class MetaDataController(
                     exc_info=err if self.logger.isEnabledFor(10) else None,
                 )
                 continue
-            has_lrc, lyrics = self._select_track_lyrics(metadata, lyrics)
-            if has_lrc:
+            has_timed, lyrics = self._select_track_lyrics(metadata, lyrics)
+            if has_timed:
                 return lyrics
         return lyrics
 
@@ -578,7 +647,10 @@ class MetaDataController(
             task_id=MISSING_METADATA_SCAN_TASK_ID,
             name="Scan missing metadata",
             handler=self._scan_missing_metadata,
-            schedule=desired_schedule,
+            schedule=TaskSchedule.hourly(),
+            # an hourly run counts from the server start, so a random first run keeps
+            # installs that restart together (e.g. after an update) apart
+            initial_delay=random.uniform(0, 3600),  # noqa: S311 - spreads the schedule
             translation_key="scan_missing_metadata",
             translation_owner=self.translation_owner,
             # the task domain keeps its historical artist-only name along with the task id
@@ -621,7 +693,12 @@ class MetaDataController(
         """Queue the MusicBrainz link run for what a library sync has just added."""
         # a run already pending or running is not queued twice; the hourly schedule
         # covers whatever such a run misses
-        self.mass.tasks.run_task(MUSICBRAINZ_LINK_TASK_ID)
+        self.mass.call_later(
+            MUSICBRAINZ_LINK_SYNC_DELAY,
+            self.mass.tasks.run_task,
+            MUSICBRAINZ_LINK_TASK_ID,
+            task_id=f"{MUSICBRAINZ_LINK_TASK_ID}_after_sync",
+        )
 
     def _store_language(self, locale_code: str) -> None:
         """Store the preferred language, noting when it changes."""
@@ -642,19 +719,23 @@ class MetaDataController(
         return f"{METADATA_LOOKUP_TASK_ID_PREFIX}_{uuid5(NAMESPACE_URL, uri).hex}"
 
     async def _scan_missing_metadata(self) -> None:
-        """Collect the metadata of a batch of artists and albums that never had theirs collected."""
-        update_current_task_progress_text("Searching for artists and albums with missing metadata")
+        """Collect the metadata of a batch of artists and albums without images, never refreshed."""
+        update_current_task_progress_text("Searching for artists and albums without images")
         artists = await self._get_scan_batch(
             self.mass.music.artists,
             DB_TABLE_ARTISTS,
-            _missing_metadata_query(DB_TABLE_ARTISTS, description=True),
+            _missing_images_query(DB_TABLE_ARTISTS),
+            limit=MISSING_METADATA_SCAN_BATCH_SIZE,
         )
         albums = await self._get_scan_batch(
-            self.mass.music.albums, DB_TABLE_ALBUMS, _missing_metadata_query(DB_TABLE_ALBUMS)
+            self.mass.music.albums,
+            DB_TABLE_ALBUMS,
+            _missing_images_query(DB_TABLE_ALBUMS),
+            limit=MISSING_METADATA_SCAN_BATCH_SIZE,
         )
         items: list[Artist | Album] = [*artists, *albums]
         if not items:
-            update_current_task_progress_text("No artists or albums with missing metadata found")
+            update_current_task_progress_text("No artists or albums without images found")
             return
         skipped = 0
         for index, item in enumerate(items, 1):
@@ -759,7 +840,7 @@ class MetaDataController(
                 len(sync_tasks),
             )
             return
-        linked_domains = self._refresh_musicbrainz_linked_domains()
+        linked_domains = await self._refresh_musicbrainz_linked_domains()
         processed: dict[str, int] = {}
         linked = not_found = failed = 0
         rate_limited = False
@@ -846,11 +927,13 @@ class MetaDataController(
         )
         update_current_task_progress(100, f"Processed {sum(processed.values())} item(s)")
 
-    def _musicbrainz_link_phases(self, linked_domains: dict[str, int]) -> list[_LinkPhase]:
+    def _musicbrainz_link_phases(
+        self, linked_domains: dict[str, _LinkedProvider]
+    ) -> list[_LinkPhase]:
         """
         Return the selections a MusicBrainz link run works through, in order.
 
-        :param linked_domains: Since when each linked music provider has been loaded, by domain.
+        :param linked_domains: The linked music providers, by domain.
         """
         albums, artists = self.mass.music.albums, self.mass.music.artists
         phases = [
@@ -866,9 +949,9 @@ class MetaDataController(
                 "tracks", self.mass.music.tracks, DB_TABLE_TRACKS, _tracks_to_identify_query(), {}
             ),
         ]
-        # a provider loaded after an item was looked up still lacks its (cached) links
-        for domain, first_seen in linked_domains.items():
-            params = {"domain": domain, "seen": first_seen}
+        # an item looked up while a provider was not available still lacks its (cached) links
+        for domain, provider in linked_domains.items():
+            params = provider.query_params(domain)
             phases.append(
                 _LinkPhase(
                     f"albums missing {domain}",
@@ -889,35 +972,63 @@ class MetaDataController(
             )
         return phases
 
-    def _refresh_musicbrainz_linked_domains(self) -> dict[str, int]:
+    async def _refresh_musicbrainz_linked_domains(self) -> dict[str, _LinkedProvider]:
         """
-        Return since when each loaded music provider MusicBrainz links to has been linked.
+        Return the available music providers MusicBrainz links to, with the lookups they missed.
 
-        A provider loaded since the previous run starts now and one no longer loaded is
-        dropped. The very first run seeds the providers present with 0, as the library was
-        linked to those while it was identified.
+        A provider that is set up but not available is remembered as away, one that is removed
+        or disabled is forgotten and a new one starts now. The very first run seeds the
+        providers with 0, as the library was linked to those while it was identified.
         """
         stored = self._stored_musicbrainz_linked_domains()
-        first_seen = 0 if stored is None else int(time())
-        # a provider whose instance was gone for a run comes back as a new one: the items
-        # identified meanwhile lack its links, so its relink phase re-checks those still not
-        # mapped to it, from the MusicBrainz cache
-        linked = {
-            domain: (stored or {}).get(domain, first_seen)
-            for domain in sorted(self._loaded_musicbrainz_link_domains())
-        }
+        now = int(time())
+        available = self._available_musicbrainz_link_domains()
+        linked: dict[str, _LinkedProvider] = {}
+        for domain in sorted(available | self._enabled_musicbrainz_link_domains()):
+            provider = (stored or {}).get(domain)
+            if provider is None:
+                if stored is not None and domain not in available:
+                    # a new provider starts once it is available
+                    continue
+                provider = _LinkedProvider(0 if stored is None else now)
+            if domain not in available:
+                provider = await self._musicbrainz_link_provider_away(domain, provider, now)
+            elif provider.is_away:
+                provider = replace(provider, away_until=now)
+            linked[domain] = provider
         # an empty map is persisted too: it tells the first run apart from a later one
         if stored is None or linked != stored:
             self.mass.config.set_raw_core_config_value(
                 self.domain,
                 CONF_MUSICBRAINZ_LINKED_DOMAINS,
-                [f"{domain}:{seen}" for domain, seen in linked.items()],
+                [provider.to_entry(domain) for domain, provider in linked.items()],
             )
-        return linked
+        return {domain: provider for domain, provider in linked.items() if domain in available}
 
-    def _stored_musicbrainz_linked_domains(self) -> dict[str, int] | None:
-        """Return since when each linked music provider has been loaded, None before any run."""
-        # persisted as "domain:epoch" entries, the map itself not being a config value type
+    async def _musicbrainz_link_provider_away(
+        self, domain: str, provider: _LinkedProvider, now: int
+    ) -> _LinkedProvider:
+        """Return a linked music provider that is not available now, marked as away."""
+        if provider.is_away:
+            return provider
+        if provider.away_from is not None:
+            # items of the previous outage may still be waiting, which then becomes part of
+            # this one
+            for table, media_type, id_type in (
+                (DB_TABLE_ALBUMS, MediaType.ALBUM, ExternalID.MB_ALBUM),
+                (DB_TABLE_ARTISTS, MediaType.ARTIST, ExternalID.MB_ARTIST),
+            ):
+                if await self.mass.music.database.get_count_from_query(
+                    f"SELECT 1 FROM {table} WHERE {_valid_metadata_guard(table)} "
+                    f"AND {_relink_query(table, media_type, id_type)} "
+                    f"AND {_musicbrainz_lookup_marker(table)} BETWEEN :away_from AND :away_until",
+                    provider.query_params(domain),
+                ):
+                    return replace(provider, away_until=None)
+        return _LinkedProvider(provider.seen, now - MUSICBRAINZ_LINK_AWAY_MARGIN)
+
+    def _stored_musicbrainz_linked_domains(self) -> dict[str, _LinkedProvider] | None:
+        """Return the linked music providers as last stored, None before any run."""
         entries = cast(
             "list[str] | None",
             self.mass.config.get_raw_core_config_value(
@@ -926,21 +1037,28 @@ class MetaDataController(
         )
         if entries is None:
             return None
-        stored: dict[str, int] = {}
+        stored: dict[str, _LinkedProvider] = {}
         for entry in entries:
-            domain, _, seen = entry.partition(":")
-            if seen.isdigit():
-                stored[domain] = int(seen)
+            domain, *dates = entry.split(":")
+            if 1 <= len(dates) <= 3 and all(date.isdigit() for date in dates):
+                stored[domain] = _LinkedProvider(*map(int, dates))
         return stored
 
-    def _loaded_musicbrainz_link_domains(self) -> list[str]:
-        """Return the music providers MusicBrainz links to that have a loaded instance."""
-        # the providers the link step maps to: those with a loaded instance, available or not
-        return [
+    def _available_musicbrainz_link_domains(self) -> set[str]:
+        """Return the music providers MusicBrainz links to that have an available instance."""
+        return {
             domain
             for domain in MUSICBRAINZ_LINK_DOMAINS
-            if self.mass.music.get_provider_instances(domain, return_unavailable=True)
-        ]
+            if self.mass.music.get_provider_instances(domain)
+        }
+
+    def _enabled_musicbrainz_link_domains(self) -> set[str]:
+        """Return the music providers MusicBrainz links to that are set up and enabled."""
+        return {
+            raw_conf["domain"]
+            for raw_conf in self.mass.config.get(CONF_PROVIDERS, {}).values()
+            if raw_conf["domain"] in MUSICBRAINZ_LINK_DOMAINS and raw_conf.get("enabled", True)
+        }
 
     def _schedule_musicbrainz_relink(self, artist: Artist) -> None:
         """Queue linking an artist to the music providers loaded since its MusicBrainz lookup."""
@@ -955,7 +1073,7 @@ class MetaDataController(
             translation_key="link_artist_to_music_services",
             translation_args=[artist.name],
             translation_owner=self.translation_owner,
-            # the user is looking at the artist, so it goes ahead of the metadata refreshes
+            # the user is looking at the artist, so it goes ahead of other background work
             priority=True,
             metadata={"task_domain": "metadata_musicbrainz_relink", "item_uri": uri},
         )
@@ -981,7 +1099,7 @@ class MetaDataController(
         stored = self._stored_musicbrainz_linked_domains() or {}
         linked = {
             domain: stored[domain]
-            for domain in self._loaded_musicbrainz_link_domains()
+            for domain in self._available_musicbrainz_link_domains()
             if domain in stored
         }
         return _misses_musicbrainz_links(artist, linked)
@@ -1080,29 +1198,28 @@ class MetaDataController(
     @staticmethod
     def _select_track_lyrics(
         candidate: MediaItemMetadata | None,
-        fallback: tuple[str | None, str | None],
-    ) -> tuple[bool, tuple[str | None, str | None]]:
-        """Select the first plain lyrics and report whether synchronized lyrics were found."""
+        fallback: TrackLyrics,
+    ) -> tuple[bool, TrackLyrics]:
+        """Select the first lyrics and report whether timed lyrics were found."""
         if candidate is None:
             return False, fallback
-        lyrics = fallback[0] or candidate.lyrics or None
-        lrc_lyrics = candidate.lrc_lyrics or extract_lrc_lyrics(candidate.lyrics)
-        return bool(lrc_lyrics), (lyrics, lrc_lyrics)
+        lyrics = TrackLyrics(
+            plain=fallback.plain or candidate.lyrics or None,
+            lrc=candidate.lrc_lyrics or extract_lrc_lyrics(candidate.lyrics) or fallback.lrc,
+            word=candidate.word_lyrics or fallback.word,
+        )
+        return lyrics.has_timed, lyrics
 
 
-def _missing_metadata_query(table: str, *, description: bool = False) -> str:
+def _missing_images_query(table: str) -> str:
     """
-    Return a query part selecting never-refreshed items that lack images (or a description).
+    Return a query part selecting never-refreshed items without any image.
 
     :param table: The library table to select from.
-    :param description: Whether a missing description also selects the item.
     """
     images = f"json_extract({table}.metadata,'$.images')"
-    missing = [f"({images} ISNULL OR {images} = '[]')"]
-    if description:
-        missing.append(f"json_extract({table}.metadata,'$.description') ISNULL")
     never_refreshed = f"json_extract({table}.metadata,'$.last_refresh') ISNULL"
-    return f"({' OR '.join(missing)}) AND {never_refreshed}"
+    return f"({images} ISNULL OR {images} = '[]') AND {never_refreshed}"
 
 
 def _musicbrainz_lookup_marker(table: str) -> str:
@@ -1238,9 +1355,9 @@ def _relink_query(table: str, media_type: MediaType, id_type: ExternalID) -> str
     """
     Return a query part selecting identified items that miss the links of a music provider.
 
-    Selects items not mapped to the provider (param ``domain``) that were looked up before
-    it was loaded (param ``seen``) or never looked up at all. :func:`_misses_musicbrainz_links`
-    makes the same selection for one item.
+    Selects items not mapped to the provider that were looked up while it was not available or
+    never looked up at all; :meth:`_LinkedProvider.query_params` returns the params.
+    :func:`_misses_musicbrainz_links` makes the same selection for one item.
 
     :param table: The library table to select from.
     :param media_type: Media type of the items.
@@ -1256,28 +1373,30 @@ def _relink_query(table: str, media_type: MediaType, id_type: ExternalID) -> str
     marker = _musicbrainz_lookup_marker(table)
     # an id taken from tags or a local server leaves the marker unset: never linked at all
     return (
-        f"({identified} AND NOT {mapped} AND ({marker} ISNULL OR {marker} <= :seen)) "
+        f"({identified} AND NOT {mapped} AND ({marker} ISNULL OR {marker} <= :seen "
+        f"OR {marker} BETWEEN :away_from AND :away_until)) "
         f"AND {_musicbrainz_link_scope(media_type)}"
     )
 
 
-def _misses_musicbrainz_links(item: Artist | Album, linked_domains: dict[str, int]) -> bool:
+def _misses_musicbrainz_links(
+    item: Artist | Album, linked_domains: dict[str, _LinkedProvider]
+) -> bool:
     """
     Return whether an identified item misses the links of one of the given music providers.
 
     The same selection :func:`_relink_query` makes in the library database, for one item.
 
     :param item: The library artist or album.
-    :param linked_domains: Since when each linked music provider has been loaded, by domain.
+    :param linked_domains: The linked music providers, by domain.
     """
     if not item.mbid:
         return False
     mapped = {mapping.provider_domain for mapping in item.provider_mappings}
     marker = item.metadata.last_musicbrainz_lookup
-    # an id taken from tags or a local server leaves the marker unset: never linked at all
     return any(
-        domain not in mapped and (marker is None or marker <= seen)
-        for domain, seen in linked_domains.items()
+        domain not in mapped and provider.missed(marker)
+        for domain, provider in linked_domains.items()
     )
 
 

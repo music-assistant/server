@@ -29,11 +29,12 @@ from music_assistant_models.unique_list import UniqueList
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 
 def _controller() -> PlayerQueuesController:
     """Create a bare controller instance with the noisy ``signal_update`` stubbed out."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.fake_paused = False

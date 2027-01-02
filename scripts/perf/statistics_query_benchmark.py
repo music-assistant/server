@@ -1,4 +1,10 @@
-"""Measure statistics query latency on synthetic completed play history."""
+"""
+Measure statistics query latency on synthetic completed play history.
+
+Pass ``--hidden-counts`` to compare baseline (0 hidden tracks) against one or
+more non-zero values and confirm that the NOT EXISTS filter does not add
+measurable overhead for realistic hidden-track list sizes.
+"""
 
 from __future__ import annotations
 
@@ -128,6 +134,43 @@ async def _seed_play_history(
             )
 
 
+async def _seed_hidden_tracks(
+    database: Any,
+    user_id: str,
+    hidden_count: int,
+    tracks: list[Any],
+) -> None:
+    """
+    Replace the user's hidden-tracks list with the first ``hidden_count`` library tracks.
+
+    Clears any previous entries so the same user can be reused across scenarios.
+    """
+    from music_assistant_models.enums import MediaType  # noqa: PLC0415
+
+    from music_assistant.constants import DB_TABLE_STATISTICS_HIDDEN_TRACKS  # noqa: PLC0415
+
+    await database.execute(
+        f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} WHERE user_id = :user_id",
+        {"user_id": user_id},
+    )
+    if hidden_count == 0:
+        return
+    to_hide = tracks[:hidden_count]
+    async with database.deferred_commit():
+        for track in to_hide:
+            await database.execute(
+                f"INSERT OR REPLACE INTO {DB_TABLE_STATISTICS_HIDDEN_TRACKS}"
+                " (user_id, media_type, provider, item_id, name, hidden_at)"
+                " VALUES (:user_id, :media_type, 'library', :item_id, :name, 0)",
+                {
+                    "user_id": user_id,
+                    "media_type": MediaType.TRACK.value,
+                    "item_id": str(track["item_id"]),
+                    "name": track["name"],
+                },
+            )
+
+
 async def _benchmark_user_cases(
     mass: Any,
     user: Any,
@@ -189,7 +232,12 @@ async def _benchmark_user_cases(
 
 
 async def benchmark_statistics_queries(mass: Any, body: dict[str, Any]) -> dict[str, Any]:
-    """Seed isolated synthetic history and measure each statistics command."""
+    """
+    Seed isolated synthetic history and measure each statistics command.
+
+    When ``hidden_counts`` is supplied, the same play history is re-measured for
+    each value so callers can compare the NOT EXISTS filter overhead directly.
+    """
     from music_assistant_models.auth import UserRole  # noqa: PLC0415
 
     from music_assistant.constants import (  # noqa: PLC0415
@@ -199,6 +247,7 @@ async def benchmark_statistics_queries(mass: Any, body: dict[str, Any]) -> dict[
     from music_assistant.helpers.json import serialize_to_json  # noqa: PLC0415
 
     play_counts = body.get("play_counts")
+    hidden_counts: list[int] = body.get("hidden_counts", [0])
     iterations = body.get("iterations", 20)
     if (
         not isinstance(play_counts, list)
@@ -209,10 +258,14 @@ async def benchmark_statistics_queries(mass: Any, body: dict[str, Any]) -> dict[
         or type(iterations) is not int
         or iterations < 3
         or iterations > 100
+        or not isinstance(hidden_counts, list)
+        or len(hidden_counts) > 10
+        or any(type(c) is not int or c < 0 or c > 1_000 for c in hidden_counts)
     ):
         raise web.HTTPBadRequest(
             text="play_counts must contain 1-6 values totaling at most 2M; "
-            "each must be 1-1M and iterations must be 3-100"
+            "each must be 1-1M; iterations must be 3-100; "
+            "hidden_counts must be 0-10 values each 0-1000"
         )
 
     database = mass.music.database
@@ -246,13 +299,24 @@ async def benchmark_statistics_queries(mass: Any, body: dict[str, Any]) -> dict[
         )
         await _seed_play_history(database, user.user_id, play_count, len(tracks), artist_credits)
         seed_seconds = time.perf_counter() - seed_started
+
+        scenarios: list[dict[str, Any]] = []
+        for hidden_count in hidden_counts:
+            await _seed_hidden_tracks(database, user.user_id, hidden_count, tracks)
+            scenarios.append(
+                {
+                    "hidden_tracks": hidden_count,
+                    "cases": await _benchmark_user_cases(mass, user, tracks, iterations),
+                }
+            )
+
         results.append(
             {
                 "play_history_rows": play_count,
                 "library_tracks": len(tracks),
                 "seed_seconds": round(seed_seconds, 3),
-                "iterations": iterations,
-                "cases": await _benchmark_user_cases(mass, user, tracks, iterations),
+                "iterations_per_scenario": iterations,
+                "scenarios": scenarios,
             }
         )
     return {"datasets": results}
@@ -262,12 +326,16 @@ async def run_benchmark(
     control: ControlClient,
     play_counts: list[int],
     iterations: int,
+    hidden_counts: list[int] | None = None,
 ) -> dict[str, Any]:
     """Run the in-process benchmark endpoint and return its measurements."""
     assert control._session is not None
+    payload: dict[str, Any] = {"play_counts": play_counts, "iterations": iterations}
+    if hidden_counts is not None:
+        payload["hidden_counts"] = hidden_counts
     async with control._session.post(
         f"{control._base_url}/statistics/query_benchmark",
-        json={"play_counts": play_counts, "iterations": iterations},
+        json=payload,
     ) as response:
         if response.status >= 400:
             raise BenchmarkError(
@@ -320,6 +388,17 @@ def _parse_args() -> argparse.Namespace:
         help="repeated query samples per statistics command (3-100)",
     )
     parser.add_argument(
+        "--hidden-counts",
+        type=int,
+        nargs="+",
+        default=[0, 5, 20],
+        metavar="N",
+        help=(
+            "hidden-track list sizes to measure per play-count dataset "
+            "(default: 0 5 20 — compares baseline against small and medium hidden lists)"
+        ),
+    )
+    parser.add_argument(
         "--full-library",
         action="store_true",
         help="sync the full 10000-track test library instead of the quick 1000-track library",
@@ -340,7 +419,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 await ws.connect()
                 try:
                     await _setup_test_library(ws, control, params)
-                    report = await run_benchmark(control, args.play_counts, args.iterations)
+                    report = await run_benchmark(
+                        control, args.play_counts, args.iterations, args.hidden_counts
+                    )
                     return {
                         "methodology": {
                             "statistics_result_cache": "disabled",
@@ -348,6 +429,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                             "timings": "first request plus repeated steady-state calls",
                             "history": "synthetic completed library track plays in isolated temp data",
                             "library_tracks": params.total_tracks,
+                            "hidden_counts_tested": args.hidden_counts,
                         },
                         **report,
                     }
@@ -372,9 +454,13 @@ def main() -> None:
         or any(count < 1 or count > 1_000_000 for count in args.play_counts)
         or sum(args.play_counts) > 2_000_000
         or not 3 <= args.iterations <= 100
+        or not args.hidden_counts
+        or len(args.hidden_counts) > 10
+        or any(c < 0 or c > 1_000 for c in args.hidden_counts)
     ):
         raise BenchmarkError(
-            "provide 1-6 play counts between 1 and 1M (total at most 2M) and 3-100 iterations"
+            "provide 1-6 play counts between 1 and 1M (total at most 2M), "
+            "3-100 iterations, and 1-10 hidden counts each 0-1000"
         )
     print(json.dumps(asyncio.run(_run(args)), indent=2))
 

@@ -24,11 +24,10 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
-from tests.common import bare_player_controller, virtual_loop_clock
+from tests.common import bare_player_controller, bare_queue_controller, virtual_loop_clock
 
 QUEUE_LOADER = "music_assistant.controllers.player_queues.queue_loader"
 HELPERS = "music_assistant.controllers.player_queues.helpers"
@@ -76,7 +75,7 @@ def _controller() -> tuple[Any, asyncio.Lock]:
 
     The queue's playback lock is a real lock, returned next to the controller.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(

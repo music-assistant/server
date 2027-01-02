@@ -458,6 +458,32 @@ async def test_rotor_session_feedback_like_uses_trackid_without_seconds() -> Non
     assert event.get("totalPlayedSeconds") is None
 
 
+async def test_uncached_track_maps_unauthorized_to_login_failed() -> None:
+    """Expose authorization failures when an uncached track requires an API lookup."""
+    client, underlying = _make_client()
+    error = UnauthorizedError("stale token")
+    underlying.tracks.side_effect = error
+
+    with pytest.raises(LoginFailed) as exc:
+        await client.get_track("123")
+
+    assert exc.value.__cause__ is error
+    underlying.tracks.assert_awaited_once_with(["123"])
+
+
+async def test_download_info_maps_unauthorized_to_login_failed() -> None:
+    """Expose fallback authorization failures as Music Assistant login errors."""
+    client, underlying = _make_client()
+    error = UnauthorizedError("stale token")
+    underlying.tracks_download_info.side_effect = error
+
+    with pytest.raises(LoginFailed) as exc:
+        await client.get_track_download_info("123")
+
+    assert exc.value.__cause__ is error
+    underlying.tracks_download_info.assert_awaited_once()
+
+
 async def test_rotor_session_request_maps_unauthorized_to_login_failed() -> None:
     """
     Expired/invalid token during /rotor/session/* surfaces as LoginFailed.

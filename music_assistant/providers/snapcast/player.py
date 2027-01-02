@@ -20,7 +20,6 @@ from music_assistant.providers.snapcast.constants import (
     SNAPSERVER_CODEC_CONTENT_TYPES,
 )
 from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
-from music_assistant.providers.sync_group.constants import SGP_PREFIX
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
@@ -288,6 +287,7 @@ class SnapCastPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Stop processing the state updates of the snapclient."""
         await super().on_detach()
+        self._cancel_return_to_stream()
         if self._update_worker:
             self._update_worker.cancel()
             self._update_worker = None
@@ -315,6 +315,12 @@ class SnapCastPlayer(PlayerProtocol):
                 grp.stream == ma_stream.stream_id for grp in self.snap_provider._snapserver.groups
             ):
                 ma_stream.request_stop_stream()
+                if ma_stream.has_control_script:
+                    self.mass.create_task(
+                        self._return_to_stream(ma_stream),
+                        task_id=self._return_to_stream_task_id,
+                        abort_existing=True,
+                    )
             return
 
         self.poke_player_update()
@@ -336,7 +342,13 @@ class SnapCastPlayer(PlayerProtocol):
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
-        """Handle SET_MEMBERS command on the player."""
+        """
+        Handle SET_MEMBERS command on the player.
+
+        A leader that removes itself goes to a group of its own on the default stream, and so
+        does every other client it removes. The clients that stay keep playing its stream,
+        each in a group of its own, until a member takes them over.
+        """
         # get the group owned by this player (identified by the group name)
         player_group = await self.snap_provider.ensure_player_owned_group(self.protocol_id)
 
@@ -352,32 +364,12 @@ class SnapCastPlayer(PlayerProtocol):
         ]
 
         curr_stream_id = player_group.stream
-        sync_group_members: set[str] | None = None
-        if (
-            (curr_ma_stream := self.snap_provider.get_snap_ma_stream(curr_stream_id))
-            and (media_src_id := curr_ma_stream.media.source_id)
-            and (
-                source_player := self.mass.players.get_player(
-                    self.mass.player_queues.player_id_for(media_src_id)
-                )
-            )
-            and (source_protocol := source_player.own_protocol)
-            and source_protocol.protocol_id.startswith(SGP_PREFIX)
-        ):
-            # the members of a sync group are players, these ids are the protocols of them
-            sync_group_members = {
-                protocol_id
-                for protocol_id in curr_ma_player_ids
-                if (member := self.mass.players.get_player_by_protocol(protocol_id))
-                and member.player_id in source_player.group_members
-            }
-        if sync_group_members is not None and self.protocol_id in (player_ids_to_remove or []):
-            # players in sync_group_members will be rejoined
+        if self.protocol_id in (player_ids_to_remove or []):
             # remove others first
             for id_to_remove in player_ids_to_remove or []:
                 if id_to_remove == self.protocol_id:
                     continue
-                if id_to_remove in curr_ma_player_ids and id_to_remove not in sync_group_members:
+                if id_to_remove in curr_ma_player_ids:
                     await self.snap_provider.isolate_player_to_dedicated_group(
                         id_to_remove, target_stream_id="default"
                     )
@@ -419,6 +411,7 @@ class SnapCastPlayer(PlayerProtocol):
             msg = "A synced player cannot receive play commands directly"
             raise RuntimeError(msg)
 
+        self._cancel_return_to_stream()
         ma_stream = await self.snap_provider.get_snapcast_media_stream(
             media, filter_settings_owner=self.protocol_id
         )
@@ -540,9 +533,11 @@ class SnapCastPlayer(PlayerProtocol):
                 )
                 is not None
             ):
-                await self.mass.player_queues.play_index(
-                    resume_queue.queue_id, resume_item.queue_item_id, resume_pos
-                )
+                # resumed by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.player_queues.play_index(
+                        resume_queue.queue_id, resume_item.queue_item_id, resume_pos
+                    )
             else:
                 await self._restore_snap_stream(player_group, prev_snap_stream_id)
         finally:
@@ -560,6 +555,45 @@ class SnapCastPlayer(PlayerProtocol):
     def poke_player_update(self) -> None:
         """Signal that a player state update should be processed."""
         self._poke_evt.set()
+
+    @property
+    def _return_to_stream_task_id(self) -> str:
+        """Return the id of the task that puts the group back on its stream after a stop."""
+        return f"snapcast_return_to_stream_{self.protocol_id}"
+
+    def _cancel_return_to_stream(self) -> None:
+        """Keep the group where it is, also when a stop was about to put it back."""
+        self.mass.cancel_task(self._return_to_stream_task_id)
+
+    async def _return_to_stream(self, ma_stream: SnapcastMAStream) -> None:
+        """
+        Put the group back on the stream it was stopped on, once that stream is idle.
+
+        A Snapcast client only has the controls and the title of the stream its group is on.
+
+        :param ma_stream: The stream of the queue the group was stopped on.
+        """
+        queue_id = ma_stream.source_id
+        assert queue_id is not None  # for type checking
+        queue_player_id = self.mass.player_queues.player_id_for(queue_id)
+        await ma_stream.wait_until_idle()
+        group = self.snap_client.group
+        stream_id = ma_stream.stream_id
+        if (
+            group is None
+            or stream_id is None
+            or group.name != self.protocol_id
+            or group.stream != "default"
+            or self.snap_provider.get_snap_ma_stream(stream_id) is not ma_stream
+            # a move of the queue stops this player first, and the clients of this group
+            # would then control the player that holds the queue by now
+            or self.mass.player_queues.player_id_for(queue_id) != queue_player_id
+            # another player plays the queue by now
+            or ma_stream.filter_settings_owner != self.protocol_id
+        ):
+            return
+        await group.set_stream(stream_id)
+        self.poke_player_update()
 
     def _handle_player_update(self, snap_client: SnapclientProto) -> None:
         """Forward snap_client updates."""

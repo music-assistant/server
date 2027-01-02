@@ -91,6 +91,14 @@ async def test_refuses_wrong_media_types(
     assert response.status == status
 
 
+async def test_client_disconnects_before_its_request_is_complete(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """A client that goes away while its request is read does not raise an error."""
+    response = await _post(mass, _rpc("ping"), admin_token, connection_lost=True)
+    assert response.status == 400
+
+
 async def test_notification_and_batch(mass: MusicAssistant, admin_token: str) -> None:
     """A notification is accepted without a body, a batch is refused."""
     notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -245,6 +253,72 @@ async def test_add_to_playlist(mass: MusicAssistant, admin_token: str) -> None:
             add_tracks.assert_awaited_once_with("5", uris)
 
 
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({}, {"search": None, "limit": 50, "offset": 0}),
+        (
+            {"search": "song", "limit": 1000, "offset": 50},
+            {"search": "song", "limit": 50, "offset": 50},
+        ),
+        ({"limit": -1, "offset": -1}, {"search": None, "limit": 1, "offset": 0}),
+    ],
+)
+async def test_get_playlist_items(
+    mass: MusicAssistant, admin_token: str, arguments: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """get_playlist_items lists the items of a playlist, with the paging kept within bounds."""
+    playlist = Playlist(item_id="5", provider="library", name="Mix", provider_mappings=set())
+    list_items = AsyncMock(return_value=[_track("1", "Song A"), _track("2", "Song B")])
+    with (
+        patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=playlist)),
+        patch.object(mass.music.playlists, "tracks", list_items),
+    ):
+        response = await _post(
+            mass, _call("get_playlist_items", {"playlist": playlist.uri, **arguments}), admin_token
+        )
+    result = _body(response)["result"]
+    assert not result["isError"]
+    items = json_loads(result["content"][0]["text"])["items"]
+    assert [item["uri"] for item in items] == ["library://track/1", "library://track/2"]
+    list_items.assert_awaited_once_with("5", "library", **expected)
+
+
+@pytest.mark.parametrize(
+    ("uris", "positions"),
+    [
+        (["library://track/2"], (2,)),
+        # an item that is in the playlist twice is removed at both positions
+        (["library://track/1"], (1, 3)),
+    ],
+)
+async def test_remove_from_playlist(
+    mass: MusicAssistant, admin_token: str, uris: list[str], positions: tuple[int, ...]
+) -> None:
+    """remove_from_playlist removes every occurrence of the items."""
+    result, remove_tracks = await _remove_from_playlist(mass, admin_token, uris)
+    assert not result["isError"]
+    remove_tracks.assert_awaited_once_with("5", positions, uris * len(positions))
+
+
+@pytest.mark.parametrize(
+    ("uris", "is_editable", "error"),
+    [
+        (["library://track/2", "library://track/99"], True, "library://track/99"),
+        ([], True, "Nothing to remove"),
+        (["library://track/2"], False, "not editable"),
+    ],
+)
+async def test_remove_from_playlist_refused(
+    mass: MusicAssistant, admin_token: str, uris: list[str], is_editable: bool, error: str
+) -> None:
+    """remove_from_playlist removes nothing when it can not remove all of the items."""
+    result, remove_tracks = await _remove_from_playlist(mass, admin_token, uris, is_editable)
+    assert result["isError"]
+    assert error in result["content"][0]["text"]
+    remove_tracks.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("limit", "expected"), [(None, 20), (-1, 1), (1000, 50)])
 async def test_get_queue(
     mass: MusicAssistant, admin_token: str, limit: int | None, expected: int
@@ -307,6 +381,51 @@ async def test_guest_refused_on_write_tool(mass: MusicAssistant) -> None:
     set_favorite.assert_not_awaited()
 
 
+async def test_hide_and_show_in_statistics(mass: MusicAssistant, admin_token: str) -> None:
+    """hide_from_statistics and show_in_statistics hide and restore a track."""
+    track = _track("42", "Hidden Song")
+    with (
+        patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=track)),
+        patch.object(mass.statistics, "hide_track", AsyncMock()) as hide_track,
+        patch.object(mass.statistics, "show_track", AsyncMock()) as show_track,
+    ):
+        uri = "library://track/42"
+        response = await _post(mass, _call("hide_from_statistics", {"uri": uri}), admin_token)
+        result = _body(response)["result"]
+        assert not result["isError"]
+        assert json_loads(result["content"][0]["text"]) == {"hidden": True, "uri": uri}
+        hide_track.assert_awaited_once_with("42", "library", "Hidden Song")
+
+        response = await _post(mass, _call("show_in_statistics", {"uri": uri}), admin_token)
+        result = _body(response)["result"]
+        assert not result["isError"]
+        assert json_loads(result["content"][0]["text"]) == {"hidden": False, "uri": uri}
+        show_track.assert_awaited_once_with("42", "library")
+
+
+async def test_hide_in_statistics_rejects_non_track(mass: MusicAssistant, admin_token: str) -> None:
+    """hide_from_statistics returns an error when the URI points to a non-track item."""
+    album = Playlist(item_id="1", provider="library", name="An Album", provider_mappings=set())
+    with patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=album)):
+        response = await _post(
+            mass,
+            _call("hide_from_statistics", {"uri": "library://playlist/1"}),
+            admin_token,
+        )
+    result = _body(response)["result"]
+    assert result["isError"]
+    assert "Only tracks" in result["content"][0]["text"]
+
+
+async def test_hide_in_statistics_guest_refused(mass: MusicAssistant) -> None:
+    """A guest cannot call hide_from_statistics or show_in_statistics."""
+    guest = await mass.webserver.auth.create_user(username="stats-guest", role=UserRole.GUEST)
+    token = await mass.webserver.auth.create_token(guest, "test")
+    for tool in ("hide_from_statistics", "show_in_statistics"):
+        response = await _post(mass, _call(tool, {"uri": "library://track/1"}), token)
+        assert _body(response)["error"]["message"] == f"Unknown tool: {tool}"
+
+
 async def test_public_site_requires_token(mass: MusicAssistant) -> None:
     """Without a token the public site answers 401 with a bearer challenge."""
     await _create_admin(mass)
@@ -361,18 +480,29 @@ async def test_meta_impersonates_linked_home_assistant_user(mass: MusicAssistant
     ]
 
 
-async def test_meta_ignored_with_token(mass: MusicAssistant) -> None:
-    """With a bearer token the _meta user is ignored and the call runs as the token's user."""
-    admin = await _create_admin(mass)
-    token = await mass.webserver.auth.create_token(admin, "test")
+@pytest.mark.parametrize(
+    ("role", "impersonates"),
+    [(UserRole.ADMIN, True), (UserRole.SERVICE, True), (UserRole.USER, False)],
+)
+async def test_meta_impersonation_follows_the_scope_of_the_token(
+    mass: MusicAssistant, role: UserRole, impersonates: bool
+) -> None:
+    """On the public site the _meta user is only impersonated for a token that may do so."""
+    await _create_admin(mass)
+    caller = await mass.webserver.auth.create_user(username="caller", role=role)
+    token = await mass.webserver.auth.create_token(caller, "test")
     member = await mass.webserver.auth.create_user(username="member")
     await mass.webserver.auth.link_user_to_provider(
         member, AuthProviderType.HOME_ASSISTANT, "ha-member"
     )
     seen = _capture_user(mass)
     with seen.patch:
-        await _post(mass, _call("get_players", {}, meta={META_HA_USER_ID: "ha-member"}), token)
-    assert [user.user_id if user else None for user in seen.users] == [admin.user_id]
+        for ha_user_id in ("ha-member", "ha-unknown"):
+            await _post(mass, _call("get_players", {}, meta={META_HA_USER_ID: ha_user_id}), token)
+    assert [user.user_id if user else None for user in seen.users] == [
+        member.user_id if impersonates else caller.user_id,
+        caller.user_id,
+    ]
 
 
 async def test_home_assistant_token_refused_on_public_site(mass: MusicAssistant) -> None:
@@ -588,6 +718,7 @@ async def _post(
     headers: dict[str, str] | None = None,
     peer: str = LAN_IP,
     ingress: bool = False,
+    connection_lost: bool = False,
 ) -> web.Response:
     """
     Send a message to the MCP endpoint and return the response.
@@ -598,6 +729,7 @@ async def _post(
     :param headers: Extra headers, which replace the default ones.
     :param peer: The address the request comes from.
     :param ingress: Whether the request arrives on the internal (ingress) site.
+    :param connection_lost: Whether the client disconnects before its message is complete.
     """
     all_headers = dict(JSON_HEADERS)
     if token:
@@ -613,7 +745,10 @@ async def _post(
     transport.get_extra_info.side_effect = extra_info.get
     payload = StreamReader(MagicMock(), 2**16, loop=asyncio.get_running_loop())
     payload.feed_data(json_dumps(message).encode())
-    payload.feed_eof()
+    if connection_lost:
+        payload.set_exception(ConnectionResetError("Connection lost"))
+    else:
+        payload.feed_eof()
     request = make_mocked_request(
         "POST", "/mcp", headers=all_headers, app=app, transport=transport, payload=payload
     )
@@ -625,6 +760,35 @@ def _body(response: web.Response) -> dict[str, Any]:
     assert response.text is not None
     body: dict[str, Any] = json_loads(response.text)
     return body
+
+
+async def _remove_from_playlist(
+    mass: MusicAssistant, token: str, uris: list[str], is_editable: bool = True
+) -> tuple[dict[str, Any], AsyncMock]:
+    """Call remove_from_playlist on a playlist that holds its first track twice."""
+    playlist = Playlist(
+        item_id="5",
+        provider="library",
+        name="Mix",
+        provider_mappings=set(),
+        is_editable=is_editable,
+    )
+    items = [_track("1", "Song A"), _track("2", "Song B"), _track("1", "Song A")]
+    for position, item in enumerate(items, start=1):
+        item.position = position
+    with (
+        patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=playlist)),
+        patch.object(mass.music.playlists, "tracks", AsyncMock(return_value=items)) as tracks,
+        patch.object(mass.music.playlists, "remove_playlist_tracks", AsyncMock()) as remove_tracks,
+    ):
+        response = await _post(
+            mass,
+            _call("remove_from_playlist", {"playlist": playlist.uri, "uris": uris}),
+            token,
+        )
+    if is_editable:
+        tracks.assert_awaited_once_with("5", "library", limit=0)
+    return _body(response)["result"], remove_tracks
 
 
 def _track(item_id: str, name: str) -> Track:

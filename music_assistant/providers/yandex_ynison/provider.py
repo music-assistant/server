@@ -439,6 +439,7 @@ class YandexYnisonProvider(PluginProvider):
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.CUSTOM,
             stream_metadata=self._stream_metadata,
+            needs_pacing=True,
         )
 
     async def on_source_control(

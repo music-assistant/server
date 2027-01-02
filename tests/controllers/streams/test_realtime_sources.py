@@ -15,6 +15,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    PlaybackState,
     StreamType,
     VolumeNormalizationMode,
 )
@@ -28,7 +29,10 @@ from music_assistant_models.media_items import (
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-from music_assistant.constants import MIN_CROSSFADE_DURATION
+from music_assistant.constants import (
+    MIN_CROSSFADE_DURATION,
+    IcyMetadata,
+)
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import (
     CrossfadeHandover,
@@ -178,6 +182,7 @@ def _stream_details_provider(streamdetails: StreamDetails) -> StreamsAudio:
     mass.providers = []
     mass.player_queues.queue_data_or_none.return_value = None
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     return StreamsAudio(mass)
 
 
@@ -204,7 +209,10 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
         "expected_threshold",
     ),
     [
-        pytest.param(True, False, None, MediaType.RADIO, 1, id="realtime_base"),
+        pytest.param(True, False, None, MediaType.TRACK, 1, id="realtime_base"),
+        # a station that sends no burst fills one chunk per second: a player that starts
+        # on the first would run dry before the next
+        pytest.param(True, False, None, MediaType.RADIO, 2, id="realtime_radio"),
         pytest.param(True, False, None, MediaType.AUDIO_SOURCE, 1, id="realtime_audio_source"),
         # the queue's crossfade setting buys nothing for a realtime source: its fade
         # streams in as it arrives, so a second of audio here would only be a second
@@ -417,6 +425,7 @@ def test_the_held_tail_sizes_the_fade_the_configured_mode_picks() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=20,
+        with_analysis=True,
     )
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 20)
 
@@ -426,6 +435,7 @@ def test_the_held_tail_sizes_the_fade_the_configured_mode_picks() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=6,
+        with_analysis=True,
     )
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 6)
 
@@ -435,6 +445,7 @@ def test_the_held_tail_sizes_the_fade_the_configured_mode_picks() -> None:
         CrossfadeMode.STANDARD_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=20,
+        with_analysis=True,
     )
     assert (mode, duration) == (CrossfadeMode.STANDARD_CROSSFADE, 8)
 
@@ -448,6 +459,7 @@ def test_a_finished_incoming_source_caps_the_window_at_what_it_holds() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=45,
+        with_analysis=True,
     )
 
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 6)
@@ -464,6 +476,7 @@ def test_a_short_incoming_track_caps_the_window() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=45,
+        with_analysis=True,
     )
 
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 10)
@@ -478,6 +491,7 @@ def test_a_tail_too_short_to_blend_skips_the_fade() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=MIN_CROSSFADE_DURATION - 0.5,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED
@@ -493,6 +507,7 @@ def test_realtime_incoming_source_not_yet_delivering_skips_the_fade() -> None:
         CrossfadeMode.STANDARD_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=8,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED
@@ -509,6 +524,7 @@ def test_a_fade_skipped_for_missing_audio_says_why(caplog: pytest.LogCaptureFixt
         CrossfadeMode.STANDARD_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=8,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED
@@ -1365,6 +1381,7 @@ async def test_flow_fades_a_realtime_item_that_delivered_its_audio(
         fade_in=False,
         stream_error=False,
         uri="test://next",
+        allow_seek=True,
         seek_position=0,
         seconds_streamed=0,
         duration=20,
@@ -2046,6 +2063,57 @@ async def test_single_item_handler_paces_by_source(
     assert seen["extra_input_args"] == output_pacing_args(profile)
 
 
+def _stage_when_allowed(
+    stream: Any,
+    plan: Any,
+    _get_plan: Any,
+    _playing: Any = None,
+    allow_stage: bool = True,
+    **_kwargs: Any,
+) -> tuple[Any, Any]:
+    """Stand in for get_live_dsp_stream while the DSP of the player is live."""
+    return (MagicMock() if allow_stage else stream), plan.filter_params
+
+
+async def test_single_item_handler_paces_a_live_dsp_stream_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A buffered item that follows DSP changes is paced before the encoder, not by ffmpeg."""
+    controller, request, seen = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
+    controller.audio.get_live_dsp_stream = MagicMock(side_effect=_stage_when_allowed)
+
+    with pytest.raises(FfmpegArgsCaptured):
+        await controller.serve_queue_item_stream(request)
+
+    assert seen["extra_input_args"] == []
+    assert seen["audio_input"].__name__ == "_pace_live_item_stream"
+    await seen["audio_input"].aclose()
+
+
+async def test_single_item_handler_places_a_position_by_the_protocol_it_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A position of an item stream is heard when the protocol the stream is served to gets there."""
+    controller, request, seen = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
+    controller.audio.get_live_dsp_stream = MagicMock(side_effect=_stage_when_allowed)
+    protocol = controller.mass.players.get_output_protocol.return_value
+    protocol.playback_state = PlaybackState.PLAYING
+    protocol.corrected_elapsed_time = 20.0
+    controller._live_item_stream_ends = {}
+    controller.mass.loop.time.return_value = 1000.0
+
+    with pytest.raises(FfmpegArgsCaptured):
+        await controller.serve_queue_item_stream(request)
+
+    heard_at = controller.audio.get_live_dsp_stream.call_args.kwargs["heard_at"]
+    assert heard_at(32.5) == 1012.5
+    await seen["audio_input"].aclose()
+
+
 @pytest.mark.parametrize("crossfade", [True, False], ids=["crossfade", "plain"])
 async def test_single_item_handler_reports_its_player_connection(
     monkeypatch: pytest.MonkeyPatch, crossfade: bool
@@ -2121,7 +2189,8 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
     a near-realtime player below its restart threshold (server#7147).
     """
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
-    controller.mass.config.get_protocol_value.return_value = "full"
+    protocol = controller.mass.players.get_output_protocol.return_value
+    protocol.icy_metadata = IcyMetadata.FULL
     controller._audio_analysis = MagicMock()
     controller._audio_analysis.shown_stream_metadata.return_value = None
     request.headers = {"Icy-MetaData": "1"}
@@ -2143,31 +2212,26 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
 
     assert seen["chunk_size"] == ICY_WRITE_SIZE
     stream = b"".join(written)
-    metadata = controller_mod._icy_metadata_block(
-        controller.audio_analysis,
-        controller.mass.player_queues.get.return_value.current_item,
-        full=True,
-    )
-    assert stream == b"a" * 256_000 + metadata + b"a" * 44_000
+    assert stream == b"a" * 256_000 + controller_mod._icy_block("Track") + b"a" * 44_000
 
 
 def test_icy_title_is_the_metadata_shown_for_the_stream() -> None:
     """The ICY title relayed to a player is what its stream shows, recognised or its own."""
     streamdetails = make_buffer_stream_details(MediaType.RADIO, is_realtime=True)
     queue = SimpleNamespace(
-        current_item=SimpleNamespace(name="Station", streamdetails=streamdetails, image=None)
+        current_item=SimpleNamespace(
+            name="Station", streamdetails=streamdetails, image=None, extra_attributes={}
+        )
     )
     audio_analysis = MagicMock()
     audio_analysis.shown_stream_metadata.return_value = StreamMetadata(
         title="Recognised", artist="Someone"
     )
 
-    metadata = controller_mod._icy_metadata_block(
-        audio_analysis, cast("Any", queue.current_item), full=False
-    )
+    track_info = controller_mod._icy_track_info(audio_analysis, cast("Any", queue.current_item))
 
     audio_analysis.shown_stream_metadata.assert_called_once_with(streamdetails)
-    assert metadata[1:].rstrip(b"\x00") == b"StreamTitle='Someone - Recognised';"
+    assert track_info == ("Someone - Recognised", None)
 
 
 async def test_flow_producer_learns_when_its_player_left(monkeypatch: pytest.MonkeyPatch) -> None:

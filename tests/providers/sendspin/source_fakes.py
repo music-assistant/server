@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.enums import PlaybackState
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.providers.sendspin.sources import SendspinSources
+from tests.common import UnlinkedQueueIds
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -244,11 +244,8 @@ class _FakePlayers:
             await self.release_stop.wait()
 
 
-class _FakePlayerQueues:
+class _FakePlayerQueues(UnlinkedQueueIds):
     """Queue controller stand-in recording play_media calls."""
-
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
 
     def __init__(self) -> None:
         self.played: list[tuple[str, str, Any]] = []

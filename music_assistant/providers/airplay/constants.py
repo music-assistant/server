@@ -95,6 +95,7 @@ STREAMING_MODE_AP2_PTP: Final[str] = "ap2_ptp"
 STREAMING_MODE_AP2_NTP: Final[str] = "ap2_ntp"
 STREAMING_MODE_AP2_COMPAT: Final[str] = "ap2_compat"
 STREAMING_MODE_RAOP: Final[str] = "raop"
+# A level on the even AirPlay scale, fractional for a receiver with a scale of its own.
 CONF_STORED_VOLUME: Final[str] = "stored_volume"
 # Player option of an Apple TV with HomePods as its speakers, stored on its protocol (absent
 # is off): play on the HomePods only, without a session to the Apple TV.
@@ -317,6 +318,10 @@ AIRPLAY_LATE_JOIN_RING_MAX_BYTES: Final[int] = 6 * 1024 * 1024
 # is away for longer announces itself on the network once it is back, which is what
 # a member of a group player waits for after the last delay.
 AIRPLAY_REJOIN_ATTEMPT_DELAYS: Final[tuple[int, ...]] = (5, 15, 30, 60, 120)
+# Seconds before the one new attempt of a player that plays alone and had its connection
+# reset during a start. A Samsung speaker that drops the sender it was playing takes the
+# new connection down with it, and accepted another one 0.3 s later (measured).
+AIRPLAY_RECONNECT_DELAY: Final[float] = 0.5
 # Seconds before the one re-add of the Apple TV of a set that left the session of its
 # speakers: a session opened 5 s after the Apple TV reset one stayed up (measured).
 AIRPLAY_SILENT_MEMBER_REJOIN_DELAY: Final[int] = 5
@@ -343,6 +348,17 @@ AIRPLAY_MEMBER_WRITE_GRACE: Final[float] = 3.0
 # Steps in which that wait is counted: a stalled event loop holds up every write alike, so a
 # step that ran late does not count.
 AIRPLAY_MEMBER_WRITE_GRACE_STEP: Final[float] = 0.25
+# The same wait when the members play a live source: they then have less than 1.5 s of audio,
+# mostly about half a second, so a member that stops reading silences the others much sooner.
+AIRPLAY_LIVE_MEMBER_WRITE_GRACE: Final[float] = 0.2
+# How far ahead of the audible position a live source is fed, for one member, for a group and
+# with a member that streams buffered, which needs its audio sooner.
+AIRPLAY_LIVE_SOLO_LEAD_MS: Final[int] = 400
+AIRPLAY_LIVE_LEAD_MS: Final[int] = 500
+AIRPLAY_LIVE_LEAD_BUFFERED_MS: Final[int] = 700
+# How little of that may be left before silence brings it back, without and with such a member.
+AIRPLAY_LIVE_MIN_RESERVE_MS: Final[int] = 250
+AIRPLAY_LIVE_MIN_RESERVE_BUFFERED_MS: Final[int] = 500
 
 # How far ahead of the audible position the binary sends audio to the receiver,
 # which is audio that can no longer be changed (AirPlayStream.delivery_lead_ms).
@@ -481,6 +497,10 @@ AIRPLAY_HIRES_AUDIO_FORMATS: Final[int] = sum(AIRPLAY_HIRES_FORMATS)
 AIRPLAY_HIRES_SAMPLE_RATES: Final[list[tuple[int, int]]] = [
     (sample_rate, 24) for sample_rate in AIRPLAY_HIRES_FORMATS.values()
 ]
+# audioFormat bit of AAC-LC at 44.1 kHz, the rate of AIRPLAY_PCM_FORMAT, and the bit rate
+# (kbit/s) the cliairplay binary encodes it at.
+AIRPLAY_AAC_FORMAT: Final[int] = 1 << 22
+AIRPLAY_AAC_BIT_RATE: Final[int] = 256
 
 BASE_PLAYER_FEATURES: Final[set[PlayerFeature]] = {
     PlayerFeature.PLAY_MEDIA,
@@ -489,6 +509,7 @@ BASE_PLAYER_FEATURES: Final[set[PlayerFeature]] = {
     PlayerFeature.MULTI_DEVICE_DSP,
     PlayerFeature.VOLUME_SET,
     PlayerFeature.VOLUME_MUTE,
+    PlayerFeature.SMOOTH_VOLUME,
 }
 
 

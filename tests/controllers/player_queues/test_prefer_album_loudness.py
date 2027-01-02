@@ -19,6 +19,7 @@ from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant.constants import ATTR_MIXED_IN
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 
@@ -117,7 +118,7 @@ def _controller(
     :param enqueued: The parent media items the user enqueued on it.
     :param library_track: The library track the items' track resolves to while loading.
     """
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(

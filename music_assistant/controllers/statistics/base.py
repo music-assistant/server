@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from music_assistant_models.errors import (
     UserNotFoundError,
 )
 from music_assistant_models.helpers import get_global_cache_value
+from music_assistant_models.media_items import Genre
 
 from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
@@ -29,6 +31,8 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import ItemMapping
 
 MAX_STATISTICS_RESULT_LIMIT = 500
+# End of the rolling periods, which also count plays stamped after now (clock skew)
+OPEN_END_TIMESTAMP = math.inf
 
 
 def validate_statistics_limit(limit: int) -> int:
@@ -36,6 +40,23 @@ def validate_statistics_limit(limit: int) -> int:
     if limit < 1:
         raise InvalidDataError("Statistics limit must be at least 1")
     return min(limit, MAX_STATISTICS_RESULT_LIMIT)
+
+
+def genre_name_key(row: Mapping[str, Any]) -> str:
+    """
+    Return the translation key of a genre's name, the one the library shows the genre with.
+
+    :param row: The item_id, name, translation_key and content_type of the genre.
+    """
+    content_type = row["content_type"]
+    return Genre(
+        item_id=str(row["item_id"]),
+        provider="library",
+        name=row["name"],
+        provider_mappings=set(),
+        translation_key=row["translation_key"],
+        content_type=MediaType(content_type) if content_type else None,
+    ).name_translation_key
 
 
 class _StatisticsBase(CoreController):

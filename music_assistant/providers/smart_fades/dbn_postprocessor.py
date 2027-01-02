@@ -103,10 +103,11 @@ class DBNDownBeatTracker:
         first = 0
         if self.threshold:
             above = np.nonzero(activations.max(axis=1) >= self.threshold)[0]
-            if len(above) > 0:
-                first = int(above[0])
-                last = int(above[-1]) + 1
-                activations = activations[first:last]
+            if len(above) == 0:
+                return np.empty((0, 2), dtype=np.float64), 0
+            first = int(above[0])
+            last = int(above[-1]) + 1
+            activations = activations[first:last]
 
         log_dens = self._compute_log_densities(activations, self.observation_lambda)
         prefix = np.zeros((3, len(log_dens) + 1), dtype=np.float64)

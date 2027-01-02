@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 import random
@@ -11,7 +10,7 @@ import time
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiohttp import ClientError, ClientTimeout
@@ -75,9 +74,11 @@ from .helpers import (
     is_empty_section,
     pick_weighted_choice,
     slugify,
+    station_custom_image,
     track_songinfo,
 )
 from .models import (
+    DJQueueState,
     PlannedSection,
     Slot,
 )
@@ -88,7 +89,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.plugin import AIEngine, TTSEngine
+    from music_assistant.models.plugin import AIEngine, TTSEngine, WebSearchMode
 
 
 # the sticky queue DJ re-plans on every queue change, so an uncached forecast lookup would
@@ -106,6 +107,8 @@ class AIRadioRuntimeMixin:
         mass: MusicAssistant
         config: ProviderConfig
         logger: logging.Logger
+        _stations: dict[str, dict[str, Any]]
+        _dj_queues: dict[str, DJQueueState]
 
         def get_setup_value(self, key: str, default: ConfigValueType = None) -> ConfigValueType:
             """Return a value collected by this provider's setup flow."""
@@ -386,7 +389,7 @@ class AIRadioRuntimeMixin:
     ) -> bool:
         """Evaluate OPTIONAL section guards."""
         min_gap_songs = coerce_int(guards.get("min_gap_songs"), 0)
-        max_per_60min = coerce_int(guards.get("max_per_60min"), 0)
+        min_gap_minutes = coerce_int(guards.get("min_gap_minutes"), 0)
         required_placeholders = guards.get("require_placeholders_present", [])
         events = history.get(section_id, [])
         song_local = slot.next_index if slot.next_index is not None else len(tracks)
@@ -396,9 +399,10 @@ class AIRadioRuntimeMixin:
         if min_gap_songs > 0 and events:
             if song_global - events[-1][0] < min_gap_songs:
                 return False
-        if max_per_60min > 0:
-            in_window = [event for event in events if (minute_global - event[1]) <= 60.0]
-            if len(in_window) >= max_per_60min:
+        # the queue DJ puts airings from outside the queue in front, so the last event is
+        # not always the latest
+        if min_gap_minutes > 0 and events:
+            if minute_global - max(event[1] for event in events) < min_gap_minutes:
                 return False
         if isinstance(required_placeholders, list):
             for token in required_placeholders:
@@ -495,9 +499,13 @@ class AIRadioRuntimeMixin:
                 )
             },
         )
+        # read live, so a picture uploaded mid-show shows on the next clip
+        state = self._dj_queues.get(queue_id)
+        station = self._stations.get(state.station_id) if state is not None else None
         clip.metadata.images = UniqueList(
             [
-                MediaItemImage(
+                station_custom_image(station)
+                or MediaItemImage(
                     type=ImageType.THUMB,
                     path=self._ai_radio_cover_image_path(),
                     provider="builtin",
@@ -931,26 +939,12 @@ class AIRadioRuntimeMixin:
             web_mode,
             len(query),
         )
-        query_timeout = asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS)
-        try:
-            async with query_timeout:
-                response = await engine.provider.ai_query(query, engine_id=engine.id)
-        except Exception as err:
-            # expired() tells our own cap apart from a timeout raised inside the engine
-            if isinstance(err, TimeoutError) and query_timeout.expired():
-                raise MusicAssistantError(
-                    f"AI engine '{engine.uid}' did not respond within {AI_QUERY_TIMEOUT_SECONDS}s"
-                ) from err
-            error_name = err.__class__.__name__
-            error_text = str(err).strip()
-            if error_name == "NotConnected":
-                raise MusicAssistantError(
-                    "AI engine "
-                    f"'{engine.uid}' is not connected. Reconnect the provider "
-                    "(for example Home Assistant) and retry."
-                ) from err
-            details = error_text or error_name
-            raise MusicAssistantError(f"AI engine '{engine.uid}' query failed: {details}") from err
+        response = await self.mass.ai.query_text_engine(
+            query,
+            timeout=AI_QUERY_TIMEOUT_SECONDS,
+            engine=engine,
+            web_search=cast("WebSearchMode", web_mode),
+        )
         if not response or not str(response).strip():
             raise MusicAssistantError(
                 f"AI engine '{engine.uid}' returned an empty response for section text"

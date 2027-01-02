@@ -20,6 +20,7 @@ from typing import Any
 
 import shortuuid
 
+from music_assistant.constants import ATTR_SHOWN_AS, MASS_LOGO_ONLINE
 from music_assistant.helpers.util import format_ip_for_url
 
 LOOP_STATUS_MAP = {
@@ -304,7 +305,7 @@ class MusicAssistantControl:
         }
         image_url: str | None = None
         if current_queue_item and (media_item := current_queue_item.get("media_item")):
-            if proxy_id := current_queue_item.get("image", {}).get("proxy_id"):
+            if proxy_id := (current_queue_item.get("image") or {}).get("proxy_id"):
                 image_url = (
                     # we prefer the streamserver for the imageproxy because it is enabled by default
                     # where the api server is by default protected
@@ -330,6 +331,15 @@ class MusicAssistantControl:
                 "title": current_queue_item["name"],
                 "trackId": current_queue_item["queue_item_id"],
                 "artUrl": image_url,
+            }
+        if current_queue_item and (
+            shown_as := current_queue_item.get("extra_attributes", {}).get(ATTR_SHOWN_AS)
+        ):
+            metadata = properties["metadata"]
+            properties["metadata"] = {
+                **{key: metadata[key] for key in ("trackId", "duration") if key in metadata},
+                "title": shown_as,
+                "artUrl": MASS_LOGO_ONLINE,
             }
 
         return properties

@@ -11,12 +11,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import sys
 
 # if TYPE_CHECKING:
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
+from functools import cache
 from pathlib import Path
 from signal import SIGINT, SIGKILL
 from types import TracebackType
@@ -40,6 +43,9 @@ STREAM_RELEASE_TIMEOUT = 5
 
 _PROC_ROOT = Path("/proc")
 
+# OS nice value of the processes started in the current context, see lowered_process_priority()
+_PROCESS_NICE: ContextVar[int] = ContextVar("PROCESS_NICE", default=0)
+
 
 def get_subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Get environment for subprocess, without LD_PRELOAD or the Supervisor tokens."""
@@ -49,6 +55,23 @@ def get_subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
     if env:
         result.update(env)
     return result
+
+
+@contextmanager
+def lowered_process_priority(nice: int) -> Iterator[None]:
+    """
+    Start every :class:`AsyncProcess` of the block at a lower OS scheduling priority.
+
+    Holds for the calling task and the tasks it creates in the block; processes started
+    anywhere else keep the priority of the server. A no-op where the OS has no such priority.
+
+    :param nice: The OS nice value to add to that of the server.
+    """
+    token = _PROCESS_NICE.set(nice)
+    try:
+        yield
+    finally:
+        _PROCESS_NICE.reset(token)
 
 
 def descriptor_path(fd: int) -> str:
@@ -253,6 +276,7 @@ class AsyncProcess:
     async def start(self) -> None:
         """Perform Async init of process."""
         self.proc = await asyncio.create_subprocess_exec(
+            *_get_nice_args(),
             *self._args,
             stdin=asyncio.subprocess.PIPE if self._stdin is True else self._stdin,
             stdout=asyncio.subprocess.PIPE if self._stdout is True else self._stdout,
@@ -635,10 +659,13 @@ class AsyncProcess:
         )
 
     async def wait(self) -> int:
-        """Wait for the process and return the returncode."""
+        """Wait for the process and its stderr reader to finish and return the returncode."""
         if self._returncode is None:
             assert self.proc is not None
             self._returncode = await self.proc.wait()
+        if self._stderr_reader_task:
+            # asyncio.wait leaves the reader running when this wait is cancelled
+            await asyncio.wait([self._stderr_reader_task], timeout=STREAM_RELEASE_TIMEOUT)
         return self._returncode
 
     async def wait_with_timeout(self, timeout: int) -> int:
@@ -842,3 +869,19 @@ def _close_late_descriptor(task: asyncio.Future[int]) -> None:
     """Close the descriptor of an open whose caller was cancelled."""
     if not task.cancelled() and task.exception() is None:
         os.close(task.result())
+
+
+def _get_nice_args() -> tuple[str, ...]:
+    """Return what to put before a command to start it at the priority of the current context."""
+    nice = _PROCESS_NICE.get()
+    if not nice or (nice_path := _get_nice_path()) is None:
+        return ()
+    # set by the nice command, which becomes the process itself, and not once it runs: on
+    # Linux the threads a process has started by then would keep their priority
+    return (nice_path, "-n", str(nice))
+
+
+@cache
+def _get_nice_path() -> str | None:
+    """Return the path of the nice command, None where there is none."""
+    return shutil.which("nice")

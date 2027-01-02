@@ -55,6 +55,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST,
 )
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.lyrics import TrackLyrics
 from music_assistant.helpers.playlists import move_playlist_block
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.models.music_provider import MusicProvider
@@ -71,6 +72,7 @@ from .parsers import (
     parse_radio,
     parse_structured_lyrics,
     parse_track,
+    parse_word_lyrics,
 )
 
 if TYPE_CHECKING:
@@ -88,6 +90,7 @@ if TYPE_CHECKING:
 
 CONF_BASE_URL = "baseURL"
 CONF_API_KEY = "api_key"
+CONF_MUSIC_FOLDER_ID = "music_folder_id"
 CONF_ENABLE_PODCASTS = "enable_podcasts"
 CONF_ENABLE_RADIO_STATIONS = "enable_radio_stations"
 CONF_ENABLE_LEGACY_AUTH = "enable_legacy_auth"
@@ -117,9 +120,11 @@ class OpenSonicProvider(MusicProvider):
     _reco_limit: int = 10
     _pagination_size: int = 200
     _id_lyrics: bool = False
+    _id_lyrics_enhanced: bool = False
     _direct_podcast_episode: bool = False
     _sonic_similarity: bool = False
     _raw_file: bool = True
+    _music_folder_id: int | None = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to setup this provider."""
@@ -226,13 +231,7 @@ class OpenSonicProvider(MusicProvider):
 
         try:
             extensions: list[OpenSubsonicExtension] = await self.conn.get_open_subsonic_extensions()
-            for entry in extensions:
-                if entry.name == OpenSubsonicExtensions.SONG_LYRICS:
-                    self._id_lyrics = True
-                elif entry.name == OpenSubsonicExtensions.GET_PODCAST_EPISODE:
-                    self._direct_podcast_episode = True
-                elif entry.name == OpenSubsonicExtensions.SONIC_SIMILARITY:
-                    self._sonic_similarity = True
+            self._apply_extensions(extensions)
         except OSError:
             self.logger.info("Failed to query server for OpenSubsonic extensions")
 
@@ -261,6 +260,11 @@ class OpenSonicProvider(MusicProvider):
         self._pagination_size = int(str(self.config.get_value(CONF_PAGE_SIZE)))
         self._pagination_size = min(self._pagination_size, 500)
         self._raw_file = bool(self.config.get_value(CONF_RAW_FILE))
+        self._music_folder_id = (
+            int(str(folder_id))
+            if (folder_id := self.get_setup_value(CONF_MUSIC_FOLDER_ID)) is not None
+            else None
+        )
 
     async def unload(self, is_removed: bool = False) -> None:
         """Unload the provider."""
@@ -281,6 +285,11 @@ class OpenSonicProvider(MusicProvider):
         Setting this to False will query all instances of this provider for search and lookups.
         """
         return False
+
+    @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return True
 
     async def get_recommendations(self) -> list[RecommendationFolder]:
         """
@@ -344,11 +353,11 @@ class OpenSonicProvider(MusicProvider):
         if item_id == "subsonic_newest_podcasts" and self._enable_podcasts:
             folder = await self._podcast_recommendations()
         elif item_id == "subsonic_starred_albums" and self._show_faves:
-            folder = await self._favorites_recommendation()
+            folder = await self._favorites_recommendation(self._music_folder_id)
         elif item_id == "subsonic_new_albums" and self._show_new:
-            folder = await self._new_recommendations()
+            folder = await self._new_recommendations(self._music_folder_id)
         elif item_id == "subsonic_most_played" and self._show_played:
-            folder = await self._played_recommendations()
+            folder = await self._played_recommendations(self._music_folder_id)
         if folder is None:
             return UniqueList()
         return folder.items
@@ -381,47 +390,11 @@ class OpenSonicProvider(MusicProvider):
         # a cover art id is opaque and only ever sent to the server, which decides if it exists
         return bool(path)
 
-    @use_cache(3600 * 3)  # cache for 3 hours
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 20
     ) -> SearchResults:
         """Search the sonic library."""
-        artists = limit if MediaType.ARTIST in media_types else 0
-        albums = limit if MediaType.ALBUM in media_types else 0
-        songs = limit if MediaType.TRACK in media_types else 0
-        if not (artists or albums or songs):
-            return SearchResults()
-        answer = await self.conn.search3(
-            query=search_query,
-            artist_count=artists,
-            artist_offset=0,
-            album_count=albums,
-            album_offset=0,
-            song_count=songs,
-            song_offset=0,
-        )
-
-        if answer.artist:
-            ar = [
-                parse_artist(self.instance_id, entry, logger=self.logger) for entry in answer.artist
-            ]
-        else:
-            ar = []
-
-        if answer.album:
-            al = [parse_album(self.logger, self.instance_id, entry) for entry in answer.album]
-        else:
-            al = []
-
-        if answer.song:
-            tr = []
-            for entry in answer.song:
-                self._set_loudness(entry)
-                tr.append(parse_track(self.logger, self.instance_id, entry))
-        else:
-            tr = []
-
-        return SearchResults(artists=ar, albums=al, tracks=tr)
+        return await self._search(search_query, media_types, limit, self._music_folder_id)
 
     async def set_favorite(
         self, prov_item_id: str, media_type: MediaType, favorite: bool | None
@@ -453,7 +426,11 @@ class OpenSonicProvider(MusicProvider):
 
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Provide a generator for reading all artists."""
-        artists = await self.conn.get_artists()
+        artists = await self.conn.get_artists(
+            music_folder_id=(
+                str(self._music_folder_id) if self._music_folder_id is not None else None
+            )
+        )
 
         if not artists.index:
             return
@@ -478,6 +455,7 @@ class OpenSonicProvider(MusicProvider):
             ltype="alphabeticalByArtist",
             size=size,
             offset=offset,
+            music_folder_id=self._music_folder_id,
         )
         while albums:
             for album in albums:
@@ -487,6 +465,7 @@ class OpenSonicProvider(MusicProvider):
                 ltype="alphabeticalByArtist",
                 size=size,
                 offset=offset,
+                music_folder_id=self._music_folder_id,
             )
 
     async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
@@ -527,6 +506,7 @@ class OpenSonicProvider(MusicProvider):
                 album_count=0,
                 song_offset=offset,
                 song_count=count,
+                music_folder_id=self._music_folder_id,
             )
         except ParameterError:
             # Older Navidrome does not accept an empty string and requires the empty quotes
@@ -537,6 +517,7 @@ class OpenSonicProvider(MusicProvider):
                 album_count=0,
                 song_offset=offset,
                 song_count=count,
+                music_folder_id=self._music_folder_id,
             )
         while results.song:
             album: Album | None = None
@@ -553,6 +534,7 @@ class OpenSonicProvider(MusicProvider):
                 album_count=0,
                 song_offset=offset,
                 song_count=count,
+                music_folder_id=self._music_folder_id,
             )
 
     @use_cache(3600 * 3)  # cache for 3 hours
@@ -636,7 +618,7 @@ class OpenSonicProvider(MusicProvider):
         else:
             album = await self.get_album(prov_album_id=aid)
         self._set_loudness(sonic_song)
-        lyrics: tuple[str, bool] | None = await self.get_track_lyrics(sonic_song)
+        lyrics = await self.get_track_lyrics(sonic_song)
         return parse_track(self.logger, self.instance_id, sonic_song, album=album, lyrics=lyrics)
 
     @use_cache(3600 * 3)  # cache for 3 hours
@@ -1020,12 +1002,12 @@ class OpenSonicProvider(MusicProvider):
         # If we get here, there is no bookmark
         return (False, 0, None)
 
-    async def get_track_lyrics(self, track: SonicItem) -> tuple[str, bool] | None:
+    async def get_track_lyrics(self, track: SonicItem) -> TrackLyrics | None:
         """
         Get lyrics for a track.
 
-        Fetches lyrics from Subsonic server. Returns the lyrics text in LRC format
-        if the Lyrics are synced (have time stamp info) or raw text if not
+        Returns plain lyrics, line-synced LRC lyrics and word-level lyrics when
+        the server provides them.
         """
         # Server doesn't support to newer lyrics retrieval, fall back to the old one
         if not self._id_lyrics:
@@ -1034,16 +1016,23 @@ class OpenSonicProvider(MusicProvider):
             except DataNotFoundError:
                 self.logger.debug("Lyrics not found for '%s' by '%s'", track.title, track.artist)
                 return None
-            return (ly.value, False)
+            return TrackLyrics(plain=ly.value)
 
         try:
-            lyrics: list[StructuredLyrics] = await self.conn.get_lyrics_by_song_id(track.id)
+            lyrics: list[StructuredLyrics] = await self.conn.get_lyrics_by_song_id(
+                track.id, enhanced=self._id_lyrics_enhanced
+            )
         except DataNotFoundError:
             self.logger.debug("Lyrics not found for '%s'", track.id)
             return None
         if not lyrics:
             return None
-        return parse_structured_lyrics(lyrics[0])
+        main = next((entry for entry in lyrics if (entry.kind or "main") == "main"), lyrics[0])
+        text, synced = parse_structured_lyrics(main)
+        word_lyrics = [document for entry in lyrics if (document := parse_word_lyrics(entry))]
+        if synced:
+            return TrackLyrics(lrc=text, word=word_lyrics or None)
+        return TrackLyrics(plain=text, word=word_lyrics or None)
 
     async def _get_podcast_episode(self, eid: str) -> SonicEpisode:
         chan_id, ep_id = eid.split(EP_CHAN_SEP)
@@ -1121,14 +1110,16 @@ class OpenSonicProvider(MusicProvider):
         return podcasts
 
     @use_cache(3600 * 3, cache_checksum="v2", base_class=RecommendationFolder)
-    async def _favorites_recommendation(self) -> RecommendationFolder:
+    async def _favorites_recommendation(self, music_folder_id: int | None) -> RecommendationFolder:
         faves: RecommendationFolder = RecommendationFolder(
             item_id="subsonic_starred_albums",
             provider=self.instance_id,
             name="Starred Items",
             translation_key="starred_items",
         )
-        starred = await self.conn.get_starred2()
+        starred = await self.conn.get_starred2(
+            music_folder_id=(str(music_folder_id) if music_folder_id is not None else None)
+        )
         if starred.album:
             for sonic_album in starred.album[: self._reco_limit]:
                 faves.items.append(parse_album(self.logger, self.instance_id, sonic_album))
@@ -1138,37 +1129,97 @@ class OpenSonicProvider(MusicProvider):
         if starred.song:
             for sonic_song in starred.song[: self._reco_limit]:
                 self._set_loudness(sonic_song)
-                lyrics: tuple[str, bool] | None = await self.get_track_lyrics(sonic_song)
+                lyrics = await self.get_track_lyrics(sonic_song)
                 faves.items.append(
                     parse_track(self.logger, self.instance_id, sonic_song, lyrics=lyrics)
                 )
         return faves
 
     @use_cache(3600 * 3, cache_checksum="v2", base_class=RecommendationFolder)
-    async def _new_recommendations(self) -> RecommendationFolder:
+    async def _new_recommendations(self, music_folder_id: int | None) -> RecommendationFolder:
         new_stuff: RecommendationFolder = RecommendationFolder(
             item_id="subsonic_new_albums",
             provider=self.instance_id,
             name="New Albums",
             translation_key="recently_added_albums",
         )
-        new_albums = await self.conn.get_album_list2(ltype="newest", size=self._reco_limit)
+        new_albums = await self.conn.get_album_list2(
+            ltype="newest", size=self._reco_limit, music_folder_id=music_folder_id
+        )
         for sonic_album in new_albums:
             new_stuff.items.append(parse_album(self.logger, self.instance_id, sonic_album))
         return new_stuff
 
     @use_cache(3600 * 3, cache_checksum="v2", base_class=RecommendationFolder)
-    async def _played_recommendations(self) -> RecommendationFolder:
+    async def _played_recommendations(self, music_folder_id: int | None) -> RecommendationFolder:
         recent: RecommendationFolder = RecommendationFolder(
             item_id="subsonic_most_played",
             provider=self.instance_id,
             name="Most Played Albums",
             translation_key="most_played_albums",
         )
-        albums = await self.conn.get_album_list2(ltype="frequent", size=self._reco_limit)
+        albums = await self.conn.get_album_list2(
+            ltype="frequent", size=self._reco_limit, music_folder_id=music_folder_id
+        )
         for sonic_album in albums:
             recent.items.append(parse_album(self.logger, self.instance_id, sonic_album))
         return recent
+
+    @use_cache(3600 * 3)
+    async def _search(
+        self,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int,
+        music_folder_id: int | None,
+    ) -> SearchResults:
+        artists = limit if MediaType.ARTIST in media_types else 0
+        albums = limit if MediaType.ALBUM in media_types else 0
+        songs = limit if MediaType.TRACK in media_types else 0
+        if not (artists or albums or songs):
+            return SearchResults()
+        answer = await self.conn.search3(
+            query=search_query,
+            artist_count=artists,
+            artist_offset=0,
+            album_count=albums,
+            album_offset=0,
+            song_count=songs,
+            song_offset=0,
+            music_folder_id=music_folder_id,
+        )
+
+        if answer.artist:
+            ar = [
+                parse_artist(self.instance_id, entry, logger=self.logger) for entry in answer.artist
+            ]
+        else:
+            ar = []
+
+        if answer.album:
+            al = [parse_album(self.logger, self.instance_id, entry) for entry in answer.album]
+        else:
+            al = []
+
+        if answer.song:
+            tr = []
+            for entry in answer.song:
+                self._set_loudness(entry)
+                tr.append(parse_track(self.logger, self.instance_id, entry))
+        else:
+            tr = []
+
+        return SearchResults(artists=ar, albums=al, tracks=tr)
+
+    def _apply_extensions(self, extensions: list[OpenSubsonicExtension]) -> None:
+        """Record the server capabilities advertised in its OpenSubsonic extensions."""
+        for entry in extensions:
+            if entry.name == OpenSubsonicExtensions.SONG_LYRICS:
+                self._id_lyrics, self._id_lyrics_enhanced = True, 2 in entry.versions
+            elif entry.name == OpenSubsonicExtensions.GET_PODCAST_EPISODE:
+                self._direct_podcast_episode = True
+            elif entry.name == OpenSubsonicExtensions.SONIC_SIMILARITY:
+                self._sonic_similarity = True
 
     async def _verify_connection(self) -> None:
         """Ping the server, raising LoginFailed with a translated reason when that fails."""
@@ -1211,6 +1262,6 @@ class OpenSonicProvider(MusicProvider):
         tracks = []
         for entry in songs:
             self._set_loudness(entry)
-            lyrics: tuple[str, bool] | None = await self.get_track_lyrics(entry)
+            lyrics = await self.get_track_lyrics(entry)
             tracks.append(parse_track(self.logger, self.instance_id, entry, lyrics=lyrics))
         return tracks

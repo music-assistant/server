@@ -617,7 +617,7 @@ class SmartPlaylistEvaluator(SourceEvaluator):
                 self.logger.warning("Could not resolve seed %s: %s", uri, exc)
                 continue
             try:
-                seeds.append(await ctrl.get(item_id, provider))
+                seeds.append(await ctrl.get(item_id, provider, allow_update_metadata=False))
             except (MusicAssistantError, OSError, ClientError) as exc:
                 self.logger.warning("Could not resolve seed %s: %s", uri, exc)
         if not seeds:

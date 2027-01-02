@@ -22,6 +22,7 @@ from music_assistant.controllers.player_queues.controller import PlayerQueuesCon
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 
@@ -74,7 +75,7 @@ def _controller(
     items: list[QueueItem], repeat_mode: RepeatMode = RepeatMode.OFF
 ) -> tuple[PlayerQueuesController, AsyncMock]:
     """Build a bare controller holding the given items, returning its stream details mock."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(
@@ -214,6 +215,7 @@ async def test_flow_repeat_preserves_previous_playback_offset(repeat_mode: Repea
     player.corrected_elapsed_time = 10
     player.playback_state = PlaybackState.PLAYING
     get_stream_details.return_value.seek_position = 0
+    controller.mass.streams.start_after_fade = MagicMock(return_value=None)  # type: ignore[method-assign]
 
     await controller.load_next_queue_item(QUEUE_ID, item.queue_item_id)
     queue_data.flow_mode_stream_log.append(PlayLogEntry(item.queue_item_id))

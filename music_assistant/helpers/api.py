@@ -12,7 +12,7 @@ from dataclasses import MISSING, dataclass
 from datetime import datetime
 from enum import Enum
 from functools import cache
-from types import NoneType, UnionType
+from types import FunctionType, MethodType, NoneType, UnionType
 from typing import TYPE_CHECKING, Any, Final, TypeVar, Union, get_args, get_origin, get_type_hints
 
 from mashumaro.exceptions import MissingField
@@ -36,6 +36,8 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 _TYPE_ALIAS_CACHE: dict[str, Any] = {}
 _MODEL_TYPE_CACHE: dict[str, Any] = {}
 _MAX_TYPE_HINT_RESOLVE_ATTEMPTS = 32
+# Attribute of a method's function that holds its resolved type hints
+_RESOLVED_TYPE_HINTS_ATTRIBUTE: Final = "_api_command_type_hints"
 
 # the arguments, by name, that hold the id of a player (or of several) in the commands
 # that have them; a client names a queue by the id of its player
@@ -63,6 +65,7 @@ QUEUE_ID_ARGUMENTS: Final[frozenset[str]] = frozenset(
 )
 
 _REDACTED = "<redacted>"
+_EMBEDDED_IMAGE_PREFIX = "data:image/"
 _SECRET_KEY_SUFFIXES = (
     "password",
     "passwd",
@@ -82,15 +85,16 @@ _SECRET_KEY_SUFFIXES = (
     "private_key",
 )
 # a config values map (its secure entries can have any key), a guest join code or sign-in
-# code, and a PKCE code verifier
-_SECRET_KEYS = ("values", "code", "code_verifier")
+# code, a PKCE code verifier, and the code a device signs in with
+_SECRET_KEYS = ("values", "code", "code_verifier", "device_code")
 _RE_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*")
 # without \u escapes, every redaction needs one of these in the (lowercased) message text:
-# the end of a secret key, a whole secret key or a JWT
+# the end of a secret key, a whole secret key, a JWT or an embedded image
 _SECRET_HINTS = (
     *(f'{suffix}"' for suffix in _SECRET_KEY_SUFFIXES),
     *(f'"{key}"' for key in _SECRET_KEYS),
     "eyj",
+    _EMBEDDED_IMAGE_PREFIX,
 )
 
 
@@ -393,7 +397,10 @@ def parse_value(
     origin = get_origin(value_type)
     if origin is tuple and (subtypes := get_args(value_type)) and subtypes[-1] is not Ellipsis:
         return _parse_fixed_length_tuple(name, value, value_type, subtypes, allow_value_convert)
-    if origin in (tuple, list, set, frozenset, Sequence, Iterable):
+    # a list subclass such as UniqueList is rebuilt as its own type
+    if origin in (tuple, list, set, frozenset, Sequence, Iterable) or (
+        isinstance(origin, type) and issubclass(origin, list)
+    ):
         return _parse_sequence(name, value, value_type, origin, allow_value_convert)
     if origin is dict:
         return _parse_dict(name, value, value_type, allow_value_convert)
@@ -411,7 +418,8 @@ def parse_value(
         raise KeyError(msg)
 
     try:
-        if issubclass(value_type, Enum):
+        # an enum that falls back to a member for an unknown value would take a list or a dict
+        if issubclass(value_type, Enum) and not isinstance(value, list | dict):
             return value_type(value)
         if issubclass(value_type, datetime):
             assert isinstance(value, str)  # for type checking
@@ -438,7 +446,8 @@ def redact_secrets(data: Any) -> Any:
     Return a copy of API message data with its secrets replaced by a placeholder, for logging.
 
     Hides every string under a secret-looking key (passwords, tokens, keys, join codes) or a
-    config ``values`` map, and every JWT. The keys and all other values stay readable.
+    config ``values`` map, every JWT and every embedded image. The keys and all other values
+    stay readable.
 
     :param data: Decoded API message data (dicts, lists and scalars).
     """
@@ -573,11 +582,19 @@ def _get_type_hints_for_api_command(func: Callable[..., Any]) -> dict[str, Any]:
     Without this fallback, get_type_hints() raises NameError when evaluating
     forward refs like "BackgroundTask" at runtime during API registration.
     """
+    # All instances share the function of a method, so its hints are resolved once and kept there.
+    # Each caller gets a copy, because it fills in types that differ per instance.
+    function_attributes: dict[str, Any] | None = None
+    if isinstance(func, MethodType) and isinstance(func.__func__, FunctionType):
+        function_attributes = vars(func.__func__)
+        resolved_hints = function_attributes.get(_RESOLVED_TYPE_HINTS_ATTRIBUTE)
+        if resolved_hints is not None:
+            return dict(resolved_hints)
     globalns = dict(getattr(func, "__globals__", {}))
     localns: dict[str, Any] = {}
     for _attempt in range(_MAX_TYPE_HINT_RESOLVE_ATTEMPTS):
         try:
-            return get_type_hints(func, globalns=globalns, localns=localns)
+            type_hints = get_type_hints(func, globalns=globalns, localns=localns)
         except NameError as err:
             missing_name = _extract_name_error_symbol(err)
             if not missing_name:
@@ -587,6 +604,9 @@ def _get_type_hints_for_api_command(func: Callable[..., Any]) -> dict[str, Any]:
                 raise
             globalns[missing_name] = resolved
             continue
+        if function_attributes is not None:
+            function_attributes[_RESOLVED_TYPE_HINTS_ATTRIBUTE] = type_hints
+        return dict(type_hints)
     msg = f"Exceeded type hint resolution attempts for API command {func.__qualname__}"
     raise RuntimeError(msg)
 
@@ -871,7 +891,7 @@ def _redact_secrets(data: Any, secret: bool) -> Any:
     :param secret: Whether every string in the data is a secret.
     """
     if isinstance(data, str):
-        if secret and data:
+        if (secret and data) or data.startswith(_EMBEDDED_IMAGE_PREFIX):
             return _REDACTED
         return _RE_JWT.sub(_REDACTED, data) if "eyJ" in data else data
     if isinstance(data, list):

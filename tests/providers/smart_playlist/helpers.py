@@ -15,6 +15,7 @@ from music_assistant.providers.smart_playlist import (
     CONF_AI_ENGINE,
     SmartPlaylistProvider,
 )
+from tests.common import use_ai_controller
 
 if TYPE_CHECKING:
     import pytest
@@ -100,10 +101,12 @@ def _make_ai_plugin(
     mass = MagicMock()
     mass.storage_path = str(tmp_path)
     mass.cache.clear = AsyncMock()
+    mass.cache.delete = AsyncMock()
     mass.metadata.locale = "en_US"
     mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=None)
     providers = [ai_provider] if ai_provider is not None else []
     mass.get_providers_supporting_feature = MagicMock(return_value=providers)
+    use_ai_controller(mass)
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
     config = MagicMock()

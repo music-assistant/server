@@ -9,7 +9,7 @@ import pathlib
 import weakref
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from functools import partial
-from types import CoroutineType, MethodType
+from types import CoroutineType, MappingProxyType, MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,6 +34,7 @@ from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
+from music_assistant.controllers.ai import AIController
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
@@ -75,6 +76,25 @@ OFFERED_FORMAT_CODECS: tuple[ContentType | None, ...] = (
     ContentType.OPUS,
     ContentType.PCM,
     ContentType.PCM_S16LE,
+)
+
+# the links between players and their queue ids a queue controller keeps
+_QUEUE_ID_LINKS = (
+    "_queue_id_by_player",
+    "_player_by_queue_id",
+    "_retired_queue_id_by_player",
+    "_retired_player_by_queue_id",
+)
+# the methods of the queue controller that read or make those links
+_QUEUE_ID_METHODS = (
+    "queue_id_for",
+    "player_id_for",
+    "ensure_queue_id",
+    "_new_queue_id",
+    "_is_free_queue_id",
+    "_stored_player_configs",
+    "_store_queue_id_link",
+    "_bind_queue_id",
 )
 
 # every value of a published state: its fields and its calculated properties
@@ -322,6 +342,33 @@ def bare_player_controller() -> PlayerController:
     return players
 
 
+def bare_queue_controller() -> PlayerQueuesController:
+    """
+    Return a queue controller built without its initializer.
+
+    Only its id binding is set up, and no queue changes hands (see `changing_hands`).
+    """
+    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    use_queue_id_binding(queues)
+    queues._queues_changing_hands = set()
+    return queues
+
+
+class UnlinkedQueueIds:
+    """
+    The lookups between queue and player ids, for a class that stands in for the queue controller.
+
+    No queue has an id of its own there: the queue of each player has the player's id.
+    """
+
+    _queue_id_by_player: Mapping[str, str] = MappingProxyType({})
+    _player_by_queue_id: Mapping[str, str] = MappingProxyType({})
+    _retired_queue_id_by_player: Mapping[str, str] = MappingProxyType({})
+    _retired_player_by_queue_id: Mapping[str, str] = MappingProxyType({})
+    queue_id_for = PlayerQueuesController.queue_id_for
+    player_id_for = PlayerQueuesController.player_id_for
+
+
 def mock_player_mass() -> MagicMock:
     """
     Return a mocked MusicAssistant for tests of players and protocols without a server.
@@ -366,6 +413,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players._players = {}
     players._protocols = {}
     players._legacy_ids = {}
+    players._playback_quirks_overrides = {}
     for lookup in (
         "get_player",
         "resolve_player_id",
@@ -379,6 +427,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "get_audio_source_shown_owner",
         "get_audio_source_name",
         "may_use_audio_source",
+        "get_playback_quirks_override",
     ):
         setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
     players.audio_sources.get = MagicMock(return_value=None)
@@ -397,10 +446,49 @@ def use_queue_id_binding(queues: Any) -> None:
     """
     Give a stand-in for the queue controller the real binding between queue and player ids.
 
-    :param queues: The stand-in (a mock, a namespace or an instance of a fake class).
+    It starts without links: an id passes the binding unchanged until its player gets a queue
+    id of its own, through ``ensure_queue_id`` (as a player that registers) or bind_queue_id.
+
+    :param queues: The stand-in (a mock, a namespace or an instance of a fake class), or a
+        queue controller built without its initializer.
     """
-    queues.queue_id_for = MethodType(PlayerQueuesController.queue_id_for, queues)
-    queues.player_id_for = MethodType(PlayerQueuesController.player_id_for, queues)
+    for links in _QUEUE_ID_LINKS:
+        setattr(queues, links, {})
+    queues._unsaved_queue_ids = set()
+    queues._adoption_locks = {}
+    if not issubclass(type(queues), PlayerQueuesController):
+        for method in _QUEUE_ID_METHODS:
+            setattr(queues, method, MethodType(getattr(PlayerQueuesController, method), queues))
+
+
+def bind_queue_id(queues: Any, player_id: str) -> str:
+    """
+    Return the queue id of a player, given before a test builds its queue or items by hand.
+
+    The player gets a queue id of its own, as at its registration; the test fails when it
+    does not.
+
+    :param queues: The queue controller, or a stand-in with use_queue_id_binding.
+    :param player_id: The id of the player.
+    """
+    queue_id: str = queues.ensure_queue_id(player_id)
+    assert queue_id != player_id, f"the queue of {player_id} has no id of its own"
+    return queue_id
+
+
+def bind_queue_id_for_registration(queues: Any, player_id: str) -> str:
+    """
+    Return the queue id of a player whose queue a test registers without a players controller.
+
+    The player gets its queue id as the players controller gives it before the queue registers.
+    Nothing is stored under the player id, so the queue restores what is saved under its id.
+
+    :param queues: A stand-in for the queue controller, or one built without its initializer,
+        with use_queue_id_binding.
+    :param player_id: The id of the player.
+    """
+    queues._adopt_stored_queue = AsyncMock(side_effect=lambda _player_id, queue_id: queue_id)
+    return bind_queue_id(queues, player_id)
 
 
 def use_api_command_registry(mass: MagicMock, *command_owners: object) -> None:
@@ -595,6 +683,21 @@ def hold_loop_clock(monkeypatch: pytest.MonkeyPatch, until: Callable[[], bool]) 
     monkeypatch.setattr(loop, "time", _time)
 
 
+def use_ai_controller(mass: Any) -> AIController:
+    """
+    Give a mocked server a real AI controller, so text engine calls reach the engine of the test.
+
+    :param mass: The mocked server.
+    """
+    # the controller reads its log level from the config when it is created
+    config = MagicMock()
+    config.get_raw_core_config_value.return_value = "GLOBAL"
+    controller = AIController(MagicMock(config=config))
+    controller.mass = mass
+    mass.ai = controller
+    return controller
+
+
 @contextlib.contextmanager
 def as_user(
     player_filter: list[str],
@@ -617,6 +720,13 @@ def as_user(
     finally:
         sendspin_player_id.reset(client_token)
         current_user.reset(token)
+
+
+def pass_live_dsp_through(audio: MagicMock) -> None:
+    """Let a mocked streams audio controller hand a stream on without a live DSP stage."""
+    audio.get_live_dsp_stream = MagicMock(
+        side_effect=lambda stream, plan, *_args, **_kwargs: (stream, plan.filter_params)
+    )
 
 
 def set_music_source_access(
@@ -1018,6 +1128,7 @@ def make_state_inputs(**values: Any) -> StateInputs:
         "protocols": [],
         "active_output_protocol": None,
         "active_mass_source": None,
+        "own_queue_id": player_id,
         "fake_paused": False,
         "fake_pause_ending": False,
         "sleep_timer_expires_at": None,

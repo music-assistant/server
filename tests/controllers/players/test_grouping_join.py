@@ -24,6 +24,7 @@ from music_assistant.controllers.players.grouping_plan import (
     GroupChange,
     GroupingSnapshot,
 )
+from music_assistant.controllers.players.power import PowerMixin
 from tests.controllers.players.test_grouping_plan import (
     PLAYING,
     PLAYS,
@@ -36,6 +37,7 @@ from tests.controllers.players.test_grouping_plan import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
 PAUSED = PlaybackState.PAUSED
 
@@ -101,6 +103,7 @@ class _Devices:
         self.protocol_objects: dict[str, _Protocol] = {}
         self.player_objects: dict[str, _Player] = {}
         self.read_error: Exception | None = None
+        self.resumes_continuing: list[bool] = []
 
     def get_protocol(self, protocol_id: str) -> _Protocol | None:
         """Return the protocol object of an id in the world."""
@@ -148,7 +151,12 @@ class _Devices:
         await self.call("set_output", player.player_id, output_id)
         self.set_output(player.player_id, output_id)
 
+    def without_member_power_on(self) -> AbstractContextManager[None]:
+        """Run the code inside as playback the server continues, as the controller does."""
+        return PowerMixin.without_member_power_on(self)  # type: ignore[arg-type]
+
     async def cmd_resume(self, player_id: str) -> None:
+        self.resumes_continuing.append(PowerMixin.continues_playback(self))  # type: ignore[arg-type]
         await self.call("resume", player_id)
 
     async def _handle_set_members(self, player: _Player, **lists: Any) -> None:
@@ -280,7 +288,7 @@ async def test_the_outputs_of_the_leaving_members_are_read_after_the_join_call()
 
 
 async def test_an_idle_switch_moves_the_leaders_output_and_hands_nothing_over() -> None:
-    """Idle, the old protocol is neither stopped nor left, and nothing resumes."""
+    """Idle, the old protocol lets its member go; it is not stopped, and nothing resumes."""
     world = _World()
     _switching(world, PlaybackState.IDLE)
     devices = _Devices(world)
@@ -289,6 +297,32 @@ async def test_an_idle_switch_moves_the_leaders_output_and_hands_nothing_over() 
         ("set_output", "y", "sendspin_y"),
         _joins("sendspin_l", "sendspin_y"),
         ("set_output", "l", "sendspin_l"),
+        _leaves("airplay_l", "airplay_x"),
+    ]
+
+
+async def test_an_idle_switch_moves_the_old_members_along_and_releases_them() -> None:
+    """
+    The members of the old protocol join the new one in the join call, then the old one lets go.
+
+    x follows onto Sendspin and keeps the output it was pointed at; z, which only has AirPlay,
+    drops its output.
+    """
+    world = _switch_with_x_on_sendspin(PlaybackState.IDLE)
+    world.protocols["airplay_l"] = replace(
+        world.protocols["airplay_l"], group_members=("airplay_l", "airplay_x", "airplay_z")
+    )
+    world.protocol("airplay_z", "z", "airplay")
+    world.player("z", "airplay_z", synced_to="l", active_output="airplay_z")
+    devices = _Devices(world)
+    await _join(devices, "l", ("y",))
+    assert _device_calls(devices) == [
+        ("set_output", "y", "sendspin_y"),
+        ("set_output", "x", "sendspin_x"),
+        _joins("sendspin_l", "sendspin_y", "sendspin_x"),
+        ("set_output", "l", "sendspin_l"),
+        _leaves("airplay_l", "airplay_x", "airplay_z"),
+        ("clear_output", "z"),
     ]
 
 
@@ -316,6 +350,8 @@ async def test_a_playing_switch_stops_the_old_protocol_resumes_and_regroups() ->
         ("resume", "l"),
         ("member_change", "l", {"player_ids_to_add": ["x"]}),
     ]
+    # the resume is playback the server continues, so it takes no other player's stream
+    assert devices.resumes_continuing == [True]
     devices.logger.log.assert_any_call(
         20,
         "Handing the output of %s over to the %s protocol%s",
@@ -559,10 +595,20 @@ async def test_the_old_protocol_is_read_after_the_stranded_members_were_released
 # -- the native call, the takeover and the end of a join --
 
 
+def _without_airplay(world: _World, player_id: str) -> None:
+    """Make the AirPlay output of a player unavailable, so it can only join natively."""
+    player = world.players[player_id]
+    world.players[player_id] = replace(
+        player,
+        outputs=tuple(replace(o, available=o.domain != "airplay") for o in player.outputs),
+    )
+
+
 async def test_the_native_call_follows_the_protocol_leg_and_is_decided_after_it() -> None:
     """Native members join after the protocol's members, if the own protocol still groups."""
     world = _World()
     _mixed(world)
+    _without_airplay(world, "b")
     devices = _Devices(world)
     await _join(devices, "s", ("b", "w"))
     assert _device_calls(devices) == [
@@ -573,6 +619,7 @@ async def test_the_native_call_follows_the_protocol_leg_and_is_decided_after_it(
     ]
     devices = _Devices(world := _World())
     _mixed(world)
+    _without_airplay(world, "b")
 
     def _no_grouping() -> None:
         world.protocols["sonos_s"] = replace(world.protocols["sonos_s"], features=PLAYS)
@@ -716,6 +763,7 @@ async def test_the_join_is_decided_again_after_the_takeover_hook() -> None:
         ("set_output", "y", "sendspin_y"),
         _joins("sendspin_l", "sendspin_y"),
         ("set_output", "l", "sendspin_l"),
+        _leaves("airplay_l", "airplay_x"),
     ]
 
 

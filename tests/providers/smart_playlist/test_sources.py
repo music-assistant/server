@@ -15,6 +15,7 @@ from music_assistant_models.enums import (
     AlbumType,
     MediaType,
     ProviderSharing,
+    ProviderType,
 )
 from music_assistant_models.errors import (
     InsufficientPermissions,
@@ -1238,6 +1239,12 @@ async def test_rules_check_playlist_visibility_and_management(
         "music_assistant.controllers.music.media.playlists.get_current_user", lambda: user
     )
     controller = PlaylistController(plugin.mass)
+    provider = MagicMock(instance_id=plugin.instance_id, available=True, type=ProviderType.PLUGIN)
+    mass.get_provider = MagicMock(
+        side_effect=lambda instance_id, **_kwargs: (
+            provider if instance_id == plugin.instance_id else None
+        )
+    )
     mass.music.playlists.visible_to_caller.side_effect = controller.visible_to_caller
     mass.music.playlists.check_edit_allowed.side_effect = controller.check_edit_allowed
 

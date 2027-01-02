@@ -14,6 +14,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.controllers.player_queues.helpers import CompareState
@@ -28,7 +29,7 @@ def _controller() -> PlayerQueuesController:
         QueueItem(queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=240)
         for item_id in ("a", "b", "c")
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.streams.is_smart_fades_active.return_value = False
@@ -221,6 +222,8 @@ def test_next_track_position_keeps_the_outgoing_tracks_progress() -> None:
     """A normal player already at 0 s in the next track must not rewrite this track's progress."""
     ctrl, queue = _normal_player_queue()
     ctrl.on_player_elapsed_time_corrected(_player(PlaybackState.PLAYING, 0, playing_item="c"))
+    # this track is still the current one, so it does not show the time of the next one
+    assert queue.elapsed_time == 200
     prev_state = ctrl._queue_data[QUEUE_ID].prev_state
     assert prev_state is not None
     assert prev_state["last_playing_elapsed_time"] == 200

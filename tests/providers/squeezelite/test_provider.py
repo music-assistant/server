@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from functools import partial
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -13,11 +14,19 @@ from aiosendspin.clock import ManualClock
 from aioslimproto.cli import SlimCLICommand, SlimProtoCLI, parse_args
 from aioslimproto.client import SlimClient
 from aioslimproto.models import EventType as SlimEventType
+from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
-from music_assistant_models.enums import EventType, ProtocolRole, ProviderFeature
+from music_assistant_models.enums import (
+    EventType,
+    MediaType,
+    PlaybackState,
+    ProtocolRole,
+    ProviderFeature,
+)
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.event import MassEvent
+from music_assistant_models.player import PlayerMedia
 
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.player_provider import PlayerProvider
@@ -148,6 +157,65 @@ def test_the_players_own_position_is_used_without_a_matching_queue_track(
     assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") is None
 
 
+def _live_source_provider(
+    *,
+    playback_state: PlaybackState = PlaybackState.PLAYING,
+    elapsed_time: float | None = 42.0,
+    held_item: str = "spotify_connect://audio_source/main",
+) -> MagicMock:
+    """
+    Return a provider whose player plays a live source that reported its position 10 s ago.
+
+    :param playback_state: The state of the player.
+    :param elapsed_time: The position the source reported, None for one that reports none.
+    :param held_item: The uri of what the client holds.
+    """
+    provider = _elapsed_provider(
+        metadata={"item_id": held_item, "source_id": "player_1", "queue_item_id": None}
+    )
+    provider.mass.players.get_player_by_protocol.return_value = MagicMock(
+        playback_state=playback_state,
+        current_media=PlayerMedia(
+            uri="spotify_connect://audio_source/main",
+            media_type=MediaType.AUDIO_SOURCE,
+            source_id="player_1",
+            elapsed_time=elapsed_time,
+            elapsed_time_last_updated=None if elapsed_time is None else time.time() - 10,
+        ),
+    )
+    return provider
+
+
+@pytest.mark.parametrize(
+    ("playback_state", "expected"),
+    [(PlaybackState.PLAYING, 52.0), (PlaybackState.PAUSED, 42.0)],
+)
+def test_the_position_of_a_live_source_is_the_one_in_its_track(
+    playback_state: PlaybackState, expected: float
+) -> None:
+    """The stream of a live source plays on across tracks, and stands still while paused."""
+    provider = _live_source_provider(playback_state=playback_state)
+
+    position = SqueezelitePlayerProvider._lookup_elapsed(provider, "p1")
+
+    assert position == pytest.approx(expected, abs=5)
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        _live_source_provider(elapsed_time=None),
+        _live_source_provider(held_item="http://streams:8097/announcement/player_1.mp3"),
+    ],
+    ids=["source_without_a_position", "announcement"],
+)
+def test_the_players_own_position_is_used_without_one_of_the_live_source(
+    provider: MagicMock,
+) -> None:
+    """None leaves the position to the player's own elapsed time."""
+    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") is None
+
+
 async def test_the_cli_reports_the_name_and_position_music_assistant_shows() -> None:
     """Loading the provider hands its lookups to the CLI, which reports them to the clients."""
     provider = SqueezelitePlayerProvider.__new__(SqueezelitePlayerProvider)
@@ -258,6 +326,20 @@ async def test_cli_transport_commands_control_the_player_group(
 
     assert _awaited_player_commands(provider) == [expected_cmd]
     getattr(provider.mass.players, expected_cmd).assert_awaited_once_with("kitchen")
+
+
+@pytest.mark.parametrize("raw", [["pause", "1"], ["mode", "pause"]])
+async def test_cli_pause_of_a_client_that_plays_nothing_does_not_pause_its_group(
+    raw: list[str],
+) -> None:
+    """A WiiM that is back sends a pause by itself, while its group plays on without it."""
+    provider = _cli_provider(ProtocolRole.AUDIO)
+    provider.get_protocol("p1").client.state = SlimPlayerState.STOPPED
+
+    with pytest.raises(NotImplementedError):
+        await SqueezelitePlayerProvider._handle_cli_command(provider, _cli_command("p1", raw))
+
+    assert _awaited_player_commands(provider) == []
 
 
 @pytest.mark.parametrize("raw", [["stop"], ["mode", "stop"]])

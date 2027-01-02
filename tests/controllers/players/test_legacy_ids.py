@@ -168,7 +168,7 @@ async def test_id_of_a_removed_player_becomes_a_legacy_id_of_the_player_that_lis
 
     assert controller.resolve_player_id(BEDROOM) == KITCHEN
     # the deleted player is gone with its saved queue, whoever answers to its id from now on
-    purge = cast("MagicMock", controller.mass).player_queues.purge_saved_queue
+    purge = cast("MagicMock", controller.mass).player_queues.purge_saved_queue_of_player
     purge.assert_called_once_with(BEDROOM)
 
 

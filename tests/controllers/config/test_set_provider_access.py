@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -18,8 +18,11 @@ from music_assistant_models.provider import ProviderManifest
 from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
+from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
+from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.provider_access import access_allows
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.provider import Provider
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
@@ -399,7 +402,11 @@ async def test_a_member_is_served_the_users_it_may_share_with(
     admin = await _create_user(access_mass, "admin", UserRole.ADMIN)
     owner = await _create_user(access_mass, "owner")
     member = await access_mass.webserver.auth.create_user(
-        username="member", role=UserRole.USER, display_name="Member", avatar_url="avatar.png"
+        username="member",
+        role=UserRole.USER,
+        display_name="Member",
+        avatar_url="avatar.png",
+        email="member@example.com",
     )
     disabled = await _create_user(access_mass, "disabled")
     await _create_user(access_mass, "party_guest", UserRole.GUEST)
@@ -724,6 +731,46 @@ async def test_changed_access_is_signalled(access_mass: MusicAssistant) -> None:
     # the event callbacks run on the next loop iteration
     await asyncio.sleep(0)
     assert [event.event for event in events] == [EventType.PROVIDERS_UPDATED]
+
+
+async def test_clients_are_told_the_new_owner(access_mass: MusicAssistant) -> None:
+    """The event a changed access record signals carries the new owner to a client."""
+    admin = await _create_user(access_mass, "admin", UserRole.ADMIN)
+    owner = await _create_user(access_mass, "owner")
+    provider = Provider(
+        access_mass,
+        access_mass._provider_manifests[MUSIC_DOMAIN],
+        ProviderConfig(
+            values={}, type=ProviderType.MUSIC, domain=MUSIC_DOMAIN, instance_id=MUSIC_INSTANCE
+        ),
+        supported_features=set(),
+    )
+    provider.get_config_entries = AsyncMock(return_value=())  # type: ignore[method-assign]
+    provider.initialized.set()
+    access_mass._providers[MUSIC_INSTANCE] = provider  # type: ignore[assignment]
+    # serializing for a client asks it for the ids of the images
+    access_mass.metadata = MagicMock()
+    client: Any = WebsocketClientHandler.__new__(WebsocketClientHandler)
+    client.mass, client._logger, client._locale = access_mass, MagicMock(), None
+    client._authenticated_user = owner
+    client._to_write = asyncio.Queue()
+    client._events_unsub_callback = None
+    client._subscribe_to_events()
+    set_current_user(admin)
+
+    owners = []
+    for new_owner in (owner.user_id, None):
+        await access_mass.config.set_provider_access(
+            MUSIC_INSTANCE, sharing=ProviderSharing.EVERYONE, owner=new_owner
+        )
+        # the event callbacks run on the next loop iteration
+        await asyncio.sleep(0)
+        message = json_loads(client._to_write.get_nowait())
+        assert message["event"] == EventType.PROVIDERS_UPDATED
+        owners += [x["owner"] for x in message["data"] if x["instance_id"] == MUSIC_INSTANCE]
+
+    client._events_unsub_callback()
+    assert owners == [owner.user_id, None]
 
 
 async def test_release_user_sources_skips_an_unreadable_record(mass: MusicAssistant) -> None:

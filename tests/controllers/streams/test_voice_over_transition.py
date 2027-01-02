@@ -170,7 +170,11 @@ async def test_prefetch_gathers_the_declared_overlap_and_ramp() -> None:
     queue = SimpleNamespace(queue_id="queue-1")
 
     prefetcher.ensure_started(
-        cast("Any", queue), cast("Any", voice_over_clip()), CrossfadeMode.VOICE_OVER, 8
+        cast("Any", queue),
+        cast("Any", voice_over_clip()),
+        CrossfadeMode.VOICE_OVER,
+        8,
+        with_analysis=True,
     )
 
     assert opened == ["item-2"]
@@ -186,7 +190,11 @@ async def test_no_prefetch_when_the_next_item_is_not_the_declared_one() -> None:
     queue = SimpleNamespace(queue_id="queue-1")
 
     prefetcher.ensure_started(
-        cast("Any", queue), cast("Any", voice_over_clip()), CrossfadeMode.VOICE_OVER, 8
+        cast("Any", queue),
+        cast("Any", voice_over_clip()),
+        CrossfadeMode.VOICE_OVER,
+        8,
+        with_analysis=True,
     )
 
     assert opened == []

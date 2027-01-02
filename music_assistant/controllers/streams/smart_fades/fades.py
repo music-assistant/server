@@ -26,7 +26,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
 )
 from music_assistant.controllers.streams.smart_fades.planner import SmartCrossFadePlanner
 from music_assistant.controllers.streams.smart_fades.renderer import TransitionRenderer
-from music_assistant.helpers.audio import iter_pcm_slices
+from music_assistant.helpers.audio import iter_pcm_slices, iter_whole_pcm_frames
 from music_assistant.helpers.ffmpeg import get_ffmpeg_channel_args
 from music_assistant.helpers.process import AsyncProcess
 
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CrossfadeTimingInfo",
+    "FittedCrossFade",
     "SmartCrossFade",
     "SmartFade",
     "SmartFadeNotApplicable",
@@ -186,7 +187,7 @@ class SmartFade(ABC):
                 # stderr_lines, keeping the error messages below intact
                 proc.attach_stderr_reader(stderr_task)
                 try:
-                    async for chunk in proc.iter_any():
+                    async for chunk in iter_whole_pcm_frames(proc.iter_any(), pcm_format):
                         got_output = True
                         yield chunk
                 finally:
@@ -343,7 +344,10 @@ class SmartCrossFade(SmartFade):
             fade_out_bytes_len / pcm_format.pcm_sample_size,
         )
         self.plan = self.planner.plan(
-            self.fade_out_analysis, self.fade_in_analysis, buffer_duration
+            self.fade_out_analysis,
+            self.fade_in_analysis,
+            buffer_duration,
+            fade_in_duration=fade_in_bytes_len / pcm_format.pcm_sample_size,
         )
         self.filters, self.timing_info = self.renderer.render(
             self.plan, pcm_format, fade_in_bytes_len
@@ -361,19 +365,19 @@ class StandardCrossFade(SmartFade):
         self,
         logger: logging.Logger,
         crossfade_duration: float = 10.0,
-        trailing_silence_bytes: int = 0,
+        tail_trim_bytes: int = 0,
     ) -> None:
         """
         Initialize StandardCrossFade.
 
         :param logger: Logger for debug output.
         :param crossfade_duration: Length of the crossfade overlap in seconds.
-        :param trailing_silence_bytes: Trailing silence in the outgoing tail that
-            ``apply()`` slices off before crossfading.
+        :param tail_trim_bytes: End of the outgoing tail that ``apply()`` slices off
+            before crossfading.
         """
         super().__init__(logger)
         self.crossfade_duration = crossfade_duration
-        self.trailing_silence_bytes = trailing_silence_bytes
+        self.tail_trim_bytes = tail_trim_bytes
         self.crossfade_size: int = 0
 
     def build(
@@ -425,8 +429,8 @@ class StandardCrossFade(SmartFade):
         # consistent with SmartFade._get_ffmpeg_filters()
         if not self.filters:
             raise RuntimeError("SmartFade not built — call Mixer.build() first")
-        if self.trailing_silence_bytes:
-            fade_out_part = fade_out_part[: len(fade_out_part) - self.trailing_silence_bytes]
+        if self.tail_trim_bytes:
+            fade_out_part = fade_out_part[: len(fade_out_part) - self.tail_trim_bytes]
         # frame-aligned overlap computed once in build, so it exactly matches the
         # acrossfade `ns=` length the filter was built with
         crossfade_size = self.crossfade_size
@@ -493,6 +497,34 @@ class StandardCrossFade(SmartFade):
         async for remaining_chunk in fade_in_part:
             for pcm_slice in iter_pcm_slices(remaining_chunk, pcm_format, 1000):
                 yield pcm_slice
+
+
+class FittedCrossFade(StandardCrossFade):
+    """Standard crossfade whose place and length are fitted to the levels of both tracks."""
+
+    def __init__(self, logger: logging.Logger, start: float, end: float) -> None:
+        """
+        Initialize FittedCrossFade.
+
+        :param logger: Logger for debug output.
+        :param start: Second of the outgoing tail at which the crossfade starts.
+        :param end: Second of the outgoing tail at which the crossfade ends.
+        """
+        super().__init__(logger, crossfade_duration=end - start)
+        self.start = start
+        self.end = end
+
+    def build(
+        self,
+        fade_out_bytes_len: int,
+        fade_in_bytes_len: int,
+        pcm_format: AudioFormat,
+    ) -> None:
+        """Build the crossfade filter chain and assign ``self.timing_info``."""
+        frame_size = (pcm_format.bit_depth // 8) * pcm_format.channels
+        end_bytes = round(self.end * pcm_format.sample_rate) * frame_size
+        self.tail_trim_bytes = max(0, fade_out_bytes_len - end_bytes)
+        super().build(fade_out_bytes_len - self.tail_trim_bytes, fade_in_bytes_len, pcm_format)
 
 
 class VoiceOverFade(SmartFade):

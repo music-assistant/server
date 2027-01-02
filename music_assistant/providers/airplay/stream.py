@@ -18,7 +18,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
-from music_assistant_models.enums import MediaType, PlaybackState, RepeatMode
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState, RepeatMode
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import APPLICATION_NAME, VERBOSE_LOG_LEVEL
@@ -29,6 +29,7 @@ from music_assistant.helpers.named_pipe import AsyncNamedPipeWriter
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import strip_control_characters
 from music_assistant.providers.airplay.constants import (
+    AIRPLAY_AAC_FORMAT,
     AIRPLAY_ARTWORK_RENDER_TIMEOUT,
     AIRPLAY_ARTWORK_SIZE,
     AIRPLAY_BUFFERED_PACING_MARGIN_MS,
@@ -44,7 +45,6 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_STOP_ACK_TIMEOUT,
     CLI_PROBLEM_MARKERS,
     CONF_AIRPLAY_CREDENTIALS,
-    CONF_BUFFER_DEPTH,
     CONF_ENCRYPTION,
     CONF_RAOP_CREDENTIALS,
     IOS_APP_BUNDLE_ID,
@@ -59,10 +59,8 @@ from music_assistant.providers.airplay.constants import (
 from music_assistant.providers.airplay.helpers import (
     cli_clock_args,
     cli_clock_time,
-    default_buffer_depth,
     generate_active_remote_id,
     get_cli_binary,
-    get_decoded_property,
     serialize_txt_records,
 )
 
@@ -91,11 +89,20 @@ CLI_ERROR_PAIRING_REFUSED: Final[str] = "pairing_refused"
 # of the pairing handshake itself, which no password can satisfy, so it must not
 # be read as a verdict on one.
 CLI_STATUS_REFUSED: Final[int] = 403
+CLI_ERROR_CONNECT_FAILED: Final[str] = "connect_failed"
 CLI_ERROR_START_FAILED: Final[str] = "start_failed"
 CLI_ERROR_FLUSH_FAILED: Final[str] = "flush_failed"
 CLI_ERROR_ANNOUNCE_FAILED: Final[str] = "announce_failed"
 CLI_ERROR_REPLACE_FAILED: Final[str] = "replace_failed"
 CLI_NATIVE_CONTROL_FAILURE: Final[str] = "[ERROR] AirPlay 2 control channel failed"
+
+# The binary reports the same connect_failed for a receiver that resets the connection as
+# for one that is off; only its log line with the socket error tells them apart.
+_CLI_CONNECTION_RESET_MARKERS: Final[tuple[str, ...]] = (
+    "Connection reset by peer",
+    "Connection refused",
+    "Broken pipe",
+)
 
 _CLI_ERROR_CODE_RE = re.compile(r"\bcode=(\S+)")
 _CLI_ERROR_HTTP_RE = re.compile(r"\bhttp=(\d+)")
@@ -147,6 +154,10 @@ class AirPlayStream:
         self.mass = player.provider.mass
         self.player = player
         self.pcm_format = pcm_format or AIRPLAY_PCM_FORMAT
+        # Codec the binary is asked for, and the one it sends: a receiver that can not be
+        # sent AAC gets ALAC instead, which the binary reports once connected.
+        self.requested_codec: ContentType = player.stream_codec
+        self.output_codec: ContentType = self.requested_codec
         mac_address = self.player.device_info.mac_address or self.player.protocol_id
         self.active_remote_id: str = generate_active_remote_id(mac_address)
         self._stream_id = uuid4().hex
@@ -190,6 +201,8 @@ class AirPlayStream:
         # Structured fatal failure the binary reported before exiting; stays
         # None when it exited without reporting one.
         self._connect_error: CliError | None = None
+        # Whether the binary logged a reset or refused connection while connecting.
+        self._connection_reset_logged: bool = False
         # Set when the binary answers an in-place FLUSH, either acknowledging it
         # ([STATUS] flushed) or reporting that it rejected the command, which
         # fills _flush_error. Each answer clears the other.
@@ -310,7 +323,7 @@ class AirPlayStream:
         # START anchor must land beyond it for the splice skip to engage.
         self.flushed_head_unix_ms: int = 0
         # Route the binary resolved for this stream (empty until reported),
-        # e.g. "AirPlay 2 (native, PTP)" or "RAOP"
+        # e.g. "AirPlay 2 (native, PTP)", "AirPlay 2 (buffered, PTP, AAC)" or "RAOP"
         self.active_route: str = ""
         # Cumulative playout shift (seconds) this process reported after PCM
         # starvation re-anchors (AP2 only). The stream session adds the
@@ -319,7 +332,7 @@ class AirPlayStream:
         # a new cliairplay re-anchors from scratch.
         self.cumulative_shift_seconds: float = 0.0
         # True on the buffered (type 103) route: requested on the [STATUS] route
-        # line, cleared when the session falls back to NTP timing.
+        # line or taken by AAC, cleared when the session falls back to NTP timing.
         self.buffered_route: bool = False
         # Set once a stalled receiver clock has been reported, so the warning
         # stays a single support signal instead of repeating with every
@@ -354,9 +367,19 @@ class AirPlayStream:
         return self.running and self._cli_proc is not None and not self._cli_proc.stdin_closed
 
     @property
+    def plays_chosen_codec(self) -> bool:
+        """Return whether the binary was started for the codec the player is set to now."""
+        return self.requested_codec == self.player.stream_codec
+
+    @property
     def connected(self) -> bool:
         """Return boolean if the device connection has been established."""
         return self._connected.is_set()
+
+    @property
+    def started(self) -> bool:
+        """Return whether the last start of playback on this stream was answered."""
+        return self._started.is_set()
 
     @property
     def receiver_closed(self) -> bool:
@@ -364,9 +387,30 @@ class AirPlayStream:
         return self._receiver_closed
 
     @property
+    def connection_reset(self) -> bool:
+        """
+        Whether the connection failed because the receiver reset or refused it.
+
+        False for a receiver that did not answer, and for one that answered with a refusal
+        (a password, a pairing).
+        """
+        error = self._connect_error
+        return (
+            self._connection_reset_logged
+            and error is not None
+            and error.code == CLI_ERROR_CONNECT_FAILED
+            and error.http_status == 0
+        )
+
+    @property
     def audio_bytes_written(self) -> int:
         """Return how many bytes of audio were written to the binary since it started."""
         return self._cli_proc.stdin_bytes_written if self._cli_proc else 0
+
+    @property
+    def queue_depth_ms(self) -> int:
+        """Return the receiver queue depth this stream was started with, 0 for the default (ms)."""
+        return self._queue_depth_ms
 
     @property
     def delivery_lead_ms(self) -> int:
@@ -975,6 +1019,19 @@ class AirPlayStream:
         self._pending_content_cut_ms = 0
         self.player.set_state_from_stream(elapsed_time=self._start_position, stream=self)
 
+    def move_position(self, seconds: float) -> None:
+        """
+        Move the reported position, for a source that jumped to another position.
+
+        :param seconds: How much further in the source the audio is than was reported.
+        """
+        # what the binary reports counts from the start of this stream, so the base moves
+        self._start_position += seconds
+        elapsed_time = (self.player.corrected_elapsed_time or 0) + seconds
+        self.player.set_state_from_stream(elapsed_time=elapsed_time, stream=self)
+        if self._start_ack:
+            self.announce_position_at(self._start_ack[1])
+
     def reset_reanchor_shift(self) -> None:
         """Clear the accumulated re-anchor shift."""
         self.cumulative_shift_seconds = 0.0
@@ -1152,14 +1209,15 @@ class AirPlayStream:
         ):
             self._forget_remote_controls(controls)
 
-    def handle_stream_loss(self, *, rejoin: bool = True) -> bool:
+    def handle_stream_loss(self, *, rejoin: bool = True, group_id: str | None = None) -> bool:
         """
         Take the player of a stream that was lost out of its group, and line up its return.
 
         A speaker of a set takes its set along. A set that plays on its own stops: it plays on
         all of its speakers or not at all.
 
-        :param rejoin: Whether to line up its return, which a join that failed does not get.
+        :param rejoin: Whether to line up its return, which a failed attempt to return does not get.
+        :param group_id: Id of the group player it was joining, as it does not show up in it yet.
         :return: Whether the player led its group, whose state the player controller settles.
         """
         player = self.player
@@ -1172,7 +1230,8 @@ class AirPlayStream:
         # the ungroup below mutates the group state (create_task
         # starts eagerly).
         was_leader = bool(owner.group_members)
-        group_id = owner.player.active_group if owner.player else None
+        if group_id is None and owner.player:
+            group_id = owner.player.active_group
         if owner.synced_to:
             rejoin_candidates = [owner.synced_to]
             if leader := owner.provider.get_protocol(owner.synced_to):
@@ -1382,6 +1441,8 @@ class AirPlayStream:
         ]
         if timing_arg:
             args += ["--timing", timing_arg]
+        if self.requested_codec == ContentType.AAC:
+            args += ["--codec", "aac"]
 
         # The binary owns the playback lead (2000 ms default, clamped to the
         # device-reported window) and there is no user override for it; the
@@ -1460,18 +1521,8 @@ class AirPlayStream:
         # the daemon publishing its clock there is nothing to attach to, and a
         # stream that asks anyway silently takes its own timing instead.
         if target_protocol == StreamingProtocol.AIRPLAY2:
-            # Deeper receiver queue for devices whose pipeline starves at the
-            # stock depth. The stored value wins; Automatic (0) resolves
-            # through the same device-family table that seeds the config
-            # entry default, so selecting it never downgrades a device.
-            depth_ms = cast("int", self.player.settings.get_value(CONF_BUFFER_DEPTH) or 0)
-            if not depth_ms:
-                depth_ms = default_buffer_depth(
-                    self.player.device_info.manufacturer or "",
-                    self.player.device_info.model or "",
-                    get_decoded_property(airplay_info, "fv") if airplay_info else None,
-                )
-            self._queue_depth_ms = depth_ms
+            # Deeper receiver queue for devices whose pipeline starves at the stock depth.
+            depth_ms = self._queue_depth_ms = self.player.buffer_depth_ms
             if depth_ms:
                 args += ["--latency", str(depth_ms)]
             shared_ptp = prov.ptp_daemon_ready if use_shared_ptp is None else use_shared_ptp
@@ -1531,7 +1582,7 @@ class AirPlayStream:
           [STATUS] route protocol=<raop|airplay2> flow=<...> timing=<ntp|ptp> buffered=<0|1>
           [STATUS] latency lead_ms=<int> device_min_frames=<int> device_max_frames=<int>
           [STATUS] capabilities requested=<hex> realtime_formats=<hex> realtime_known=<0|1>
-            buffered_formats=<hex> buffered_known=<0|1>
+            buffered_formats=<hex> buffered_known=<0|1> aac_formats=<hex>
           [STATUS] mrp path=<command> status=<http status>
           [EVENT] remote command=<play|pause|play_pause|stop|next|previous>
           [EVENT] remote command=seek position_ms=<int>
@@ -1722,7 +1773,7 @@ class AirPlayStream:
         )
 
     def _parse_capabilities_status(self, line: str) -> None:
-        """Parse the [STATUS] capabilities line and refresh the player's audio formats."""
+        """Parse the [STATUS] capabilities line: the player's audio formats and the codec sent."""
         # The binary reports the format tables it read from the receiver's /info,
         # which corrects a device that was unreachable when it was discovered.
         # Only the native AirPlay 2 flow reads them; the other routes report
@@ -1733,12 +1784,8 @@ class AirPlayStream:
             ("realtime_formats", "realtime_known"),
             ("buffered_formats", "buffered_known"),
         ):
-            if fields.get(known_field) != "1":
-                continue
-            try:
-                formats |= int(fields[mask_field], 16)
-            except KeyError, ValueError:
-                continue
+            if fields.get(known_field) == "1":
+                formats |= _status_int(fields, mask_field, base=16)
         if formats and formats != self.player.advertised_audio_formats:
             self.player.logger.debug(
                 "Audio formats advertised by %s changed to 0x%x",
@@ -1746,9 +1793,33 @@ class AirPlayStream:
                 formats,
             )
             self.player.advertised_audio_formats = formats
+        # the binary sends no AAC on NTP timing, which tells nothing about the receiver
+        # when the user forced that timing
+        if formats and self.player.streaming_mode != STREAMING_MODE_AP2_NTP:
+            aac_formats = _status_int(fields, "aac_formats", base=16)
+            self.player.aac_supported = bool(aac_formats & AIRPLAY_AAC_FORMAT)
+        if self.output_codec == ContentType.AAC:
+            requested = _status_int(fields, "requested", base=16)
+            self._settle_aac(sent=bool(requested & AIRPLAY_AAC_FORMAT))
+
+    def _settle_aac(self, sent: bool) -> None:
+        """
+        Take over what the binary made of the AAC it was asked for, and log the route.
+
+        :param sent: Whether it sends AAC; the receiver gets ALAC otherwise.
+        """
+        if sent:
+            # AAC always goes over the buffered stream, also when the route line said otherwise
+            self.buffered_route = True
+            self.active_route = "AirPlay 2 (buffered, PTP, AAC)"
+        else:
+            self.output_codec = ContentType.ALAC
+            if (session := self.session) is not None:
+                session.publish_output_plan(self.player, self, session.media)
+        self._log_route()
 
     def _parse_route_status(self, line: str) -> None:
-        """Parse the [STATUS] route line and log which route this stream took."""
+        """Parse the [STATUS] route line: which route this stream takes."""
         fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
         protocol = fields.get("protocol", "")
         self.buffered_route = protocol == "airplay2" and fields.get("buffered") == "1"
@@ -1760,6 +1831,12 @@ class AirPlayStream:
             self.active_route = f"AirPlay 2 ({details}, {timing.upper()})"
         else:
             self.active_route = "RAOP"
+        # the capabilities line tells whether AAC is sent, which changes the route
+        if self.output_codec != ContentType.AAC:
+            self._log_route()
+
+    def _log_route(self) -> None:
+        """Log which route this stream took."""
         self.player.logger.info(
             "Streaming to %s via %s", self.player.display_name, self.active_route
         )
@@ -1815,6 +1892,10 @@ class AirPlayStream:
             if self._handle_status_line(line):
                 self.ended_cleanly = True
                 break
+            if not self.connected and any(
+                marker in line for marker in _CLI_CONNECTION_RESET_MARKERS
+            ):
+                self._connection_reset_logged = True
             # Routine binary output is verbose-only so it never floods a user's log, but
             # its own diagnostics (a failed socket bind, a missing receiver clock) are the
             # first thing needed when triaging silent playback, so those stay visible.
@@ -2203,7 +2284,9 @@ class AirPlayStream:
         async with self._metadata_lock:
             if generation != self._anchor_generation or not self.running or not self.connected:
                 return
-            progress = int(self._start_position + max(0, cli_clock_time(clock) - audible))
+            position = self._start_position + max(0, cli_clock_time(clock) - audible)
+            # it is below zero while a source that jumped back to its start is not heard yet
+            progress = max(0, int(position))
             if await self.send_cli_command(f"PROGRESS={progress}"):
                 self._last_progress_sent = progress
 
@@ -2244,7 +2327,7 @@ class AirPlayStream:
     async def _send_current_volume(self) -> None:
         """Send the player's current volume level to the device, muted as zero."""
         volume = 0 if self.player.volume_muted else self.player.volume_level
-        await self.send_cli_command(f"VOLUME={volume}")
+        await self.send_cli_command(self.player.volume_command(volume or 0))
 
     async def _resend_native_start_volume(self, volume: float, level_at: float) -> None:
         """
@@ -2458,10 +2541,11 @@ class AirPlayStream:
         )
 
     def _connection_refused_error(self) -> PlayerCommandFailed:
-        """Return the error for a device that declined the handshake outright."""
+        """Return the error for a device that refused the connection or its pairing."""
         return PlayerCommandFailed(
             f"{self.player.display_name} refused the connection. "
-            "Run the setup for this player to pair it again.",
+            "In the Apple Home app, allow speaker access for anyone on the same network, "
+            "or run the setup for this player to pair it again.",
             translation_key="connection_refused",
             translation_owner=self.player.translation_owner,
         )
@@ -2725,6 +2809,7 @@ class AirPlayStream:
             # Deliberately no automatic streaming-mode change: the streaming
             # mode setting stays under the user's control.
             self._clock_stall_warned = True
+            self.player.ptp_clock_stalled_mode = self.player.streaming_mode
             self.player.logger.warning(
                 "%s has not answered the server's PTP clock (%s clock exchange(s), "
                 "probe streak %s ms), so it will not play any audio. Check that UDP "
@@ -2753,6 +2838,8 @@ class AirPlayStream:
             self._clock_readiness = ClockReadiness.STALLED
         else:
             self._clock_readiness = ClockReadiness.PROJECTED
+            if self._describes_the_device():
+                self.player.ptp_clock_stalled_mode = None
         self._clock_ready_at_unix_ms = (
             ready_at_unix_ms if self._clock_readiness is ClockReadiness.PROJECTED else 0
         )
@@ -2803,15 +2890,11 @@ class AirPlayStream:
             if self.player.stream is not self or not owner.group_members:
                 # a command that came first restarted the stream or took the leadership away
                 return
-            group = players.get_player(leader.active_group) if leader.active_group else None
-            if (
-                not self._receiver_closed
-                and group
-                and group.own_protocol
-                and await group.own_protocol.on_session_leader_lost(owner)
-            ):
-                return
-            await players._handle_set_members(leader, player_ids_to_remove=[player_id])
+            if self._receiver_closed:
+                # another sender took the receiver: it leaves its group instead of staying a member
+                await players._handle_set_members(leader, player_ids_to_remove=[player_id])
+            else:
+                await players.handle_session_leader_loss(leader, owner)
 
 
 def _artwork_identity(image_url: str) -> str:
@@ -2827,7 +2910,7 @@ def _artwork_identity(image_url: str) -> str:
     return _extract_imageproxy_id(image_url) or image_url
 
 
-def _status_int(fields: Mapping[str, str], key: str) -> int:
+def _status_int(fields: Mapping[str, str], key: str, base: int = 10) -> int:
     """
     Return one integer field of a [STATUS] line, or 0 when it is unusable.
 
@@ -2837,8 +2920,9 @@ def _status_int(fields: Mapping[str, str], key: str) -> int:
 
     :param fields: The parsed key=value pairs of the status line.
     :param key: The field to read.
+    :param base: The number base the field is written in.
     """
     try:
-        return int(fields[key])
+        return int(fields[key], base)
     except KeyError, ValueError:
         return 0

@@ -43,6 +43,9 @@
     }
   },
   "setup_flow": {
+    "abort": {
+      "provider_retired": "The Alexa provider built into Music Assistant has been retired. Add the Alexa Devices provider from the Community Catalog instead."
+    },
     "credentials": {
       "title": "Enter your Amazon account details",
       "description": "Provide your Amazon sign-in details and the address of the companion API. You will complete any CAPTCHA or two-step verification on Amazon's own page in the next step."

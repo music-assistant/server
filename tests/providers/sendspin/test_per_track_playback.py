@@ -19,6 +19,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
+from music_assistant.providers.sendspin.multi_channel import SpeakerOutput
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _HistoryChunk,
@@ -152,12 +153,14 @@ def _player() -> MagicMock:
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_raw_player_config_value.return_value = "stereo"
     player.mass.streams.audio.fade_pending.return_value = False
+    player.mass.streams.audio.is_dsp_live.return_value = False
+    player.mass.streams.audio.pulled_level_offset.return_value = None
     player.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
         session_id=None, queue=SimpleNamespace(flow_mode=False)
     )
     player.api.group.stop = AsyncMock()
     player.provider.is_silent_client.return_value = False
-    player.provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    player.provider.speaker_output.side_effect = SpeakerOutput
     return player
 
 
@@ -612,10 +615,33 @@ def test_beats_of_a_track_resumed_mid_way_start_before_its_audio() -> None:
     player._timeline_track_start_us = partial(SendspinPlayer._timeline_track_start_us, player)
 
     anchor_us = SendspinPlayer._timeline_track_anchor_us(
-        player, cast("Any", SimpleNamespace(flow_mode=False)), cast("Any", item), _T0
+        player,
+        cast("Any", SimpleNamespace(flow_mode=False, current_item=None, queue_id="queue")),
+        cast("Any", item),
+        _T0,
     )
 
     assert anchor_us == _T0 - 5_000_000
+
+
+def test_beats_of_a_repeating_track_start_where_the_play_that_runs_started() -> None:
+    """The repeat that loads from the start does not move the beats of the play from 30 s."""
+    player = MagicMock()
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    player.playback_session.item_start_us.return_value = _T0
+    player.mass.player_queues.current_play_start.return_value = 30.0
+    # the repeat that follows is loaded from the start of the track
+    item = SimpleNamespace(queue_item_id="item-1", streamdetails=SimpleNamespace(seek_position=0))
+    queue = SimpleNamespace(flow_mode=False, current_item=item, queue_id="queue")
+
+    player._timeline_track_start_us = partial(SendspinPlayer._timeline_track_start_us, player)
+
+    anchor_us = SendspinPlayer._timeline_track_anchor_us(
+        player, cast("Any", queue), cast("Any", item), _T0
+    )
+
+    assert anchor_us == _T0 - 30_000_000
+    player.mass.player_queues.current_play_start.assert_called_once_with("queue")
 
 
 async def test_the_next_leader_follows_the_items_of_the_session_it_takes_over() -> None:
@@ -660,6 +686,48 @@ def test_the_upcoming_item_is_the_one_after_the_item_playing_now() -> None:
     assert session.upcoming_item() == (second, third, _T0 + 5_000_000)
     push_stream.now = _T0 + 5_000_000
     assert session.upcoming_item() is None
+
+
+@pytest.mark.parametrize(
+    ("items", "asked", "now_offset_us", "start_offset_us"),
+    [
+        pytest.param(["item-1", "item-1"], "item-1", 1_000_000, 0, id="repeat one, playing"),
+        pytest.param(
+            ["item-1", "item-1"], "item-1", 3_000_000, 3_000_000, id="repeat one, the next pass"
+        ),
+        pytest.param(["item-1", "item-2"], "item-2", 1_000_000, 3_000_000, id="sent ahead"),
+        pytest.param(["item-1", "item-2"], "item-1", 4_000_000, 0, id="ended, still shown"),
+        pytest.param(["item-1", "item-2"], "item-1", -100_000, 0, id="before any audio plays"),
+        pytest.param(
+            ["item-1", "item-2", "item-1"], "item-1", 4_000_000, 5_000_000, id="skipped back to"
+        ),
+        pytest.param(
+            ["item-1", "item-2", "item-1"], "item-1", 6_000_000, 5_000_000, id="played again"
+        ),
+        pytest.param(["item-1"], "item-2", 0, None, id="not in the session"),
+    ],
+)
+def test_an_item_starts_at_the_pass_that_plays_or_else_at_the_next_one(
+    items: list[str], asked: str, now_offset_us: int, start_offset_us: int | None
+) -> None:
+    """
+    An item that plays more than once starts at its pass that plays, or the one that plays next.
+
+    :param items: The queue items of the session, which start 0 s, 3 s and 5 s into its audio.
+    :param asked: The queue item whose start is asked for.
+    :param now_offset_us: When it is asked, from where the session audio starts.
+    :param start_offset_us: Where the start is, from where the session audio starts.
+    """
+    session = SendspinPlaybackSession(_player())
+    cast("Any", session)._timeline_start_us = _T0
+    offsets_us = (0, 3_000_000, 5_000_000)[: len(items)]
+    session._item_starts = [
+        (offset_us, _media(item)) for offset_us, item in zip(offsets_us, items, strict=True)
+    ]
+
+    start_us = session.item_start_us(asked, _T0 + now_offset_us)
+
+    assert start_us == (None if start_offset_us is None else _T0 + start_offset_us)
 
 
 def test_a_repeated_item_follows_its_own_pass_sent_ahead() -> None:

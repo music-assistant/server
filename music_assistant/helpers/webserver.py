@@ -30,18 +30,37 @@ ResponsePrepareHook = Callable[[web.Request, web.StreamResponse], Awaitable[None
 
 
 REDACTED_HEADER_VALUE: Final = "<redacted>"
+# the only request headers whose value is logged: any other one can hold a credential or name
+# the user, such as the host names and the signed-in user that a reverse proxy adds
+LOGGED_HEADERS: Final = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "connection",
+        "content-length",
+        "content-type",
+        "icy-metadata",
+        "range",
+        "sec-websocket-version",
+        "upgrade",
+        "user-agent",
+        "x-forwarded-proto",
+    }
+)
 
 
 def redact_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """
-    Return request headers with credential-bearing values redacted.
+    Return request headers with every value redacted that can be private.
 
     :param headers: Headers to prepare for logging.
     """
     return {
-        key: REDACTED_HEADER_VALUE
-        if key.lower().startswith(("authorization", "proxy-authorization"))
-        else value
+        key: value
+        if key.lower() in LOGGED_HEADERS or key.lower().endswith(".dlna.org")
+        else REDACTED_HEADER_VALUE
         for key, value in headers.items()
     }
 
@@ -78,6 +97,7 @@ class Webserver:
         app_state: dict[str, Any] | None = None,
         ssl_context: Any | None = None,
         response_prepare_hooks: list[ResponsePrepareHook] | None = None,
+        require_bind_ip: bool = False,
     ) -> None:
         """
         Async initialize of module.
@@ -94,6 +114,8 @@ class Webserver:
         :param ssl_context: Optional SSL context for HTTPS support.
         :param response_prepare_hooks: Hooks called with every response before its headers are
             sent, streaming and WebSocket responses included.
+        :param require_bind_ip: Fail with the OSError of the bind when ``bind_ip`` is not
+            available, in place of the fallback to all interfaces.
         """
         self._bind_port = bind_port
         self._static_routes = static_routes
@@ -103,6 +125,8 @@ class Webserver:
             handler_args={
                 "max_line_size": MAX_LINE_SIZE,
                 "max_field_size": MAX_LINE_SIZE,
+                # a request body is taken as sent, so MAX_CLIENT_SIZE limits what it takes
+                "auto_decompress": False,
             },
         )
         # Set app state before starting
@@ -139,7 +163,7 @@ class Webserver:
             )
             await self._tcp_site.start()
         except OSError:
-            if host is None:
+            if host is None or require_bind_ip:
                 raise
             if bind_port == 0:
                 # binding all interfaces is no fallback for an OS-assigned port

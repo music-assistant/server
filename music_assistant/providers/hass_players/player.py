@@ -18,9 +18,9 @@ from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
-    CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     MASS_LOGO_ONLINE,
+    IcyMetadata,
     PlaybackQuality,
 )
 from music_assistant.helpers.datetime import from_iso_string
@@ -52,6 +52,8 @@ from .constants import (
 from .helpers import ESPHomeSupportedAudioFormat, native_player_macs, normalized_mac
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from hass_client import HomeAssistantClient
     from hass_client.models import CompressedState
     from hass_client.models import Entity as HassEntity
@@ -170,6 +172,11 @@ class HomeAssistantPlayer(PlayerProtocol):
         return self._esphome_codec() is not None
 
     @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None for an ESPHome media player, which has no use for it."""
+        return None if self._esphome_codec() is not None else super().default_icy_metadata
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         if (codec := self._esphome_codec()) is not None:
@@ -185,9 +192,6 @@ class HomeAssistantPlayer(PlayerProtocol):
             or self._has_native_duplicate()
         ):
             base_entries.append(CONF_ENTRY_WARN_HASS_INTEGRATION)
-        if self._esphome_codec() is not None:
-            # optimized config for new ESPHome mediaplayer
-            return [*base_entries, CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN]
         return base_entries
 
     async def play(self) -> None:
@@ -319,6 +323,9 @@ class HomeAssistantPlayer(PlayerProtocol):
         # a source the entity played before is over, and it may never report an
         # attribute change to tell us so
         self._attr_active_source = None
+        if self._reports_stream_url:
+            # A partial update before our URL arrives must not revive the previous source.
+            self._hass_attributes.pop("media_content_id", None)
         self._attr_current_media = media
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time.time()
@@ -378,16 +385,29 @@ class HomeAssistantPlayer(PlayerProtocol):
         """Take the entity out of the entities this provider is set up with."""
         cast("HomeAssistantPlayerProvider", self.provider).forget_entity(self.protocol_id)
 
-    def update_from_compressed_state(self, state: CompressedState) -> None:
-        """Handle updating the player with updated info in a HA CompressedState."""
+    def update_from_compressed_state(
+        self, state: CompressedState, removed_attributes: Collection[str] = ()
+    ) -> None:
+        """
+        Handle updating the player with updated info in a HA CompressedState.
+
+        :param state: The new or changed parts of the entity's state.
+        :param removed_attributes: The names of the attributes the entity no longer has.
+        """
         if "s" in state:
             self._attr_playback_state = StateMap.get(state["s"], PlaybackState.IDLE)
             self._attr_available = state["s"] not in UNAVAILABLE_STATES
             if PlayerFeature.POWER in self.supported_features:
                 self._attr_powered = state["s"] not in OFF_STATES
             self._track_ma_playback(state["s"])
-        if "a" in state:
-            self._update_attributes(state["a"])
+        for key in removed_attributes:
+            # external playback is only recognized with both of these known, and an
+            # entity may stop reporting one of them while it plays on
+            if key not in ("media_content_id", "media_title"):
+                self._hass_attributes.pop(key, None)
+        # a removal alone must not judge our own session by values from before it
+        if "a" in state or (removed_attributes and self._attr_active_source):
+            self._update_attributes(state.get("a", {}))
         self.update_state()
 
     def _update_hass_features(self, hass_supported_features: MediaPlayerEntityFeature) -> None:
@@ -430,7 +450,7 @@ class HomeAssistantPlayer(PlayerProtocol):
             elif key == "media_position_updated_at":
                 self._attr_elapsed_time_last_updated = from_iso_string(value).timestamp()
             elif key == "volume_level":
-                self._attr_volume_level = int(value * 100)
+                self._attr_volume_level = round(value * 100)
             elif key == "is_volume_muted":
                 self._attr_volume_muted = value
             elif key == "group_members":
@@ -495,9 +515,13 @@ class HomeAssistantPlayer(PlayerProtocol):
             and self.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
         ):
             # External playback detected - set current_media from HA attributes
+            if "media_position" not in self._hass_attributes:
+                self._attr_elapsed_time = None
+            if "media_position_updated_at" not in self._hass_attributes:
+                self._attr_elapsed_time_last_updated = None
             ha_content_type = self._hass_attributes.get("media_content_type", "")
             media_type = MediaType.RADIO if ha_content_type == "radio" else MediaType.UNKNOWN
-            current_media = PlayerMedia(
+            self._attr_current_media = PlayerMedia(
                 uri=media_content_id,
                 media_type=media_type,
                 title=media_title,
@@ -506,7 +530,6 @@ class HomeAssistantPlayer(PlayerProtocol):
                 image_url=self._get_image_url(self._hass_attributes),
                 duration=int(self._hass_attributes.get("media_duration", 0) or 0) or None,
             )
-            self._attr_current_media = current_media
             self._attr_active_source = "External"
 
         elif self.playback_state == PlaybackState.IDLE:

@@ -355,8 +355,9 @@ class LinkPlayPlayer(PlayerProtocol):
                     self._volume_while_muted = None
                 self._attr_volume_muted = muted
             if (level := status.get("volume")) is not None:
+                # pywiim gives the level of a legacy LinkPlay device (such as an Arylic) as text
                 self._attr_volume_level = (
-                    level if self._volume_while_muted is None else self._volume_while_muted
+                    int(level) if self._volume_while_muted is None else self._volume_while_muted
                 )
         self.update_state()
 

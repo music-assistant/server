@@ -11,7 +11,6 @@ from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import (
     ConfigEntryType,
-    MediaType,
     PlaybackState,
     ProviderType,
 )
@@ -20,10 +19,16 @@ from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidDataError,
 )
+from music_assistant_models.media_items import Track
+from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.config import ConfigController
+from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.helpers.shared_playback import SharedPlaybackMode
 from music_assistant.providers.party import (
+    ATTR_PARTY_BOOSTED,
+    ATTR_PARTY_GUEST,
     CONF_ENABLE_ADD_QUEUE,
     CONF_ENABLE_BOOST,
     CONF_ENABLE_GUEST_ACCESS,
@@ -36,15 +41,16 @@ from music_assistant.providers.party import (
     CONF_PREVENT_DUPLICATE_TRACKS,
     PartyPlugin,
 )
-from tests.common import use_queue_id_binding
+from tests.common import bare_queue_controller, bind_queue_id, use_queue_id_binding
 
 
-def _create_party_plugin() -> PartyPlugin:
+def _create_party_plugin(*, prevent_duplicates: bool = True) -> PartyPlugin:
     """Create a minimally configured party plugin for unit tests."""
     plugin = PartyPlugin.__new__(PartyPlugin)
     plugin.mass = MagicMock()
     plugin.mass.music = MagicMock()
     plugin.mass.player_queues = MagicMock()
+    use_queue_id_binding(plugin.mass.player_queues)
     plugin.logger = MagicMock()
     plugin.config = MagicMock()
     plugin._queue_lock = asyncio.Lock()
@@ -55,46 +61,116 @@ def _create_party_plugin() -> PartyPlugin:
         CONF_ENABLE_GUEST_ACCESS: True,
         CONF_ENABLE_BOOST: True,
         CONF_ENABLE_ADD_QUEUE: True,
-        CONF_PREVENT_DUPLICATE_TRACKS: True,
+        CONF_PREVENT_DUPLICATE_TRACKS: prevent_duplicates,
         CONF_PARTY_DURATION: 8,
     }
     plugin.config.get_value.side_effect = config_values.__getitem__
     return plugin
 
 
+def _track(item_id: str) -> Track:
+    """Return a track with a distinct URI."""
+    return Track(item_id=item_id, provider="test", name=item_id, provider_mappings=set())
+
+
+def _install_party_queue(plugin: PartyPlugin, size: int, current: int) -> PlayerQueueData:
+    """Give the plugin a real queue without notifying a player of changes."""
+    queues = bare_queue_controller()
+    queue = PlayerQueue(
+        queue_id="party_queue",
+        active=True,
+        display_name="Party",
+        available=True,
+        items=size,
+        state=PlaybackState.PLAYING,
+        current_index=current,
+    )
+    items = [QueueItem.from_media_item(queue.queue_id, _track(str(i))) for i in range(size)]
+    data = PlayerQueueData(queue=queue, items=items)
+    queues._queue_data = {queue.queue_id: data}
+    queues.signal_update = MagicMock()  # type: ignore[method-assign]
+    queues.update_next_item_on_player = MagicMock()  # type: ignore[method-assign]
+    queues.play_index = AsyncMock()  # type: ignore[method-assign]
+    plugin.mass.player_queues = queues
+    return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "current", "buffered", "expected"),
+    [(8, 2, None, 3), (800, 790, None, 791), (800, 499, 500, 501)],
+)
+async def test_add_to_queue_after_committed_tracks(
+    size: int, current: int, buffered: int | None, expected: int
+) -> None:
+    """Insert guest requests after the playing and buffered tracks across page boundaries."""
+    plugin = _create_party_plugin(prevent_duplicates=False)
+    data = _install_party_queue(plugin, size, current)
+    data.queue.index_in_buffer = buffered
+    request = _track("request")
+    assert request.uri is not None
+    cast("MagicMock", plugin.mass.music).get_item_by_uri = AsyncMock(return_value=request)
+
+    await plugin.add_to_queue(request.uri)
+
+    assert [item.uri for item in data.items].index(request.uri) == expected
+
+
 @pytest.mark.asyncio
 async def test_add_to_queue_rechecks_duplicates_during_priority_insert() -> None:
-    """Reject a duplicate that appears after the initial queue lookup."""
+    """Reject a duplicate that appears past the first page during track resolution."""
     plugin = _create_party_plugin()
-    player_queues = cast("MagicMock", plugin.mass.player_queues)
+    data = _install_party_queue(plugin, 500, 0)
+    request = _track("request")
+    assert request.uri is not None
+
+    async def mutate_queue_during_resolve(_uri: str) -> Track:
+        duplicate = QueueItem.from_media_item(data.queue.queue_id, request)
+        plugin.mass.player_queues.update_items(data.queue.queue_id, [*data.items, duplicate])
+        return request
+
+    cast("MagicMock", plugin.mass.music).get_item_by_uri = AsyncMock(
+        side_effect=mutate_queue_during_resolve
+    )
+    with pytest.raises(InvalidDataError, match="already in the queue"):
+        await plugin.add_to_queue(request.uri)
+
+    assert len(data.items) == 501
+
+
+@pytest.mark.asyncio
+async def test_add_to_idle_queue_rejects_duplicate_past_first_page() -> None:
+    """Check the whole queue before starting playback for a guest."""
+    plugin = _create_party_plugin()
+    data = _install_party_queue(plugin, 800, 0)
+    data.queue.state = PlaybackState.IDLE
+    last_item = data.items[-1]
     music = cast("MagicMock", plugin.mass.music)
-    uri = "spotify://track/123"
+    music.get_item_by_uri = AsyncMock(return_value=last_item.media_item)
 
-    queue = MagicMock()
-    queue.state = PlaybackState.PLAYING
-    queue.current_index = 0
-    queue.index_in_buffer = 0
-    player_queues.get.return_value = queue
-    player_queues.items.return_value = []
-    player_queues.load = AsyncMock()
+    with pytest.raises(InvalidDataError, match="already in the queue"):
+        await plugin.add_to_queue(last_item.uri)
 
-    async def mutate_queue_during_resolve(_uri: str) -> MagicMock:
-        media_item = MagicMock()
-        media_item.media_type = MediaType.TRACK
-        player_queues.items.return_value = [MagicMock(uri=uri, extra_attributes={})]
-        return media_item
+    cast("AsyncMock", plugin.mass.player_queues.play_index).assert_not_awaited()
 
-    music.get_item_by_uri = AsyncMock(side_effect=mutate_queue_during_resolve)
-    queue_item = MagicMock()
-    queue_item.extra_attributes = {}
 
-    with (
-        patch("music_assistant.providers.party.build_queue_item", return_value=queue_item),
-        pytest.raises(InvalidDataError, match="already in the queue"),
-    ):
-        await plugin.add_to_queue(uri)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [100, 799])
+async def test_boost_queue_item_preserves_entire_queue(target: int) -> None:
+    """Boost a track from either page without dropping or reordering other tracks."""
+    plugin = _create_party_plugin()
+    data = _install_party_queue(plugin, 800, 1)
+    data.queue.index_in_buffer = 2
+    data.items[3].extra_attributes[ATTR_PARTY_BOOSTED] = True
+    expected = data.items.copy()
+    moved = expected.pop(target)
+    expected.insert(4, moved)
 
-    player_queues.load.assert_not_awaited()
+    await plugin.boost_queue_item(moved.queue_item_id)
+
+    assert data.items == expected
+    assert moved.extra_attributes[ATTR_PARTY_GUEST]
+    assert moved.extra_attributes[ATTR_PARTY_BOOSTED]
 
 
 def _create_skip_vote_plugin(votes_required: int) -> tuple[PartyPlugin, MagicMock, MagicMock]:
@@ -102,6 +178,7 @@ def _create_skip_vote_plugin(votes_required: int) -> tuple[PartyPlugin, MagicMoc
     plugin = PartyPlugin.__new__(PartyPlugin)
     plugin.mass = MagicMock()
     plugin.mass.player_queues = MagicMock()
+    use_queue_id_binding(plugin.mass.player_queues)
     plugin.mass.player_queues.next = AsyncMock()
     plugin.logger = MagicMock()
     plugin.config = MagicMock()
@@ -421,7 +498,7 @@ async def test_listen_in_attaches_guest_player() -> None:
     """Listen-in attaches the guest's web player to the session."""
     plugin = _create_session_test_plugin(SharedPlaybackMode.REMOTE.value)
     session = MagicMock()
-    session.queue_id = "sendspin_virtual_party"
+    session.queue_id = bind_queue_id(plugin.mass.player_queues, "sendspin_virtual_party")
 
     async def _assert_locked(_web_player_id: str) -> None:
         assert plugin._session_lock.locked()

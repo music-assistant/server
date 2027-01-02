@@ -1,4 +1,4 @@
-"""Tests for the HLS stream a track is served as to a player that takes FLAC as HLS."""
+"""Tests for the HLS stream a track is served as to a player that takes its codec as HLS."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
@@ -23,8 +24,16 @@ from music_assistant.controllers.streams.hls_stream import (
     fragment_samples,
     patch_fragment,
 )
-from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from music_assistant.helpers.ffmpeg import DOLBY_DIGITAL_CODECS, get_ffmpeg_stream
 from tests.common import virtual_loop_clock
+from tests.controllers.streams.multi_channel_rig import (
+    LEVEL,
+    OTHER_SURROUND_TONES,
+    SURROUND_TONES,
+    channel_tones,
+    decode,
+    tone_pcm,
+)
 from tests.controllers.streams.route_rig import (
     BYTES_PER_SECOND,
     FLAC_16,
@@ -42,6 +51,15 @@ pytestmark = pytest.mark.usefixtures("ffmpeg_version_checked")
 
 FLAC_24 = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
 SEGMENT_FRAMES = 441000
+# Dolby Digital Plus in 5.1, the float PCM it is encoded from, and the frames of one of its segments
+EAC3_5_1 = AudioFormat(content_type=ContentType.EAC3, sample_rate=48000, bit_depth=16, channels=6)
+PCM_5_1 = AudioFormat(
+    content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=6
+)
+EAC3_SEGMENT_FRAMES = 8 * 48000
+EAC3_FRAME_SAMPLES = DOLBY_DIGITAL_CODECS[ContentType.EAC3].frame_samples
+# the samples a Dolby Digital Plus encoder starts ahead of its audio, which stay in the timeline
+EAC3_START_SAMPLES = 256
 HEAD_START = 60
 # the head start of a source that hands its audio over just-in-time
 REALTIME_HEAD_START = 12
@@ -142,27 +160,29 @@ class _Encodes:
         """
         self.opened.append(index)
         start_ms, encoder_args = self._hls.encode_start(index)
-        audio = self._pcm[start_ms * BYTES_PER_SECOND // 1000 :]
+        pcm_format = self._hls.pcm_format
+        second = pcm_format.pcm_sample_size
+        audio = self._pcm[start_ms * second // 1000 :]
         stands_still = None
         if self._source_at is not None and start_ms < self._source_at * 1000:
-            stands_still = (self._source_at * 1000 - start_ms) * BYTES_PER_SECOND // 1000
+            stands_still = (self._source_at * 1000 - start_ms) * second // 1000
 
         fails = None
         if self._fails_at is not None:
-            fails = (self._fails_at * 1000 - start_ms) * BYTES_PER_SECOND // 1000
+            fails = (self._fails_at * 1000 - start_ms) * second // 1000
 
         async def _audio() -> AsyncGenerator[bytes]:
-            for start in range(0, len(audio), BYTES_PER_SECOND):
+            for start in range(0, len(audio), second):
                 if stands_still is not None and start >= stands_still:
                     await asyncio.Event().wait()
                 if fails is not None and start >= fails:
                     raise AudioError("The source failed")
-                yield audio[start : start + BYTES_PER_SECOND]
+                yield audio[start : start + second]
 
         return self._tracked(
             get_ffmpeg_stream(
                 audio_input=_audio(),
-                input_format=PCM_16,
+                input_format=pcm_format,
                 output_format=self._hls.encode_format,
                 extra_output_args=encoder_args,
             )
@@ -317,6 +337,7 @@ def _hls(
     read_out: bool = True,
     head_start: int = HEAD_START,
     realtime: bool = False,
+    output_format: AudioFormat = FLAC_16,
 ) -> HlsStream:
     """
     Build the HLS stream of an item that declares a length.
@@ -325,11 +346,12 @@ def _hls(
     :param read_out: What the stream is told of whether the source was read to its end.
     :param head_start: Seconds of audio the stream may send ahead of playback.
     :param realtime: Whether the source hands its audio over at playback pace.
+    :param output_format: The format of the stream: FLAC in stereo, or Dolby Digital Plus in 5.1.
     """
     return HlsStream(
-        PCM_16,
-        FLAC_16,
-        round(seconds * 44100),
+        PCM_5_1 if output_format is EAC3_5_1 else PCM_16,
+        output_format,
+        round(seconds * output_format.sample_rate),
         head_start,
         lambda: read_out,
         "Long Run",
@@ -652,6 +674,145 @@ async def test_the_silences_past_the_audio_follow_it_without_a_gap(
         assert _place(segment) == (index + 1, expected_time)
         expected_time += fragment_samples(segment)
     assert expected_time == len(pcm) // 4 + 3 * END_FRAGMENT_SAMPLES
+    await _close(hls)
+
+
+def test_a_dolby_digital_stream_has_segments_of_whole_frames() -> None:
+    """Its segments are eight seconds, and four for a source at playback pace."""
+    hls = _hls(20.5, output_format=EAC3_5_1)
+    paced = _hls(20.5, output_format=EAC3_5_1, realtime=True)
+
+    assert hls.playlist() == (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-TARGETDURATION:8\n"
+        "#EXT-X-MEDIA-SEQUENCE:0\n"
+        "#EXT-X-PLAYLIST-TYPE:VOD\n"
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        '#EXT-X-MAP:URI="init.mp4"\n'
+        "#EXTINF:8.000000,\n0.m4s\n"
+        "#EXTINF:8.000000,\n1.m4s\n"
+        "#EXTINF:4.500000,\n2.m4s\n"
+        "#EXT-X-ENDLIST\n"
+    )
+    assert (paced.segment_seconds, paced.segment_count) == (4, 6)
+    assert hls.segment_frames % EAC3_FRAME_SAMPLES == 0
+    assert paced.segment_frames % EAC3_FRAME_SAMPLES == 0
+
+
+async def test_the_segments_of_a_dolby_digital_stream_play_as_the_item() -> None:
+    """Each segment holds its eight seconds, and each channel only its own signal."""
+    pcm = tone_pcm(6, 20.5, SURROUND_TONES)
+    hls = _hls(20.5, output_format=EAC3_5_1)
+    encodes = _Encodes(hls, pcm)
+
+    segments = [await hls.segment(index, encodes, always_connected) for index in range(3)]
+
+    assert encodes.opened == [0]
+    made = [segment for segment in segments if segment]
+    assert [_place(segment) for segment in made] == [
+        (1, 0),
+        (2, EAC3_SEGMENT_FRAMES),
+        (3, 2 * EAC3_SEGMENT_FRAMES),
+    ]
+    assert [fragment_samples(segment) for segment in made] == [
+        EAC3_SEGMENT_FRAMES,
+        EAC3_SEGMENT_FRAMES,
+        round(4.5 * 48000) + EAC3_START_SAMPLES,
+    ]
+    decoded = decode(await hls.init_segment() + b"".join(made), 6)
+    for start in (0.25, 7.75, 19.75):
+        assert [list(tones) for tones in channel_tones(*decoded, start=start)] == [
+            [tone] for tone in SURROUND_TONES
+        ]
+    await _close(hls)
+
+
+async def test_a_new_encode_of_a_dolby_digital_stream_starts_on_its_segment() -> None:
+    """An encode that starts with a segment makes that segment, of the same length."""
+    # only the second segment holds the other tones
+    pcm = (
+        tone_pcm(6, 8, SURROUND_TONES)
+        + tone_pcm(6, 8, OTHER_SURROUND_TONES)
+        + tone_pcm(6, 4.5, SURROUND_TONES)
+    )
+    hls = _hls(20.5, output_format=EAC3_5_1)
+
+    segment = await hls.segment(1, _Encodes(hls, pcm), always_connected)
+
+    assert segment is not None
+    assert _place(segment) == (2, EAC3_SEGMENT_FRAMES)
+    assert fragment_samples(segment) == EAC3_SEGMENT_FRAMES
+    decoded = decode(await hls.init_segment() + segment, 6)
+    for start in (0.1, 7.4):
+        assert [list(tones) for tones in channel_tones(*decoded, start=start)] == [
+            [tone] for tone in OTHER_SURROUND_TONES
+        ]
+    await _close(hls)
+
+
+@pytest.mark.parametrize("realtime", [False, True], ids=["read ahead", "at playback pace"])
+async def test_every_encode_of_a_dolby_digital_stream_has_the_same_init_segment(
+    realtime: bool,
+) -> None:
+    """An encode from the start, one from a seek and the silence all start with the same boxes."""
+    pcm = tone_pcm(6, 20.5, SURROUND_TONES)
+    hls = _hls(20.5, output_format=EAC3_5_1, realtime=realtime)
+    init = await hls.init_segment()
+
+    for index in (0, 1, hls.segment_count - 1):
+        splitter = Mp4Splitter()
+        async for chunk in _Encodes(hls, pcm)(index, always_connected):
+            splitter.feed(chunk)
+        assert splitter.init == init
+
+    assert [box_type for box_type, _, _ in _boxes(init)] == [b"ftyp", b"moov"]
+
+
+async def test_the_init_segment_of_a_dolby_digital_stream_is_what_a_soundbar_plays() -> None:
+    """It names 5.1 at 48 kHz and 1024 kbit/s, and a timeline that starts with the first frame."""
+    init = await _hls(20.5, output_format=EAC3_5_1).init_segment()
+
+    # the bit rate, the sample rate and the 3/2 channel mode with LFE, as the codec packs them
+    assert init[init.index(b"dec3") + 4 :][:5] == bytes.fromhex("2000200f00")
+    # one edit, which skips nothing of the encode
+    assert struct.unpack_from(">IIIi", init, init.index(b"elst") + 4) == (0, 1, 0, 0)
+
+
+async def test_a_speaker_plays_a_dolby_digital_stream_at_the_level_of_its_audio() -> None:
+    """A decoder that brings the dialogue level to -20 dB leaves the volume as it is."""
+    hls = _hls(8, output_format=EAC3_5_1)
+
+    segment = await hls.segment(0, _Encodes(hls, tone_pcm(6, 8, SURROUND_TONES)), always_connected)
+
+    assert segment is not None
+    decoded = decode(await hls.init_segment() + segment, 6, target_level=-20)
+    for tones, tone in zip(channel_tones(*decoded), SURROUND_TONES, strict=True):
+        assert tones == {tone: pytest.approx(LEVEL, rel=0.05)}
+    await _close(hls)
+
+
+async def test_listed_segments_past_dolby_digital_audio_are_a_frame_of_silence() -> None:
+    """Each of them is one frame of the codec, and follows what came before without a gap."""
+    pcm = tone_pcm(6, 12.37, SURROUND_TONES)
+    hls = _hls(40, output_format=EAC3_5_1)
+    encodes = _Encodes(hls, pcm)
+
+    segments = [await hls.segment(index, encodes, always_connected) for index in range(5)]
+
+    assert hls.audio_end == 2
+    expected_time = 0
+    for index, segment in enumerate(segments):
+        assert segment is not None
+        assert _place(segment) == (index + 1, expected_time)
+        expected_time += fragment_samples(segment)
+    silence = segments[-1]
+    assert silence is not None
+    assert fragment_samples(silence) == EAC3_FRAME_SAMPLES
+    samples = np.frombuffer(decode(await hls.init_segment() + silence, 6)[0], "<f4")
+    assert len(samples) == EAC3_FRAME_SAMPLES * 6
+    # a decoder of the codec leaves its dither in silence, far below what 16 bit holds
+    assert np.abs(samples).max() < 1e-5
     await _close(hls)
 
 

@@ -9,6 +9,7 @@ from collections import defaultdict
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import pytest
 from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
 from music_assistant_models.media_items import AudioFormat, AudioSource
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
@@ -54,6 +55,7 @@ class _Controller(PlayerAudioSourcesMixin):
         self.mass.get_provider.return_value = provider
         # the sessions reach this stand-in as the players controller
         self.mass.players = self
+        self.refresh_source = self.mass.streams.audio_processing.refresh_source = MagicMock()
         self.audio_sources = AudioSourceSessions(self.mass)
         # kept under its own name so assertions can read the mock's call record
         self.log_mock = MagicMock()
@@ -240,6 +242,61 @@ def test_metadata_update_rejected_when_nothing_is_playing() -> None:
     assert ctrl.audio_sources.get(PLAYER_ID) is None
     assert ctrl.updated_players == []
     assert ctrl.log_mock.debug.called
+
+
+def test_codec_update_shows_the_codec_and_keeps_the_stream_format() -> None:
+    """Another codec of a running stream is published, without touching what the stream is."""
+    ctrl = _Controller(_plugin_provider())
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    streamdetails = _streamdetails(StreamMetadata(title="Live"))
+    streamdetails.audio_format = AudioFormat(
+        content_type=ContentType.ALAC, codec_type=ContentType.ALAC, sample_rate=48000, bit_depth=24
+    )
+    decoded = AudioFormat(content_type=ContentType.PCM_S24LE, sample_rate=48000, bit_depth=24)
+    streamdetails.decoded_audio_format = decoded
+    session.attach_streamdetails(streamdetails)
+
+    ctrl.audio_sources.update_codec(PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, ContentType.AAC)
+
+    assert streamdetails.audio_format == AudioFormat(
+        content_type=ContentType.AAC, codec_type=ContentType.AAC, sample_rate=48000, bit_depth=24
+    )
+    assert streamdetails.audio_format.output_format_str == "aac"
+    assert streamdetails.decoded_audio_format is decoded
+    ctrl.refresh_source.assert_called_once_with(PLAYER_ID)
+
+
+@pytest.mark.parametrize(
+    ("player_id", "source_id", "provider"),
+    [
+        pytest.param("player-2", SOURCE_ID, PROVIDER_INSTANCE, id="nothing_playing"),
+        pytest.param(PLAYER_ID, "other", PROVIDER_INSTANCE, id="another_source"),
+        pytest.param(PLAYER_ID, SOURCE_ID, "airplay_receiver", id="another_provider"),
+    ],
+)
+def test_codec_update_of_a_source_that_does_not_play_is_dropped(
+    player_id: str, source_id: str, provider: str
+) -> None:
+    """A codec only lands on the stream of the source that reports it."""
+    ctrl = _Controller(_plugin_provider())
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session.attach_streamdetails(_streamdetails(StreamMetadata(title="Live")))
+
+    ctrl.audio_sources.update_codec(player_id, source_id, provider, ContentType.AAC)
+
+    assert session.streamdetails is not None
+    assert session.streamdetails.audio_format.content_type is ContentType.PCM_S16LE
+    ctrl.refresh_source.assert_not_called()
+
+
+def test_codec_update_before_the_stream_exists_is_dropped() -> None:
+    """A codec reported before the first stream request has nothing to update."""
+    ctrl = _Controller(_plugin_provider())
+    ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+
+    ctrl.audio_sources.update_codec(PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, ContentType.AAC)
+
+    ctrl.refresh_source.assert_not_called()
 
 
 def test_reconnecting_the_same_source_keeps_its_metadata() -> None:

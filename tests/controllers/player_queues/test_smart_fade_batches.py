@@ -27,6 +27,7 @@ from music_assistant.controllers.player_queues.constants import SMART_FADE_ORDER
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.audio_analysis import AudioAnalysisData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 NOW = 1_000_000_000
@@ -68,7 +69,7 @@ def _controller(
     count: int = 80, current_index: int = 0, snapshot: RecencySnapshot | None = None
 ) -> tuple[PlayerQueuesController, PlayerQueueData]:
     """Build a bare controller playing a shuffled queue with Smart Fades ordering enabled."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.config.get_effective_player_queue_config_value = Mock(return_value=CONF_VALUE_ENABLED)
@@ -360,6 +361,17 @@ def test_the_next_batch_is_only_scheduled_for_a_smart_fades_shuffled_queue(
     ctrl, queue_data = _controller(current_index=20)
     queue_data.fade_ordered_until = "t22"
     setattr(queue_data.queue, attribute, value)
+
+    ctrl._smart_shuffle.schedule_next_batch(queue_data.queue)
+
+    cast("Mock", ctrl.mass.call_later).assert_not_called()
+
+
+def test_the_next_batch_is_not_scheduled_without_planned_fades() -> None:
+    """Smart crossfade that plans no transitions has nothing to order a batch for."""
+    ctrl, queue_data = _controller(current_index=20)
+    queue_data.fade_ordered_until = "t22"
+    cast("MagicMock", ctrl.mass.streams).plans_smart_fades = lambda queue_id: queue_id != QUEUE_ID
 
     ctrl._smart_shuffle.schedule_next_batch(queue_data.queue)
 

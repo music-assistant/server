@@ -38,6 +38,7 @@ import logging
 import time
 from collections.abc import Coroutine
 from contextlib import nullcontext, suppress
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -46,12 +47,16 @@ import pytest
 from aiosendspin.clock import ManualClock
 from aiosendspin.server.roles import AudioChunk
 from music_assistant_models.enums import IdentifierType, PlaybackState
+from music_assistant_models.errors import PlayerCommandFailed, ResourceBusyError
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
+from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_PCM_FORMAT,
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
@@ -68,7 +73,6 @@ from music_assistant.providers.airplay.sendspin_bridge import (
     MAX_DEVICE_BUFFER_SECONDS,
     MAX_HELD_AUDIO_US,
     MAX_HELD_CHUNKS,
-    PAD_BLOCK_FRAMES,
     SILENCE_BLOCK,
     SendspinAirPlayBridge,
     SendspinBridgeManager,
@@ -83,7 +87,6 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BYTES_PER_SAMPLE,
     BRIDGE_CHANNELS,
     BRIDGE_SAMPLE_RATE,
-    BridgePlayerRole,
 )
 
 if TYPE_CHECKING:
@@ -245,10 +248,13 @@ def _make_bridge(
     # A real int, as the player derives it from its sync adjust setting: a positive
     # setting plays earlier.
     airplay_player.sync_offset_ms = -sync_adjust
+    airplay_player.buffer_depth_ms = 0
     # the player plays on itself, not on the speakers of a set
     airplay_player.endpoints = [airplay_player]
     airplay_player.silent_member = None
     airplay_player.renders_audio = True
+    # Real formats: the hello of its bridge lists them, and a 16-bit player takes one.
+    airplay_player.stream_pcm_formats = [AIRPLAY_PCM_FORMAT]
     sendspin_server = MagicMock()
     sendspin_server.clock = ManualClock(now_us_value=clock_now_us)
     bridge = SendspinAirPlayBridge(provider, airplay_player, sendspin_server)
@@ -922,6 +928,8 @@ def _make_anchor_stream(
     stream.warm_lead_ms = warm_lead_ms
     stream.flushed_head_unix_ms = flushed_head_unix_ms
     stream.audio_pending_ms = audio_pending_ms
+    # A real format: a process is only kept for the format the bridge plays.
+    stream.pcm_format = AIRPLAY_PCM_FORMAT
     return stream
 
 
@@ -2199,7 +2207,7 @@ def test_a_long_timeline_gap_is_padded_from_one_shared_block() -> None:
 
     pad, data = queued[:-1], queued[-1]
     gap_frames = round(gap_us * BRIDGE_SAMPLE_RATE / 1_000_000)
-    assert len(pad) == gap_frames // PAD_BLOCK_FRAMES
+    assert len(pad) == gap_frames * BRIDGE_BYTES_PER_FRAME // len(SILENCE_BLOCK)
     # Identity, not equality: the whole hole costs one allocation.
     assert all(block is SILENCE_BLOCK for block in pad)
     # The hole is still filled exactly, so the device stays on the group's clock.
@@ -2515,6 +2523,8 @@ def _make_kept_stream(
     stream.cumulative_shift_seconds = 0.0
     # A real int, as a buffered stream reports it: the warm lead compares it with 0.
     stream.warm_lead_ms = 0
+    # A real format: a process is only kept for the format the bridge plays.
+    stream.pcm_format = AIRPLAY_PCM_FORMAT
     return stream
 
 
@@ -2785,7 +2795,8 @@ async def test_superseded_start_failure_leaves_the_newer_stream_alone() -> None:
 def _make_timed_bridge(sync_adjust: int = 0) -> tuple[SendspinAirPlayBridge, MagicMock]:
     """Return a bridge with a mocked bridge role attached, plus that role."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US, sync_adjust=sync_adjust)
-    role = MagicMock()
+    # Sendspin selected no format for it, so the bridge plays the 16-bit base
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     return bridge, role
 
@@ -2812,6 +2823,51 @@ def test_bridge_timing_reports_the_warm_lead_for_a_reusable_stream() -> None:
     role.set_timing.assert_called_once_with(
         required_lead_time_ms=WARM_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
     )
+
+
+@pytest.mark.parametrize(
+    ("sync_adjust", "extra_ms"), [(-200, 0), (200, 200)], ids=["plays_later", "plays_earlier"]
+)
+def test_bridge_timing_reports_the_buffer_a_sync_offset_needs(
+    sync_adjust: int, extra_ms: int
+) -> None:
+    """A device that plays earlier than its group gets its audio that much sooner."""
+    bridge, role = _make_timed_bridge(sync_adjust=sync_adjust)
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == BRIDGE_MIN_BUFFER_MS + extra_ms
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["cold", "kept"])
+@pytest.mark.parametrize(
+    ("depth_ms", "protocol", "min_buffer_ms"),
+    [
+        pytest.param(
+            BRIDGE_MIN_BUFFER_MS - 200,
+            StreamingProtocol.AIRPLAY2,
+            BRIDGE_MIN_BUFFER_MS,
+            id="shallower",
+        ),
+        pytest.param(2000, StreamingProtocol.AIRPLAY2, 2000, id="deeper"),
+        # the depth is not used on that route
+        pytest.param(2000, StreamingProtocol.RAOP, BRIDGE_MIN_BUFFER_MS, id="raop"),
+    ],
+)
+def test_bridge_timing_reports_the_buffer_a_deep_receiver_queue_needs(
+    depth_ms: int, protocol: StreamingProtocol, min_buffer_ms: int, kept: bool
+) -> None:
+    """A deeper receiver queue has to be filled as well, from the first audio of a stream on."""
+    bridge, role = _make_timed_bridge()
+    cast("MagicMock", bridge.airplay_player).configure_mock(
+        protocol=protocol, buffer_depth_ms=depth_ms
+    )
+    if kept:
+        _transport(bridge)._airplay_stream = _make_kept_stream()
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == min_buffer_ms
 
 
 def _reported_lead_ms(role: MagicMock) -> int:
@@ -2860,7 +2916,7 @@ async def test_a_warm_restart_plays_the_first_chunk_scheduled_at_the_warm_lead(
 def test_a_set_reports_the_warm_lead_of_the_speaker_that_needs_the_most() -> None:
     """A set needs the warm lead of its most demanding speaker; its Apple TV joins after them."""
     bridge, homepods, apple_tv = _make_room_bridge(speakers=2)
-    role = MagicMock()
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     for device, warm_lead_ms in ((homepods[0], 0), (homepods[1], 1500), (apple_tv, 5000)):
         stream = _make_kept_stream()
@@ -3745,6 +3801,195 @@ async def test_leaving_a_solo_group_has_nothing_to_rejoin() -> None:
     rejoin.assert_not_called()
 
 
+def _make_failed_bridge(
+    *,
+    synced_to: str | None = None,
+    group_members: list[str] | None = None,
+    active_group: str | None = None,
+    handed_over: bool = True,
+) -> tuple[SendspinAirPlayBridge, MagicMock, MagicMock]:
+    """
+    Return a bridge that gave up on its stream, plus the players mock and its Sendspin client.
+
+    :param synced_to: The Sendspin protocol id of the leader the client follows.
+    :param group_members: The members of the group the client leads.
+    :param active_group: The group player the speaker plays in.
+    :param handed_over: Whether that group player hands the session over to a member.
+    """
+    bridge, players = _make_taken_over_bridge(synced_to=synced_to, group_members=group_members)
+    cast("MagicMock", bridge.airplay_player).player.active_group = active_group
+    group = players.get_player.return_value
+    group.own_protocol.on_session_leader_lost = AsyncMock(return_value=handed_over)
+    players.handle_session_leader_loss = partial(
+        PlayerController.handle_session_leader_loss, players
+    )
+    client = _make_grouped_client()
+    bridge._sendspin_client = client
+    bridge._release_streaming()
+    return bridge, players, client
+
+
+async def test_a_failed_leader_of_a_group_player_hands_the_session_to_a_member() -> None:
+    """
+    The members of a group player play on when the speaker that leads them fails.
+
+    Leaving the Sendspin group directly would end the session for every member.
+    """
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    players.get_group_and_player_lock.assert_called_once_with("own_player")
+    players.get_player.assert_called_once_with("group_player")
+    on_session_leader_lost = players.get_player.return_value.own_protocol.on_session_leader_lost
+    on_session_leader_lost.assert_awaited_once_with(players.get_protocol.return_value)
+    players._handle_set_members.assert_not_called()
+    client.quiesce_to_solo_stopped.assert_not_called()
+    rejoin.assert_called_once_with(left_group)
+
+
+@pytest.mark.parametrize(
+    ("active_group", "handed_over"),
+    [(None, True), ("group_player", False)],
+    ids=["ad-hoc group", "group player that keeps its leader"],
+)
+async def test_a_failed_leader_leaves_its_group_through_the_controller(
+    active_group: str | None, handed_over: bool
+) -> None:
+    """The controller hands the group of a failed leader to a remaining member."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"],
+        active_group=active_group,
+        handed_over=handed_over,
+    )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    own_player = bridge.airplay_player.player
+    players.get_group_and_player_lock.assert_called_once_with("own_player")
+    players._handle_set_members.assert_awaited_once_with(
+        own_player, player_ids_to_remove=["own_player"]
+    )
+    client.quiesce_to_solo_stopped.assert_not_called()
+    rejoin.assert_called_once_with(left_group)
+
+
+async def test_a_failed_leader_whose_stream_restarted_meanwhile_keeps_its_group() -> None:
+    """A command that came first and started the stream again keeps the speaker leading."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    bridge._is_streaming = True
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()):
+        await bridge._leave_sendspin_session()
+
+    players.get_player.return_value.own_protocol.on_session_leader_lost.assert_not_called()
+    players._handle_set_members.assert_not_called()
+    client.quiesce_to_solo_stopped.assert_not_called()
+
+
+def _lock_that_fails(error: Exception) -> MagicMock:
+    """
+    Return a lock whose acquisition fails.
+
+    :param error: The error the acquisition raises.
+    """
+    lock = MagicMock()
+    lock.__aenter__ = AsyncMock(side_effect=error)
+    lock.__aexit__ = AsyncMock(return_value=False)
+    return lock
+
+
+@pytest.mark.parametrize("failure", ["lock timed out", "hand-over failed"])
+async def test_a_failed_leader_whose_hand_over_fails_leaves_its_session_itself(
+    failure: str,
+) -> None:
+    """A leader that cannot hand its session over still leaves it and lines up its return."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    if failure == "lock timed out":
+        players.get_group_and_player_lock.return_value = _lock_that_fails(
+            ResourceBusyError("still held")
+        )
+    else:
+        players.get_player.return_value.own_protocol.on_session_leader_lost.side_effect = (
+            PlayerCommandFailed("member gone")
+        )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+    rejoin.assert_called_once_with(left_group)
+
+
+async def test_a_failed_leader_whose_group_broke_up_meanwhile_leaves_its_session_itself() -> None:
+    """A speaker left alone while it waited for the group lock has nothing to hand over."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    session = players.get_protocol.return_value
+
+    async def _break_up() -> None:
+        session.group_members = ["ss_bridge_client"]
+
+    lock = MagicMock()
+    lock.__aenter__ = AsyncMock(side_effect=_break_up)
+    lock.__aexit__ = AsyncMock(return_value=False)
+    players.get_group_and_player_lock.return_value = lock
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()):
+        await bridge._leave_sendspin_session()
+
+    players.get_player.return_value.own_protocol.on_session_leader_lost.assert_not_called()
+    players._handle_set_members.assert_not_called()
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+
+
+async def test_a_failed_member_leaves_its_sendspin_group_by_itself() -> None:
+    """A member that fails leaves the group it follows, which plays on without it."""
+    bridge, players, client = _make_failed_bridge(
+        synced_to="ss_leader_client", active_group="group_player"
+    )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+    players.get_group_and_player_lock.assert_not_called()
+    players._handle_set_members.assert_not_called()
+    players.get_player.return_value.own_protocol.on_session_leader_lost.assert_not_called()
+    rejoin.assert_called_once_with(left_group)
+
+
+@pytest.mark.parametrize(
+    ("group_members", "rejoin"),
+    [(["ss_bridge_client"], True), (["ss_bridge_client", "ss_member_client"], False)],
+    ids=["solo speaker that failed", "leader the user stopped"],
+)
+async def test_a_speaker_without_a_group_to_hand_over_leaves_its_session_itself(
+    group_members: list[str], rejoin: bool
+) -> None:
+    """A solo speaker stops by leaving its session, and a stop ends the group it leads."""
+    bridge, players, client = _make_failed_bridge(group_members=group_members)
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()):
+        await bridge._leave_sendspin_session(rejoin=rejoin)
+
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+    players._handle_set_members.assert_not_called()
+
+
 async def test_a_speaker_that_fails_again_right_after_a_rejoin_stays_out() -> None:
     """
     A speaker that keeps dropping out cannot cycle in and out of its group.
@@ -4342,7 +4587,7 @@ async def test_a_hold_parks_the_transport_instead_of_tearing_it_down() -> None:
 async def test_the_resume_after_a_hold_rides_the_parked_stream() -> None:
     """The next stream gets the warm lead and resumes with a flush and a START, no connect."""
     bridge, stream, tasks = _make_paused_bridge()
-    role = MagicMock()
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     bridge._on_bridge_hold()
     await _settle(tasks)
@@ -4830,7 +5075,7 @@ def test_a_raop_member_keeps_its_warm_process_beside_an_ap2_member() -> None:
     raop = _make_warm_bridge(use_shared_ptp=None, protocol=StreamingProtocol.RAOP)
     ap2 = _make_warm_bridge(use_shared_ptp=True)
     _group_bridges(raop, ap2, daemon_ready=True)
-    raop._bridge_role = MagicMock()
+    raop._bridge_role = MagicMock(preferred_format=None)
 
     assert raop._can_reuse_stream_warm() is True
 
@@ -4931,10 +5176,10 @@ def test_an_abandoned_process_stops_deciding_for_its_group() -> None:
 
 def _make_bridge_with_role(
     volume: int | None = 40, muted: bool = False
-) -> tuple[SendspinAirPlayBridge, BridgePlayerRole]:
+) -> tuple[SendspinAirPlayBridge, AirPlayBridgeRole]:
     """Build a bridge whose (real) role is wired to its mocked AirPlay player."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
-    role = BridgePlayerRole(client=MagicMock())
+    role = AirPlayBridgeRole(client=MagicMock())
     role.set_callbacks(
         on_audio_chunk=bridge._on_audio_chunk,
         on_volume_change=bridge._on_volume_change,
@@ -5227,6 +5472,7 @@ def _make_room_bridge(
             protocol=StreamingProtocol.AIRPLAY2,
             stream=None,
             sync_offset_ms=0,
+            buffer_depth_ms=0,
             renders_audio=True,
         )
         homepod.stream_spawn_lock = asyncio.Lock()
