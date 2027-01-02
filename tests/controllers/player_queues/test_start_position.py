@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import PlayerType
+from music_assistant_models.enums import PlayerType, QueueOption
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Audiobook, ProviderMapping
 
@@ -71,6 +71,7 @@ async def test_a_start_position_needs_one_item_it_can_start(
     ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own
     ctrl._check_player_permission = MagicMock()
     ctrl.get = MagicMock(return_value=MagicMock())
+    ctrl._default_enqueue_option = MagicMock(return_value=QueueOption.PLAY)
     ctrl._handle_play_media = AsyncMock()
 
     with pytest.raises(InvalidDataError) if played_at is None else nullcontext():

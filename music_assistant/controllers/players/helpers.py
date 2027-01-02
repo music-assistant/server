@@ -205,6 +205,11 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 # power on while it does not play
                 queue_id = self.queue_id_for_source(target.player_id, target.active_source)
                 with ExitStack() as showing:
+                    if switched_off == SwitchedOffAction.POWER_ON:
+                        # a later command can take its place from here on
+                        showing.enter_context(
+                            self.mass.player_queues._as_play_action(target.player_id)
+                        )
                     if is_switched_off and switched_off == SwitchedOffAction.POWER_ON:
                         showing.enter_context(self.mass.player_queues._show_play_action(queue_id))
                         await self._power_on_switched_off_player(player.player_id)

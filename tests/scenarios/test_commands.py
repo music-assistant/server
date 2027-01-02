@@ -19,7 +19,6 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import (
     InvalidCommand,
-    MediaNotFoundError,
     PlayerCommandFailed,
     RateLimited,
     ResourceBusyError,
@@ -1625,7 +1624,7 @@ async def test_a_clear_while_a_track_still_loads_starts_nothing(
     """
     A clear while the music service still looks up the track of a play keeps it off the speaker.
 
-    The play fails, as nothing is left to play, and the empty queue does not show the track.
+    The play ends at once without an error, and the empty queue does not show the track.
 
     :param den_plays: Whether Den plays its first track at that moment, or is stopped.
     """
@@ -1641,10 +1640,10 @@ async def test_a_clear_while_a_track_still_loads_starts_nothing(
     assert not play.done()
 
     queues.clear(den_id)
-    scenario.expect_log("No playable item found")
+    await scenario.settle()
+    assert play.done()
+    await play
     await scenario.advance(5)
-    with pytest.raises(MediaNotFoundError):
-        await play
     queue = scenario.queue(den_id)
     assert queue is not None
     assert (queue.items, queue.current_index, queue.current_item) == (0, None, None)

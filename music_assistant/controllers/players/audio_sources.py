@@ -229,6 +229,10 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
                         self.queue_id_for_source(player_id, player.active_source)
                     )
                 )
+                # and that of a start on the player's own queue that still loads what it plays
+                stack.enter_context(
+                    self.mass.player_queues._in_place_of_step(own_queue_id, drop_loading=True)
+                )
             if (own := player.own_protocol) is not None:
                 await stack.enter_async_context(own.prepare_select_source(source))
             # no lock while a player starts up: a switched-off player is powered on first,

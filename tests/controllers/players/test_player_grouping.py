@@ -26,7 +26,7 @@ from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import handle_play_action
-from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.player_queues.state import PlayAction, PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.players.grouping import grouping_snapshot
@@ -551,6 +551,7 @@ class _PlayingQueues(UnlinkedQueueIds):
             queue_id=queue_id, active=True, display_name=queue_id, available=True, items=0
         )
         self._queue_data = {queue_id: PlayerQueueData(queue=queue)}
+        self._play_actions: dict[asyncio.Task[Any] | None, PlayAction] = {}
 
     def get(self, queue_id: str) -> PlayerQueue | None:
         """Return the queue, if it is the one held."""
@@ -572,6 +573,8 @@ class _PlayingQueues(UnlinkedQueueIds):
         """Hold no step to take the place of."""
         yield
 
+    _as_play_action = PlayerQueuesController._as_play_action
+    _start_goes_ahead = PlayerQueuesController._start_goes_ahead
     _show_play_action = PlayerQueuesController._show_play_action
 
 

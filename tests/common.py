@@ -351,6 +351,7 @@ def bare_queue_controller() -> PlayerQueuesController:
     queues = PlayerQueuesController.__new__(PlayerQueuesController)
     use_queue_id_binding(queues)
     queues._queues_changing_hands = set()
+    queues._play_actions = {}
     return queues
 
 

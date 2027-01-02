@@ -205,15 +205,15 @@ async def test_the_next_command_gets_through_once_the_deadline_passed() -> None:
     ctrl, _lock = _controller()
     slow = asyncio.create_task(ctrl.play_media("q1", _track("slow"), QueueOption.REPLACE))
     await asyncio.sleep(0)
+    playing = ctrl._queue_data["q1"].items[0].media_item
     new = _track("new")
 
     async with asyncio.timeout(DEADLINE * 10):
-        await ctrl.play_media("q1", new, QueueOption.REPLACE)
+        await ctrl.play_media("q1", new, QueueOption.ADD)
 
     with pytest.raises(PlayerCommandFailed):
         await slow
-    assert [item.media_item for item in ctrl._queue_data["q1"].items] == [new]
-    ctrl.play_index.assert_awaited_once()
+    assert [item.media_item for item in ctrl._queue_data["q1"].items] == [playing, new]
 
 
 async def test_a_request_that_gives_up_lets_go_of_its_player_and_the_group_holding_it() -> None:

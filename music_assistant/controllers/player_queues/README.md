@@ -316,26 +316,27 @@ controller stops every queue that plays or is paused in a stream session of its 
 
 Transport and playback actions on a given queue are serialized through the player's shared playback
 lock, obtained from the Player Controller. That lock is re-entrant, so nested actions on the same
-queue do not deadlock. A request waits for the running one to finish, up to 120 seconds per lock, and
-then fails with a busy error rather than run alongside it; the player controller's own commands wait
-for it the same way. The queue's own pause and clear take no lock: they act at once, also while a
-play action holds it. A stop takes the lock like a play action, and so does the stop that stands in
-for a pause on a player without one and the stop a clear starts for a queue that plays. A next or
-previous that still starts its item gives the lock up for a stop, a pause or a further step (see
-below). The lookup of what a play request plays (a big artist, playlist or folder fetched through a
-throttled provider can take minutes) runs under that lock, so it has a deadline of its own
-(`PLAY_REQUEST_RESOLVE_TIMEOUT`), which starts once the request holds the lock: the wait for a
-running command does not count. When it runs out the request fails and releases the lock, and that
-of the group holding the player, before it has changed the queue, so the queue keeps its items,
-enqueued items, shuffle state and playback. The deadline does not cover filling the managed pool of
-a queue that stays dynamic, which fetches the tracks of each new source once the queue's sources are
-stored. The next-track handover takes the same lock and only checks the queue once it holds it, so a
-track handed to the player after a wait is still the one that follows the playing one. Queue edits
-(moves, deletes, refills) do not take the lock, so the handover checks the queue again once the
-player has the track, and hands over the real next track when an edit changed it meanwhile.
-While an action is in progress an "action in progress" flag is surfaced on the queue and reported to
-subscribers. A command that starts a queue that does not play raises it already while it waits for
-the queue's player, or the members of its group, to start up at their power control.
+queue do not deadlock. A request waits for the running one to finish, up to 120 seconds per lock,
+and then fails with a busy error rather than run alongside it; the player controller's own commands
+wait for it the same way. The queue's own pause and clear take no lock: they act at once, also while
+a play action holds it. A stop takes the lock like a play action, and so does the stop that stands
+in for a pause on a player without one and the stop a clear starts for a queue that plays. A next or
+previous that still starts its item, and any start that still loads what it plays, gives the lock up
+for a command that takes its place (see below). The lookup of what a play request plays (a big
+artist, playlist or folder fetched through a throttled provider can take minutes) runs under that
+lock, so it has a deadline of its own (`PLAY_REQUEST_RESOLVE_TIMEOUT`), which starts once the
+request holds the lock: the wait for a running command does not count. When it runs out the request
+fails and releases the lock, and that of the group holding the player, before it has changed the
+queue, so the queue keeps its items, enqueued items, shuffle state and playback. The deadline does
+not cover filling the managed pool of a queue that stays dynamic, which fetches the tracks of each
+new source once the queue's sources are stored. The next-track handover takes the same lock and only
+checks the queue once it holds it, so a track handed to the player after a wait is still the one
+that follows the playing one. Queue edits (moves, deletes, refills) do not take the lock, so the
+handover checks the queue again once the player has the track, and hands over the real next track
+when an edit changed it meanwhile. While an action is in progress an "action in progress" flag is
+surfaced on the queue and reported to subscribers. A command that starts a queue that does not play
+raises it already while it waits for the queue's player, or the members of its group, to start up at
+their power control.
 
 A per-queue transitioning flag guards the window during track changes, so concurrent
 player-update callbacks are skipped while a queue is mid-transition. A load that shuffles prepares
@@ -362,6 +363,33 @@ one of them starts something. When none does, as for a seek that is refused, or 
 gives up on a busy player, the queue follows its player again. Media that is only enqueued (*add*,
 *next*, *replace next*) leaves a step in place, and a clear stops the queue, also when it is idle
 and only about to play the item of a step.
+
+A start that still loads what it plays (`LoadingStart`) is not final either, as nothing of it went
+to the player yet. That is the lookup of what a play request plays, and then the load of the item
+to start at, which waits for the audio of a music service. A stop, a pause, a power off, a next or
+previous that has an item to go to, other media or another item that is played, another source, and
+a queue that moves to the player take its place at once, and it ends when the player is detached.
+The command it belonged to ends without an error (`StartDropped`). During the lookup the queue has
+not changed yet, and the command acts on what the queue plays. During the load the queue moves to
+the item, as for a step that is dropped, and the command acts on that: a stop and a pause halt the
+queue at the position the item was to start at, and a next goes on from it. A next that has no item
+to go to waits for a request that adds items and goes to those. It does nothing for a request that
+plays, as it is not meant for the new items. A play, a resume and a seek wait for the start, as they
+play the same item, and so does what the server plays on by itself.
+
+A command that can start playback (`PlayAction`) is known from its arrival, by the players it is
+for, so it also gives way while it still looks something up or waits for its turn. A command takes
+the place of those that arrived before it, never of a later one: of two picks the last one plays,
+however long their lookups take. Only a play, a resume, a seek, a next and a previous leave a start
+that still waits in place. A request that only enqueues its media starts nothing and is never
+dropped. One without an option does what the default for its media type says. Its media names that
+type, so it is known from its arrival as well whether it starts something, and on which queue. The
+player is only powered on, and the access to a group only asked for, once an item is found. Only a
+request that mixes types or plays a plain url has to wait for the lookup of its first item. Until
+then it gives way like one that plays (`RequestDropped`), and when it turns out to only enqueue, its
+media still goes in, behind the command that took its place. Filling the managed pool of a queue
+that becomes dynamic is not broken off, as the queue has its new sources by then: the request goes
+on to the end of that, and then starts nothing.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
