@@ -40,6 +40,8 @@ from music_assistant.controllers.statistics.queries import (
     PLAY_EVENTS_QUERY,
     PLAY_HISTORY_EVENT_TYPE_SQL,
     PLAY_HISTORY_EVENT_TYPES,
+    PLAY_HISTORY_EXCLUDED_CTE,
+    PLAY_HISTORY_HIDDEN_FILTER,
     PLAY_SECONDS,
     TRACK_ARTISTS_CTE,
     TRACK_HISTORY_CTE,
@@ -260,7 +262,7 @@ class TimeSeriesMixin(_StatisticsBase):
 
         if group_by == "artist":
             query = f"""
-                WITH {TRACK_ARTISTS_CTE}, artist_plays AS (
+                WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}, artist_plays AS (
                     SELECT
                         track_artists.play_count,
                         track_artists.item_id AS artist_item_id,
@@ -320,7 +322,7 @@ class TimeSeriesMixin(_StatisticsBase):
             """
         else:
             query = f"""
-                WITH {TRACK_HISTORY_CTE}, genre_plays AS (
+                WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_HISTORY_CTE}, genre_plays AS (
                     SELECT
                         history_tracks.play_count,
                         genres.item_id,
@@ -458,6 +460,7 @@ class TimeSeriesMixin(_StatisticsBase):
             )
 
         query = f"""
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}
             SELECT
                 bucket % 24 AS hour,
                 (bucket / 24 + 3) % 7 AS weekday,
@@ -470,6 +473,7 @@ class TimeSeriesMixin(_StatisticsBase):
                     AND timestamp >= :cutoff_timestamp
                     AND timestamp < :end_timestamp
                     AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
+                    AND {PLAY_HISTORY_HIDDEN_FILTER}
                 GROUP BY bucket
             )
             GROUP BY hour, weekday

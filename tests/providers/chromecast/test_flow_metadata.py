@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.providers.chromecast.constants import MASS_APP_ID
 from music_assistant.providers.chromecast.player import ChromecastPlayer
 
 FLOW_URL = "http://mass:8097/flow/s1/q1/i1/p1.flac"
@@ -62,6 +63,19 @@ async def _sent_metadata(fake: Any) -> list[dict[str, Any]]:
     fake.on_player_media_updated()
     if fake.mass.create_task.called:
         await fake.mass.create_task.call_args[0][0]
+    return [
+        call.kwargs["data"]["customData"]["metadata"]
+        for call in fake.cc.media_controller.send_message.call_args_list
+    ]
+
+
+async def _sent_after_status(fake: Any) -> list[dict[str, Any]]:
+    """Return the metadata of every message the player sends for a status of its receiver."""
+    fake.mass.create_task.reset_mock()
+    fake.cc.media_controller.send_message.reset_mock()
+    fake._handle_media_status(fake.cc.media_controller.status)
+    for call in fake.mass.create_task.call_args_list:
+        await call.args[0]
     return [
         call.kwargs["data"]["customData"]["metadata"]
         for call in fake.cc.media_controller.send_message.call_args_list
@@ -122,6 +136,37 @@ async def test_flow_metadata_follows_a_track_that_starts_over() -> None:
     await fake.mass.create_task.call_args[0][0]
     data = fake.cc.media_controller.send_message.call_args.kwargs["data"]
     assert data["customData"]["metadata"]["sectionStartTimeInMedia"] == 380
+
+
+async def test_a_receiver_gets_the_track_once_it_plays_the_stream_it_loaded() -> None:
+    """
+    The track goes to the receiver when it starts to play, also after a seek in that track.
+
+    The media it loads names no track, and the receiver plays it only some time after.
+    """
+    fake = _fake_flow_player()
+    fake.update_state = MagicMock()
+    fake._attr_source_list = []
+    fake._media_error_reported = False
+    fake._launch_app = AsyncMock()
+    fake._pending_volume = None
+    fake._app_track_change_task_id = "cast_app_track_change_test"
+    fake._provider = MagicMock()
+    fake._provider.mass.streams.resolve_stream_url = AsyncMock(return_value=FLOW_URL)
+    status = fake.cc.media_controller.status
+    status.content_id = FLOW_URL
+    fake.cc.app_id = MASS_APP_ID
+    status.player_is_paused = False
+    await _sent_metadata(fake)
+    media = PlayerMedia(uri="library://track/2", title="Music Assistant", queue_item_id="i2")
+
+    await fake.play_media(media)
+    status.player_is_playing, status.player_is_idle = False, True
+    assert await _sent_after_status(fake) == []
+    status.player_is_playing, status.player_is_idle = True, False
+    (metadata,) = await _sent_after_status(fake)
+    assert metadata["title"] == "Track 2"
+    assert await _sent_after_status(fake) == []
 
 
 @pytest.mark.parametrize(

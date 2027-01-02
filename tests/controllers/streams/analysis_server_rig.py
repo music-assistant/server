@@ -232,6 +232,7 @@ class _Rig:
         config: _Config,
         url: str,
         http_session: aiohttp.ClientSession,
+        timers: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]],
     ) -> None:
         self.controller = controller
         self.config = config
@@ -240,6 +241,8 @@ class _Rig:
         self.now: float = controller.mass.loop.time()
         self.url = url
         self.http_session = http_session
+        # per id: the call of a timer of the server that is set, which fire_timer() makes
+        self.timers = timers
         self.provider = _EchoProvider(controller.mass)
         self.other = _OtherProvider(controller.mass)
         self.paired = self.pool.add_worker(WORKER_ID, "Worker")
@@ -266,6 +269,17 @@ class _Rig:
         worker = await self.connect(providers)
         await _until(lambda: len(self.pool.connections_of(WORKER_ID)) > links)
         return worker
+
+    async def disconnect(self) -> None:
+        """Close every link of the worker and wait until the pool holds none of them."""
+        for worker in self.workers:
+            await worker.link.close()
+        await _until(lambda: not self.pool.connections_of(WORKER_ID))
+
+    def fire_timer(self, task_id: str) -> None:
+        """Let a timer of the server that is set go off now."""
+        target, args = self.timers.pop(task_id)
+        target(*args)
 
     def stored_for(self) -> list[str]:
         """Return the provider of every analysis that was stored, in order."""
@@ -324,7 +338,15 @@ async def rig() -> AsyncIterator[_Rig]:
         tasks.append(asyncio.ensure_future(coro))
         return tasks[-1]
 
+    timers: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {}
+
+    def _call_later(_delay: float, target: Callable[..., Any], *args: Any, task_id: str) -> None:
+        timers[task_id] = (target, args)
+
     mass.create_task = _create_task
+    # a timer of the server goes off when a test fires it
+    mass.call_later = _call_later
+    mass.cancel_timer = lambda task_id: timers.pop(task_id, None)
     # ahead of the real clock, so that no deadline of a session passes by itself
     mass.loop.time.return_value = asyncio.get_running_loop().time() + 1000
     mass.config = config = _Config()
@@ -344,7 +366,7 @@ async def rig() -> AsyncIterator[_Rig]:
         app.router.add_route(method, path, handler)
     app.router.add_get("/info", _handle_info)
     async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
-        rig = _Rig(controller, config, str(server.make_url("")), http_session)
+        rig = _Rig(controller, config, str(server.make_url("")), http_session, timers)
         providers = {DOMAIN: rig.provider, OTHER: rig.other}
         mass.get_providers.return_value = list(providers.values())
         mass.get_provider.side_effect = lambda provider_id, **_: providers.get(provider_id)

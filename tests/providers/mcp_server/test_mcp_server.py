@@ -381,6 +381,51 @@ async def test_guest_refused_on_write_tool(mass: MusicAssistant) -> None:
     set_favorite.assert_not_awaited()
 
 
+async def test_hide_and_show_in_statistics(mass: MusicAssistant, admin_token: str) -> None:
+    """hide_from_statistics and show_in_statistics hide and restore a track."""
+    track = _track("42", "Hidden Song")
+    with (
+        patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=track)),
+        patch.object(mass.statistics, "hide_track", AsyncMock()) as hide_track,
+        patch.object(mass.statistics, "show_track", AsyncMock()) as show_track,
+    ):
+        uri = "library://track/42"
+        response = await _post(mass, _call("hide_from_statistics", {"uri": uri}), admin_token)
+        result = _body(response)["result"]
+        assert not result["isError"]
+        assert json_loads(result["content"][0]["text"]) == {"hidden": True, "uri": uri}
+        hide_track.assert_awaited_once_with("42", "library", "Hidden Song")
+
+        response = await _post(mass, _call("show_in_statistics", {"uri": uri}), admin_token)
+        result = _body(response)["result"]
+        assert not result["isError"]
+        assert json_loads(result["content"][0]["text"]) == {"hidden": False, "uri": uri}
+        show_track.assert_awaited_once_with("42", "library")
+
+
+async def test_hide_in_statistics_rejects_non_track(mass: MusicAssistant, admin_token: str) -> None:
+    """hide_from_statistics returns an error when the URI points to a non-track item."""
+    album = Playlist(item_id="1", provider="library", name="An Album", provider_mappings=set())
+    with patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=album)):
+        response = await _post(
+            mass,
+            _call("hide_from_statistics", {"uri": "library://playlist/1"}),
+            admin_token,
+        )
+    result = _body(response)["result"]
+    assert result["isError"]
+    assert "Only tracks" in result["content"][0]["text"]
+
+
+async def test_hide_in_statistics_guest_refused(mass: MusicAssistant) -> None:
+    """A guest cannot call hide_from_statistics or show_in_statistics."""
+    guest = await mass.webserver.auth.create_user(username="stats-guest", role=UserRole.GUEST)
+    token = await mass.webserver.auth.create_token(guest, "test")
+    for tool in ("hide_from_statistics", "show_in_statistics"):
+        response = await _post(mass, _call(tool, {"uri": "library://track/1"}), token)
+        assert _body(response)["error"]["message"] == f"Unknown tool: {tool}"
+
+
 async def test_public_site_requires_token(mass: MusicAssistant) -> None:
     """Without a token the public site answers 401 with a bearer challenge."""
     await _create_admin(mass)

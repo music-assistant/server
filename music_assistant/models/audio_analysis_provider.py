@@ -303,6 +303,7 @@ class AudioAnalysisProvider(Provider):
         session_id: str,
         streamdetails: StreamDetails,
         audio_format: AudioFormat,
+        on_worker_only: bool = False,
     ) -> bool:
         """
         Start analysis for a new session.
@@ -312,6 +313,7 @@ class AudioAnalysisProvider(Provider):
         :param session_id: Session ID created by the AudioAnalysisController.
         :param streamdetails: The stream details for the item being analyzed.
         :param audio_format: PCM format of the audio stream.
+        :param on_worker_only: Decline the session when no analysis worker takes it.
         """
         if self.unloading:
             # The controller snapshots providers up front and awaits between them, so a
@@ -351,8 +353,9 @@ class AudioAnalysisProvider(Provider):
                 session.worker = worker
                 self._sessions[session_id] = session
                 return True
-        if not self.analyses_locally:
-            # declined without a failure: a later play of the item is offered to a worker again
+        if on_worker_only or not self.analyses_locally:
+            # declined without a failure: a later play or scan of the item is offered to a
+            # worker again
             return False
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False

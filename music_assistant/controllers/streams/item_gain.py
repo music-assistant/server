@@ -53,19 +53,19 @@ class ItemGain:
         self,
         start_gain: float,
         target_loudness: float | None = None,
-        album_estimate: float | None = None,
+        estimate: float | None = None,
     ) -> None:
         """
         Initialize the gain of an item.
 
         :param start_gain: Gain in dB from the first sample of the item.
         :param target_loudness: The target loudness in LUFS the gain was chosen for.
-        :param album_estimate: Gain in dB estimated for the album the item plays as part of,
-            if its start gain follows from one.
+        :param estimate: Gain in dB that the loudness estimated for the item, or for the album it
+            plays as part of, asks for. None when it starts at the fixed gain.
         """
         self.start_gain = start_gain
         self.target_loudness = target_loudness
-        self.album_estimate = album_estimate
+        self.estimate = estimate
         self.correction: GainCorrection | None = None
         # the one correction is installed
         self.corrected = False
@@ -73,6 +73,16 @@ class ItemGain:
         self._furthest = -1
         # the rolling buffer positions are counted in, for an item that has no seekable positions
         self._rolling_buffer: weakref.ReferenceType[object] | None = None
+
+    @property
+    def loudness(self) -> float | None:
+        """Return the loudness in LUFS the item is taken to have, None while nobody knows."""
+        gain = self.estimate
+        if self.corrected:
+            gain = self.correction.gain if self.correction else self.start_gain
+        if gain is None or self.target_loudness is None:
+            return None
+        return self.target_loudness - gain
 
     def gain_at(self, position: float) -> float:
         """
@@ -231,21 +241,19 @@ class ItemGains:
         return self._gains.get(id(streamdetails))
 
     def get_or_create(
-        self, streamdetails: StreamDetails, start_gain: float, album_estimate: float | None = None
+        self, streamdetails: StreamDetails, start_gain: float, estimate: float | None = None
     ) -> ItemGain:
         """
         Return the gain of an item, giving it one that starts at the given gain when it has none.
 
         :param streamdetails: The stream details of the item.
         :param start_gain: Gain in dB the item plays at from its first sample, if it has no gain.
-        :param album_estimate: Gain in dB estimated for the album the item plays as part of,
-            if that start gain follows from one.
+        :param estimate: Gain in dB that the loudness estimated for the item, or for the album it
+            plays as part of, asks for, if that start gain follows from one.
         """
         key = id(streamdetails)
         if (gain := self._gains.get(key)) is None:
-            gain = self._gains[key] = ItemGain(
-                start_gain, streamdetails.target_loudness, album_estimate
-            )
+            gain = self._gains[key] = ItemGain(start_gain, streamdetails.target_loudness, estimate)
             weakref.finalize(streamdetails, self._gains.pop, key, None)
         return gain
 

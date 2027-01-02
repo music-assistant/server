@@ -10,6 +10,7 @@ from .messages import (
     VisualizerFrame,
     VisualizerMessage,
     VisualizerReset,
+    VisualizerTrack,
     VisualizerType,
 )
 from .relay import VisualizerRelay
@@ -22,5 +23,6 @@ __all__ = (
     "VisualizerRelay",
     "VisualizerReset",
     "VisualizerSource",
+    "VisualizerTrack",
     "VisualizerType",
 )

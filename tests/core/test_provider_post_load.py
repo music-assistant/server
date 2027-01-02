@@ -12,6 +12,7 @@ from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.plugin import PluginProvider
 from tests.common import use_real_create_task
+from tests.controllers.streams.analysis_server_rig import _EchoProvider
 
 
 class _Provider(PluginProvider):
@@ -74,6 +75,24 @@ async def test_post_load_runs_every_step() -> None:
     assert provider.initialized.is_set()
     assert mass.get_provider_ready_event("test").is_set()
     cast("AsyncMock", mass.run_provider_discovery).assert_awaited_once_with("test--1")
+
+
+async def test_audio_analysis_provider_is_reported_to_the_analysis_controller() -> None:
+    """The analysis controller is told of an audio analysis provider that loaded, and of no other."""
+    mass = _mass()
+    mass.streams = MagicMock()
+    on_provider_loaded = mass.streams.audio_analysis.on_provider_loaded = AsyncMock()
+    plugin = _provider(mass)
+    await mass._register_loaded_provider(plugin, plugin.config)
+    on_provider_loaded.assert_not_awaited()
+    analyzer = _EchoProvider(mass)
+    analyzer.manifest.name = analyzer.config.name = "Echo"
+
+    await mass._register_loaded_provider(analyzer, analyzer.config)
+
+    on_provider_loaded.assert_awaited_once_with(analyzer)
+    # let the post load steps of both providers run
+    await asyncio.sleep(0)
 
 
 async def test_failing_post_load_still_runs_the_remaining_steps() -> None:

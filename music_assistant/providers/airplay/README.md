@@ -378,6 +378,12 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
      [Lost Stream Recovery](#lost-stream-recovery)): it leaves the group and re-joins it later.
      The start still fails as a whole when the leader, a speaker of a set (a stereo pair, the
      HomePods of an Apple TV) or every member fails
+   - Connects a player that plays alone once more, after `AIRPLAY_RECONNECT_DELAY`, when the
+     receiver reset or refused the connection while it was being set up: a Samsung speaker that
+     still plays from another sender drops that sender and takes the new connection down with
+     it. A receiver that does not answer, or that answers with a refusal (a password, a
+     pairing), fails the start at once. No audio was asked for yet at that point, and the start
+     still holds the lock of the player, so a stop given meanwhile comes after it
    - Wires each member's ffmpeg into its persistent CLI stdin and starts feeding audio
    - Waits until every member's binary confirms the feed flowing (`[STATUS] audio`),
      then sends one shared audible start instant with an anchor lead
