@@ -26,12 +26,13 @@ SAVE_MIN_INTERVAL_SECONDS since the last save, plus an unconditional flush
 on close.
 
 The index does not hold an embedding as it is stored. Lossy encoding moves an
-embedding along a few fixed directions (format_directions.npy), and with those
-left in, the tracks of one file format rank together. They are taken out of
-every embedding that enters the index and of every query. Embeddings with and
-without them, or with other directions taken out, must never share an index:
-that is what the tag in the file names is for. Files under another name are
-removed on load, and the next rebuild fills the index from the stored analyses.
+embedding along a few fixed directions (format_directions.npy, made by
+scripts/fit_clap_format_directions.py), and with those left in, the tracks of
+one file format rank together. They are taken out of every embedding that enters
+the index and of every query. Embeddings with and without them, or with other
+directions taken out, must never share an index: that is what the tag in the
+file names is for. Files under another name are removed on load, and the next
+rebuild fills the index from the stored analyses.
 """
 
 from __future__ import annotations
@@ -308,7 +309,7 @@ class ClapIndex:
             stale = [
                 path
                 for path in Path(self._mass.storage_path).glob(f"{self._filename_stem}*")
-                if path not in (self._index_path, self._keys_path)
+                if path.is_file() and path not in (self._index_path, self._keys_path)
             ]
             for path in stale:
                 path.unlink(missing_ok=True)
