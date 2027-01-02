@@ -643,19 +643,22 @@ class MediaResolver:
         if library_item is None:
             return None
         for collection in library_item.metadata.collections or []:
-            try:
-                media_collection = await self.mass.music.audiobooks.get_collection(
-                    get_collection_item_id(
-                        collection.title,
-                        MediaType.AUDIOBOOK,
-                        collection.provider_instance,
-                        collection.parents,
+            titles = [*collection.parents, collection.title]
+            # a finished subseries continues with the series above it
+            while titles:
+                title = titles.pop()
+                try:
+                    media_collection = await self.mass.music.audiobooks.get_collection(
+                        get_collection_item_id(
+                            title, MediaType.AUDIOBOOK, collection.provider_instance, titles
+                        )
                     )
-                )
-            except MediaNotFoundError:
-                continue
-            if next_book := await self._next_unplayed_book(media_collection, library_item, userid):
-                return next_book
+                except MediaNotFoundError:
+                    continue
+                if next_book := await self._next_unplayed_book(
+                    media_collection, library_item, userid
+                ):
+                    return next_book
         return None
 
     async def get_author_narrator_audiobooks(
@@ -692,11 +695,11 @@ class MediaResolver:
         books_with_collection: dict[str, set[str]] = {}  # book_item_id: {collection_ids}
         for book in audiobooks:
             for media_item_collection in book.metadata.collections or []:
+                # the outermost series has the order of all those nested in it
                 collection_item_id = get_collection_item_id(
-                    media_item_collection.title,
+                    [*media_item_collection.parents, media_item_collection.title][0],
                     MediaType.AUDIOBOOK,
                     media_item_collection.provider_instance,
-                    media_item_collection.parents,
                 )
                 if collection_item_id not in collection_item_ids:
                     collection_item_ids.append(collection_item_id)
@@ -764,7 +767,8 @@ class MediaResolver:
         userid: str | None,
     ) -> Audiobook | None:
         """Return the first not fully played book after `current` in the given collection."""
-        books = [x for x in collection.items if isinstance(x, Audiobook)]
+        # several subseries may hold the same book
+        books = list({x.item_id: x for x in flatten_collection(collection.items)}.values())
         current_index = next(
             (idx for idx, x in enumerate(books) if x.item_id == current.item_id), None
         )
@@ -1077,10 +1081,12 @@ class MediaResolver:
             if collection_item_media_type != MediaType.AUDIOBOOK:
                 self.logger.error("Collections are only available for audiobooks.")
                 return []
+            # a listing may show only some of the books, and not in the order of the series
+            listed_ids = {x.item_id for x in collection_items}
+            collection = await self.mass.music.audiobooks.get_collection(media_item.item_id)
+            books = [x for x in flatten_collection(collection.items) if x.item_id in listed_ids]
             book: Audiobook | None = None
-            for item in collection_items:
-                if TYPE_CHECKING:
-                    assert isinstance(item, Audiobook)
+            for item in books:
                 # enqueue the first not fully finished audiobook
                 fully_played, resume_position_ms = await self.mass.music.get_resume_position(
                     item, userid=userid
@@ -1091,8 +1097,8 @@ class MediaResolver:
                     book = item
                     break
             if book is None:
-                if collection_items:
-                    return [ResolvedItem(collection_items[0])]
+                if books:
+                    return [ResolvedItem(books[0])]
                 return []
             return [ResolvedItem(book)]
 

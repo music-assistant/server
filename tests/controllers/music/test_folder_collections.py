@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch
+from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -27,7 +27,12 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import CONF_LOG_LEVEL, CONF_PROVIDERS, DB_TABLE_MEDIA_PROGRESS
-from music_assistant.helpers.collections import CollectionPath, get_collection_path_from_item_id
+from music_assistant.controllers.player_queues.media_resolver import MediaResolver
+from music_assistant.helpers.collections import (
+    CollectionPath,
+    flatten_collection,
+    get_collection_path_from_item_id,
+)
 from music_assistant.models.music_provider import MusicProvider
 from tests.common import set_music_source_access
 
@@ -419,6 +424,146 @@ async def test_audiobook_folders_next_to_a_series(mass: MusicAssistant) -> None:
     folder = opened[f"audiobook___{ACCOUNT_A}___Saga"]
     assert [x.name for x in folder.items] == ["Part 1", "Book 2", "Book 3"]
     assert (folder.metadata.duration, folder.metadata.in_progress) == (70, True)
+
+
+async def test_nested_series_is_placed_by_its_first_book(mass: MusicAssistant) -> None:
+    """A nested series sits among the books of its parent, at every level."""
+    books: tuple[tuple[str, str, str | None, list[float | str | None]], ...] = (
+        ("Book 10", "Saga", "10", []),
+        ("Book 1", "Saga", "1", []),
+        ("Book 4", "Saga", "4", []),
+        ("No number", "Saga", None, []),
+        ("Book 3", "Arc", "2", ["3"]),
+        ("Book 2", "Arc", "1", ["2"]),
+        ("Book 11", "Late Arc", "1", ["11"]),
+        ("Extra", "Unplaced", "1", [None]),
+        ("Book 2b", "Inner Arc", "1", ["2.5", "1.5"]),
+    )
+    for name, title, sequence, parent_sequences in books:
+        entry = MediaItemCollection(
+            title=title,
+            parents=["Saga", "Arc"][: len(parent_sequences)],
+            provider_instance=ACCOUNT_A,
+            sequence=sequence,
+            parent_sequences=parent_sequences,
+        )
+        await mass.music.audiobooks.add_item_to_library(_item(Audiobook, name, [entry]))
+
+    saga = await mass.music.audiobooks.get_collection(f"audiobook___{ACCOUNT_A}___Saga")
+
+    assert [x.name for x in saga.items] == [
+        "Unplaced",
+        "Book 1",
+        "Arc",
+        "Book 4",
+        "Book 10",
+        "Late Arc",
+        "No number",
+    ]
+    assert [x.name for x in flatten_collection(saga.items)][2:5] == ["Book 2", "Book 2b", "Book 3"]
+
+
+@pytest.mark.parametrize(
+    ("played", "expected", "expected_next"),
+    [
+        ([], "Book 1", "Book 2"),
+        (["Book 1"], "Book 2", "Book 5"),
+        (["Book 1", "Book 2"], "Book 5", "Book 3"),
+        (["Book 1", "Book 2", "Book 5"], "Book 3", "Book 4"),
+        (["Book 1", "Book 2", "Book 3", "Book 4", "Book 5"], "Book 1", None),
+    ],
+)
+async def test_playing_a_series_finishes_a_nested_one_first(
+    mass: MusicAssistant, played: list[str], expected: str, expected_next: str | None
+) -> None:
+    """The first unplayed book starts, the same from the library listing as from the series."""
+    # by title, the nested series sort the other way round
+    for name, title in (
+        ("Book 1", "Zeta"),
+        ("Book 2", "Zeta"),
+        ("Book 3", "Alpha"),
+        ("Book 4", "Alpha"),
+        ("Book 5", "Zeta"),
+    ):
+        entry = MediaItemCollection(
+            title=title,
+            parents=["Saga"],
+            provider_instance=ACCOUNT_A,
+            sequence=name[-1],
+            parent_sequences=[name[-1]],
+        )
+        await mass.music.audiobooks.add_item_to_library(_item(Audiobook, name, [entry]))
+    (listed,) = await mass.music.audiobooks.library_items(collapse_collections=True)
+    assert isinstance(listed, MediaCollection)
+    opened = await mass.music.audiobooks.get_collection(listed.item_id)
+    resolver = MediaResolver(MagicMock(mass=mass))
+
+    with patch.object(
+        mass.music,
+        "get_resume_position",
+        AsyncMock(side_effect=lambda book, userid=None: (book.name in played, 0)),  # noqa: ARG005
+    ):
+        started = [(await resolver._resolve_media_items(x))[0].item for x in (listed, opened)]
+        following = [await resolver.get_next_audiobook(cast("Audiobook", x)) for x in started]
+        # as an author page lists it, with only the books of that author
+        listed.items = UniqueList(x for x in listed.items if x.name == "Book 4")
+        (by_author,) = await resolver._resolve_media_items(listed)
+
+    assert [x.name for x in started] == [expected, expected]
+    assert [x and x.name for x in following] == [expected_next, expected_next]
+    assert by_author.item.name == "Book 4"
+
+
+async def test_playing_an_author_follows_the_nested_order(mass: MusicAssistant) -> None:
+    """The books of a nested series play at its place in the larger one."""
+    arc = MediaItemCollection(
+        title="Arc",
+        parents=["Saga"],
+        provider_instance=ACCOUNT_A,
+        sequence="1",
+        parent_sequences=["2"],
+    )
+    # by name, the nested book is listed first
+    for name, entry in (
+        ("Arc book", arc),
+        (
+            "First book",
+            MediaItemCollection(title="Saga", provider_instance=ACCOUNT_A, sequence="1"),
+        ),
+        ("Last book", MediaItemCollection(title="Saga", provider_instance=ACCOUNT_A, sequence="3")),
+    ):
+        await mass.music.audiobooks.add_item_to_library(_item(Audiobook, name, [entry]))
+    books = await mass.music.audiobooks.library_items(summary=False)
+    resolver = MediaResolver(MagicMock(mass=mass))
+
+    with patch.object(mass.music.artists, "audiobooks", AsyncMock(return_value=books)):
+        played = await resolver.get_author_narrator_audiobooks(MagicMock(), None)
+
+    assert [x.name for x in books] == ["Arc book", "First book", "Last book"]
+    assert [x.name for x in played] == ["First book", "Arc book", "Last book"]
+
+
+async def test_nested_series_sorts_like_a_flat_one(mass: MusicAssistant) -> None:
+    """A nested series orders its numbers and texts the way the database orders a series."""
+    for sequence in ("10a", "01", "1-3", "2", "b", "1e1", "9", None):
+        entries = [
+            MediaItemCollection(title="Flat", sequence=sequence),
+            MediaItemCollection(
+                title="Arc",
+                parents=["Saga"],
+                provider_instance=ACCOUNT_A,
+                sequence=sequence,
+                parent_sequences=["1"],
+            ),
+        ]
+        await mass.music.audiobooks.add_item_to_library(
+            _item(Audiobook, f"Book {sequence}", entries)
+        )
+
+    flat = await mass.music.audiobooks.get_collection("audiobook___Flat")
+    saga = await mass.music.audiobooks.get_collection(f"audiobook___{ACCOUNT_A}___Saga")
+
+    assert [x.name for x in flatten_collection(saga.items)] == [x.name for x in flat.items]
 
 
 async def test_collection_stored_without_a_type_is_a_series(mass: MusicAssistant) -> None:

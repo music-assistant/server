@@ -132,6 +132,8 @@ from music_assistant.helpers.collections import (
     get_collection_item_id,
     get_collection_path_from_item_id,
     merge_collections,
+    order_items_below,
+    place_subfolders,
 )
 from music_assistant.helpers.compare import compare_media_item
 from music_assistant.helpers.database import UNSET
@@ -1027,8 +1029,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         Get a collection and optionally search or page its items.
 
-        The subfolders of a folder come before its own items, each as a collection of all
-        items below it.
+        A subfolder of a folder is a collection of all items below it. It is placed among the
+        folder's own items by the first of its items, or before them if their sequence in the
+        folder is unknown.
 
         :param item_id: The collection ID.
         :param search: Only include items whose name contains this text, also those in a
@@ -1064,7 +1067,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         hidden_sources = self._hidden_sources()
         normalized_search = create_safe_string(search or "", True, True)
-        items: UniqueList[ItemCls | MediaCollection[ItemCls]] = UniqueList()
+        subfolders: list[MediaCollection[ItemCls]] = []
+        own_items: list[ItemCls] = []
         metadata = MediaCollectionMetadata()
         collection_type = CollectionType(db_rows[0]["collection_type"])
         for db_row in db_rows:
@@ -1084,13 +1088,19 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     if normalized_search in create_safe_string(x.name, True, True)
                 )
             if db_row["name"] is None:
-                items.extend(row_items)
+                own_items.extend(row_items)
             elif row_items:
-                items.append(
+                row_items = UniqueList(
+                    order_items_below(
+                        path._replace(titles=(*path.titles, db_row["name"])), row_items
+                    )
+                )
+                subfolders.append(
                     self._parse_collection_row(
                         db_row, row_items, hidden_sources, parents=path.titles
                     )
                 )
+        items = UniqueList(place_subfolders(path, subfolders, own_items))
         if offset or limit:
             items = UniqueList(items[offset : offset + limit] if limit else items[offset:])
         return MediaCollection[ItemCls | MediaCollection[ItemCls]](
