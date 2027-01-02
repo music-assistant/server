@@ -74,6 +74,7 @@ MC_CONTROL_SOURCE_IDS = [
     *MC_NETUSB_SOURCE_IDS,
     # tuner can be controlled, will change the station
     "tuner",
+    MC_SOURCE_CD,
 ]
 
 # for most sound modes we can just split at '_' and capitalize

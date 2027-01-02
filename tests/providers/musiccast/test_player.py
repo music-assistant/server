@@ -213,13 +213,23 @@ async def test_control_by_music_assistant_is_read_from_the_upnp_uri(
 
 
 @pytest.mark.parametrize(
-    ("zone_input", "power", "netusb_playback", "expected_state", "expected_elapsed_time"),
+    (
+        "zone_input",
+        "power",
+        "netusb_playback",
+        "cd_playback",
+        "expected_state",
+        "expected_elapsed_time",
+    ),
     [
-        pytest.param("spotify", "on", "play", PlaybackState.PLAYING, 42, id="net-playing"),
-        pytest.param("spotify", "on", "pause", PlaybackState.PAUSED, None, id="net-paused"),
-        pytest.param("spotify", "on", "stop", PlaybackState.IDLE, None, id="net-stopped"),
-        pytest.param("audio1", "on", "stop", PlaybackState.PLAYING, None, id="input"),
-        pytest.param("spotify", "standby", "play", PlaybackState.IDLE, None, id="standby"),
+        pytest.param("spotify", "on", "play", "stop", PlaybackState.PLAYING, 42, id="net-playing"),
+        pytest.param("spotify", "on", "pause", "stop", PlaybackState.PAUSED, None, id="net-paused"),
+        pytest.param("spotify", "on", "stop", "play", PlaybackState.IDLE, None, id="net-stopped"),
+        pytest.param("cd", "on", "stop", "play", PlaybackState.PLAYING, 17, id="cd-playing"),
+        pytest.param("cd", "on", "play", "pause", PlaybackState.PAUSED, None, id="cd-paused"),
+        pytest.param("cd", "on", "play", "stop", PlaybackState.PAUSED, None, id="cd-stopped"),
+        pytest.param("audio1", "on", "stop", "stop", PlaybackState.PLAYING, None, id="input"),
+        pytest.param("spotify", "standby", "play", "stop", PlaybackState.IDLE, None, id="standby"),
     ],
 )
 async def test_zone_state_maps_to_playback_state(
@@ -228,16 +238,20 @@ async def test_zone_state_maps_to_playback_state(
     zone_input: str,
     power: str,
     netusb_playback: str,
+    cd_playback: str,
     expected_state: PlaybackState,
     expected_elapsed_time: int | None,
 ) -> None:
-    """A net source reports its playback and position, a powered input always plays."""
+    """A net source or the CD reports its playback and position, a powered input always plays."""
     player = network.player("A___main")
     data = player.physical_device.device.data
     data.netusb_input = "spotify"
     data.netusb_playback = netusb_playback
     data.netusb_play_time = 42
     data.netusb_play_time_updated = datetime(2026, 11, 22, tzinfo=UTC)
+    data.cd_playback = cd_playback
+    data.cd_play_time = 17
+    data.cd_play_time_updated = datetime(2026, 11, 22, tzinfo=UTC)
     data.zones["main"].input = zone_input
     data.zones["main"].power = power
     player.upnp_update_helper = UpnpUpdateHelper(
@@ -252,24 +266,29 @@ async def test_zone_state_maps_to_playback_state(
 
 
 @pytest.mark.parametrize(
-    ("main_input", "netusb_playback", "expected_state"),
+    ("main_input", "netusb_playback", "cd_playback", "expected_state"),
     [
-        pytest.param("spotify", "play", MusicCastPlayerState.PLAYING, id="main-playing"),
-        pytest.param("spotify", "pause", MusicCastPlayerState.PAUSED, id="main-paused"),
-        pytest.param("spotify", "stop", MusicCastPlayerState.IDLE, id="main-stopped"),
-        pytest.param("audio1", "stop", MusicCastPlayerState.PLAYING, id="main-on-input"),
+        pytest.param("spotify", "play", "stop", MusicCastPlayerState.PLAYING, id="main-playing"),
+        pytest.param("spotify", "pause", "play", MusicCastPlayerState.PAUSED, id="main-paused"),
+        pytest.param("spotify", "stop", "play", MusicCastPlayerState.IDLE, id="main-stopped"),
+        pytest.param("cd", "stop", "play", MusicCastPlayerState.PLAYING, id="main-cd-playing"),
+        pytest.param("cd", "play", "pause", MusicCastPlayerState.PAUSED, id="main-cd-paused"),
+        pytest.param("cd", "play", "stop", MusicCastPlayerState.PAUSED, id="main-cd-stopped"),
+        pytest.param("audio1", "stop", "stop", MusicCastPlayerState.PLAYING, id="main-on-input"),
     ],
 )
-def test_zone_on_main_sync_follows_the_net_playback_of_main(
+def test_zone_on_main_sync_follows_the_playback_of_main(
     network: MusicCastNetwork,
     main_input: str,
     netusb_playback: str,
+    cd_playback: str,
     expected_state: MusicCastPlayerState,
 ) -> None:
-    """A zone synced to main pauses and stops with the net source main plays."""
+    """A zone synced to main pauses and stops with the net source or CD main plays."""
     data = network.player("A___main").physical_device.device.data
     data.netusb_input = "spotify"
     data.netusb_playback = netusb_playback
+    data.cd_playback = cd_playback
     data.zones["main"].input = main_input
     data.zones["zone2"].input = "main_sync"
 
@@ -321,14 +340,14 @@ async def test_next_track_refreshes_the_cached_upnp_media_info(
         pytest.param(
             "server",
             True,
-            ("http://ma:8097/single/session/pl_living/item/A___main.flac", None),
+            ("http://ma:8097/single/session/pl_living/item/A___main.flac", None, None),
             None,
             id="server-plays-music-assistant",
         ),
         pytest.param(
             "spotify",
             False,
-            ("A___main_spotify", "Song"),
+            ("A___main_spotify", "Song", 180),
             "mc_link",
             id="server-plays-own-source",
         ),
@@ -339,7 +358,7 @@ async def test_group_client_shows_what_its_server_plays(
     monkeypatch: pytest.MonkeyPatch,
     server_input: str,
     server_controlled_by_mass: bool,
-    expected_media: tuple[str, str | None],
+    expected_media: tuple[str, str | None, int | None],
     expected_source: str | None,
 ) -> None:
     """A client of a MusicCast group shows the media of its server, not its own."""
@@ -349,6 +368,7 @@ async def test_group_client_shows_what_its_server_plays(
     server_data = server.physical_device.device.data
     server_data.netusb_input = server_input
     server_data.netusb_track = "Song"
+    server_data.netusb_total_time = 180
     server_data.zones["main"].input = server_input
     server.upnp_update_helper = UpnpUpdateHelper(
         last_poll=time.time(),
@@ -363,7 +383,11 @@ async def test_group_client_shows_what_its_server_plays(
     await client.set_dynamic_attributes()
 
     assert client.current_media is not None
-    assert (client.current_media.uri, client.current_media.title) == expected_media
+    assert (
+        client.current_media.uri,
+        client.current_media.title,
+        client.current_media.duration,
+    ) == expected_media
     assert client._attr_active_source == expected_source
 
 
@@ -495,6 +519,33 @@ async def test_input_without_metadata_drops_the_previous_media(
     assert player.current_media.artist is None
     assert player.current_media.album is None
     assert player.current_media.image_url is None
+
+
+async def test_the_cd_shows_the_track_it_plays(
+    network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CD drive shows the track, artist, album and duration the disc reports."""
+    player = network.player("A___main")
+    data = player.physical_device.device.data
+    data.zones["main"].input = "cd"
+    data.cd_track = "Song"
+    data.cd_artist = "Artist"
+    data.cd_album = "Album"
+    data.cd_total_time = 180
+    player.upnp_update_helper = UpnpUpdateHelper(
+        last_poll=time.time(), controlled_by_mass=False, current_uri=None
+    )
+    monkeypatch.setattr(player, "update_state", MagicMock())
+
+    await player.set_dynamic_attributes()
+
+    assert player.current_media is not None
+    assert (
+        player.current_media.title,
+        player.current_media.artist,
+        player.current_media.album,
+        player.current_media.duration,
+    ) == ("Song", "Artist", "Album", 180)
 
 
 @pytest.mark.parametrize(
