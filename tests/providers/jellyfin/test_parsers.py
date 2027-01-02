@@ -3,7 +3,7 @@
 import json
 import logging
 import pathlib
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import aiofiles
@@ -97,6 +97,15 @@ async def test_parse_tracks(
     # sort external Ids to ensure they are always in the same order for snapshot testing
     parsed["external_ids"]
     assert snapshot == parsed
+
+
+@pytest.mark.parametrize("parse", [parse_artist, parse_album, parse_track])
+async def test_parse_without_provider_ids(
+    parse: Callable[..., Any], connection: Connection
+) -> None:
+    """Test an item that comes without the ProviderIds key is parsed without external ids."""
+    item = {"Id": "1", "Name": "Name", "ImageTags": {}, "ArtistItems": [], "CanDownload": True}
+    assert not parse(_LOGGER, "xx-instance-id-xx", connection, item).external_ids
 
 
 async def test_parse_loudness_from_fixture() -> None:
