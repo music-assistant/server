@@ -91,7 +91,15 @@ async def _insert_plays(mass: MusicAssistant, user: User, timestamps: tuple[str,
 async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) -> None:
     """All statistics mixins retain their registered commands, parameters and scopes."""
     expected_parameters = {
-        "statistics/top_items": ("media_type", "period", "limit", "timezone", "users", "all_users"),
+        "statistics/top_items": (
+            "media_type",
+            "period",
+            "limit",
+            "timezone",
+            "users",
+            "all_users",
+            "latest_first",
+        ),
         "statistics/genre_distribution": ("period", "limit", "timezone", "users", "all_users"),
         "statistics/plays_over_time": ("period", "granularity", "timezone", "users", "all_users"),
         "statistics/listening_activity": ("period", "timezone", "users", "all_users"),
@@ -172,6 +180,38 @@ async def test_top_items_counts_history_not_media_progress(mass: MusicAssistant)
     assert len(results) == 1
     assert results[0].item.item_id == "track-1"
     assert results[0].play_count == 1
+
+
+async def test_top_items_can_list_the_latest_first(mass: MusicAssistant) -> None:
+    """Finished audiobooks are listed latest first when asked for, each of them once."""
+    user = await mass.webserver.auth.create_user("statistics-finished-books")
+    for item_id, timestamp in (
+        ("book_1", 1_000),
+        ("book_2", 3_000),
+        ("book_3", 2_000),
+        ("book_4", 500),
+        ("book_4", 600),
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": item_id,
+                "provider": "test-provider",
+                "media_type": MediaType.AUDIOBOOK.value,
+                "userid": user.user_id,
+                "name": item_id,
+                "timestamp": timestamp,
+            },
+        )
+
+    with _as_user(user):
+        most_played = await mass.statistics.get_top_items(MediaType.AUDIOBOOK, period="all_time")
+        latest = await mass.statistics.get_top_items(
+            MediaType.AUDIOBOOK, period="all_time", latest_first=True
+        )
+
+    assert [x.item.item_id for x in most_played] == ["book_4", "book_1", "book_2", "book_3"]
+    assert [x.item.item_id for x in latest] == ["book_2", "book_3", "book_1", "book_4"]
 
 
 async def test_statistics_combine_requested_users(mass: MusicAssistant) -> None:
