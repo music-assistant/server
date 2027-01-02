@@ -948,7 +948,6 @@ class MetadataEnrichmentMixin:
         unique_keys: set[str] = set()
         prov_images: UniqueList[MediaItemImage] | None = None
         series_source: Audiobook | None = None
-        stored_collections = audiobook.metadata.collections
         source_missing = False
         for prov_mapping in sorted(
             audiobook.provider_mappings, key=lambda x: x.priority, reverse=True
@@ -994,9 +993,11 @@ class MetadataEnrichmentMixin:
             audiobook.metadata.images = prov_images
         # replaced as well, or a book moved to another series stays in the old one
         if series_source is not None and not source_missing:
-            collections = merge_collections(stored_collections, series_source)
+            # as stored, since the audiobook leaves out what the current user may not see
+            stored = await self.mass.music.audiobooks._get_stored_metadata(int(audiobook.item_id))
+            collections = merge_collections(stored.collections, series_source)
             audiobook.metadata.collections = collections
-            if collections != (stored_collections or []):
+            if collections != (stored.collections or []):
                 await self.mass.music.audiobooks.replace_metadata(
                     audiobook.item_id, {"collections": collections}
                 )

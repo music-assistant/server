@@ -6,7 +6,9 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from music_assistant_models.enums import ArtistType, ProviderType
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ProviderAccess
+from music_assistant_models.enums import ArtistType, ProviderSharing, ProviderType
 from music_assistant_models.media_items import (
     Artist,
     Audiobook,
@@ -25,6 +27,7 @@ from music_assistant.controllers.metadata.enrichment import MetadataEnrichmentMi
 from music_assistant.controllers.music.media.base import AudiobookSyncDetails
 from music_assistant.helpers.json import json_loads
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -435,7 +438,10 @@ async def test_metadata_refresh_replaces_the_series(
     """A refresh stores the series the providers list now and keeps another account's folder."""
     reported = dict(zip(ACCOUNTS, listed, strict=False))
     stored = _book()
+    # the user who refreshes may not see this account
     folder = MediaItemCollection(title="Classics", provider_instance="other_account")
+    private = ProviderAccess(owner="other", sharing=ProviderSharing.PRIVATE)
+    set_music_source_access(mass, {**dict.fromkeys(ACCOUNTS), "other_account": private})
     stored.metadata.collections = UniqueList([folder, MediaItemCollection(title="Emma")])
     db_id = await _sync(_provider(mass, INSTANCE_A, linked=False), stored)
     for instance in reported:
@@ -466,6 +472,10 @@ async def test_metadata_refresh_replaces_the_series(
         patch.object(mass, "get_provider", _get_provider),
         patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         patch.object(mass.music.audiobooks, "get_provider_item", _get_provider_item),
+        patch(
+            "music_assistant.controllers.music.media.base.get_current_user",
+            return_value=User(user_id="user", username="user", role=UserRole.USER),
+        ),
     ):
         await enrichment._update_audiobook_metadata(
             await mass.music.audiobooks.get_library_item(db_id), force_refresh=True
