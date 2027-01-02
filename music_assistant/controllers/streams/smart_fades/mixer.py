@@ -175,19 +175,28 @@ class SmartFadesMixer:
         queue: asyncio.Queue[bytes | object] = asyncio.Queue(maxsize=1)
         pump_error: list[Exception] = []
 
+        async def _hand_over(item: bytes | object) -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            if task.cancelling():
+                # the fade's cleanup can swallow the cancellation of the pump, which
+                # would then wait forever for room in a queue nobody reads anymore
+                raise asyncio.CancelledError
+            await queue.put(item)
+
         async def _pump() -> None:
             try:
                 async with aclosing(
                     smart_fade.apply(fade_out_part, fade_in_part, pcm_format)
                 ) as mixed:
                     async for chunk in mixed:
-                        await queue.put(chunk)
+                        await _hand_over(chunk)
             except asyncio.CancelledError:
                 # teardown: the consumer is gone, so don't hand it a completion marker
                 raise
             except Exception as err:  # noqa: BLE001 - the error is handed to the consumer and raised there
                 pump_error.append(err)
-            await queue.put(_MIX_DONE)
+            await _hand_over(_MIX_DONE)
 
         pump_task = asyncio.create_task(_pump())
         try:
