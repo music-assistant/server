@@ -9,12 +9,14 @@ the account it was started from. A track only keeps it when the request asks for
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType, PlayerType, QueueOption
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Audiobook,
     ItemMapping,
@@ -28,10 +30,20 @@ from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
 from music_assistant.constants import ATTR_SOURCE_PINNED
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.helpers.provider_access import PlaybackSources
 from tests.common import bare_queue_controller, set_music_source_access
+from tests.controllers.streams.test_unplayable_track_discovery import (
+    QUEUE_ID as LOADED_QUEUE_ID,
+)
+from tests.controllers.streams.test_unplayable_track_discovery import (
+    _load_controller,
+    _mass,
+    _provider,
+)
 
 FIRST = "spotify--first"
 SECOND = "spotify--second"
@@ -251,3 +263,67 @@ async def test_a_library_track_names_no_copy_to_pin() -> None:
 
     assert queue_item.origin is None
     assert ATTR_SOURCE_PINNED not in queue_item.extra_attributes
+
+
+TIDAL = "tidal--hifi"
+
+
+def _tidal_copy(item_id: str) -> ProviderMapping:
+    """Build a copy of a track on Tidal."""
+    return ProviderMapping(item_id=item_id, provider_domain="tidal", provider_instance=TIDAL)
+
+
+@pytest.mark.parametrize(
+    ("version_plays", "streams"), [(True, "asked-for"), (False, "other-edition")]
+)
+async def test_a_track_streams_from_the_version_asked_for_that_the_library_does_not_link(
+    version_plays: bool, streams: str
+) -> None:
+    """The copy asked for outlives the reload of the library track, whose own copy stays behind."""
+    tidal = _provider(TIDAL)
+    serve = tidal.get_stream_details.side_effect
+
+    async def _serve(item_id: str, media_type: MediaType) -> object:
+        if item_id == "asked-for" and not version_plays:
+            raise MediaNotFoundError("gone")
+        return await serve(item_id, media_type)
+
+    tidal.get_stream_details = AsyncMock(side_effect=_serve)
+    mass = _mass([tidal])
+    mass.music.mark_provider_mapping_unavailable = AsyncMock()
+    mass.streams.audio = StreamsAudio(mass)
+    # the queue has no player
+    mass.player_queues.player_id_for.return_value = None
+    # the library links the track to another edition on the service only
+    stored = Track(
+        item_id="9",
+        provider="library",
+        name="Song",
+        provider_mappings={_tidal_copy("other-edition")},
+    )
+    mass.music.get_library_item_by_prov_id = AsyncMock(
+        side_effect=lambda *_: Track.from_dict(stored.to_dict())
+    )
+    queue_item = build_queue_item(
+        LOADED_QUEUE_ID,
+        replace(stored, provider_mappings={_tidal_copy("asked-for"), *stored.provider_mappings}),
+        userid=None,
+        origin=QueueItemOrigin(
+            container=ItemMapping(
+                media_type=MediaType.ALBUM, item_id="4", provider="library", name="Album"
+            ),
+            provider_instance=TIDAL,
+            item_id="asked-for",
+        ),
+        source_pinned=True,
+    )
+
+    await _load_controller(mass, queue_item)._load_item(queue_item)
+
+    assert queue_item.streamdetails is not None
+    assert (queue_item.streamdetails.provider, queue_item.streamdetails.item_id) == (TIDAL, streams)
+    assert queue_item.media_item is not None
+    assert {x.item_id for x in queue_item.media_item.provider_mappings} == {
+        "asked-for",
+        "other-edition",
+    }

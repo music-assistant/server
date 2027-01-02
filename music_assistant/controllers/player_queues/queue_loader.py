@@ -82,6 +82,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
     replace_media_item,
+    with_requested_copy,
 )
 from music_assistant.controllers.player_queues.managed_pool import gate_tracks
 from music_assistant.controllers.players.constants import SwitchedOffAction
@@ -465,7 +466,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     queue_item.media_item.item_id,
                     queue_item.media_item.provider,
                 ):
-                    queue_item.media_item = cast("Track", library_item)
+                    queue_item.media_item = with_requested_copy(
+                        queue_item, cast("Track", library_item)
+                    )
                 elif (
                     listed_as_unplayable(queue_item.media_item.provider_mappings)
                     and (

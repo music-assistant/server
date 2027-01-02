@@ -365,6 +365,34 @@ def replace_media_item(queue_item: QueueItem, media_item: PlayableMediaItemType)
     queue_item.image = derived.image
 
 
+def with_requested_copy(queue_item: QueueItem, library_track: Track) -> Track:
+    """
+    Return a library track with the copy the queue item's play request asked for.
+
+    The track is returned as the library holds it, unless the request asked for a copy the
+    library does not link to it: the entry a version of an album has of the track. That copy
+    is only kept on the queue item.
+
+    :param queue_item: The queue item that plays the track.
+    :param library_track: The track as the library holds it.
+    """
+    origin = queue_item.origin
+    if (
+        origin is None
+        or queue_item.media_item is None
+        or not queue_item.extra_attributes.get(ATTR_SOURCE_PINNED)
+    ):
+        return library_track
+    requested = {
+        mapping
+        for mapping in queue_item.media_item.provider_mappings
+        if mapping.item_id == origin.item_id
+    } - library_track.provider_mappings
+    if not requested:
+        return library_track
+    return replace(library_track, provider_mappings=library_track.provider_mappings | requested)
+
+
 def external_track_placeholder(item_id: str) -> Track:
     """
     Return a track known only by an external id, named by that id.
