@@ -96,11 +96,11 @@ def parse_album(
     album.metadata.images = _get_artwork(instance_id, connection, jellyfin_album)
     if ITEM_KEY_OVERVIEW in jellyfin_album:
         album.metadata.description = jellyfin_album[ITEM_KEY_OVERVIEW]
-    if ITEM_KEY_MUSICBRAINZ_ALBUM in jellyfin_album[ITEM_KEY_PROVIDER_IDS]:
+    if ITEM_KEY_MUSICBRAINZ_ALBUM in (jellyfin_album.get(ITEM_KEY_PROVIDER_IDS) or {}):
         try:
             album.add_external_id(
                 ExternalID.MB_ALBUM,
-                jellyfin_album[ITEM_KEY_PROVIDER_IDS][ITEM_KEY_MUSICBRAINZ_ALBUM],
+                (jellyfin_album.get(ITEM_KEY_PROVIDER_IDS) or {})[ITEM_KEY_MUSICBRAINZ_ALBUM],
             )
         except InvalidDataError as error:
             logger.warning(
@@ -108,11 +108,13 @@ def parse_album(
                 album.name,
                 exc_info=error if logger.isEnabledFor(logging.DEBUG) else None,
             )
-    if ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP in jellyfin_album[ITEM_KEY_PROVIDER_IDS]:
+    if ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP in (jellyfin_album.get(ITEM_KEY_PROVIDER_IDS) or {}):
         try:
             album.add_external_id(
                 ExternalID.MB_RELEASEGROUP,
-                jellyfin_album[ITEM_KEY_PROVIDER_IDS][ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP],
+                (jellyfin_album.get(ITEM_KEY_PROVIDER_IDS) or {})[
+                    ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP
+                ],
             )
         except InvalidDataError as error:
             logger.warning(
@@ -123,7 +125,7 @@ def parse_album(
     if ITEM_KEY_SORT_NAME in jellyfin_album:
         album.sort_name = jellyfin_album[ITEM_KEY_SORT_NAME]
     if ITEM_KEY_ALBUM_ARTIST in jellyfin_album:
-        for album_artist in jellyfin_album[ITEM_KEY_ALBUM_ARTISTS]:
+        for album_artist in jellyfin_album.get(ITEM_KEY_ALBUM_ARTISTS) or []:
             album.artists.append(
                 ItemMapping(
                     media_type=MediaType.ARTIST,
@@ -169,9 +171,11 @@ def parse_artist(
     )
     if ITEM_KEY_OVERVIEW in jellyfin_artist:
         artist.metadata.description = jellyfin_artist[ITEM_KEY_OVERVIEW]
-    if ITEM_KEY_MUSICBRAINZ_ARTIST in jellyfin_artist[ITEM_KEY_PROVIDER_IDS]:
+    if ITEM_KEY_MUSICBRAINZ_ARTIST in (jellyfin_artist.get(ITEM_KEY_PROVIDER_IDS) or {}):
         try:
-            artist.mbid = jellyfin_artist[ITEM_KEY_PROVIDER_IDS][ITEM_KEY_MUSICBRAINZ_ARTIST]
+            artist.mbid = (jellyfin_artist.get(ITEM_KEY_PROVIDER_IDS) or {})[
+                ITEM_KEY_MUSICBRAINZ_ARTIST
+            ]
         except InvalidDataError as error:
             logger.warning(
                 "Jellyfin has an invalid musicbrainz id for artist %s",
@@ -224,7 +228,7 @@ def parse_track(
     logger: Logger, instance_id: str, client: Connection, jellyfin_track: JellyTrack
 ) -> Track:
     """Parse a Jellyfin Track response to a Track model object."""
-    available = jellyfin_track[ITEM_KEY_CAN_DOWNLOAD]
+    available = jellyfin_track.get(ITEM_KEY_CAN_DOWNLOAD, True)
     name, version = parse_title_and_version(jellyfin_track[ITEM_KEY_NAME])
     track = Track(
         item_id=jellyfin_track[ITEM_KEY_ID],
@@ -250,7 +254,7 @@ def parse_track(
 
     track.metadata.images = _get_artwork(instance_id, client, jellyfin_track)
 
-    if jellyfin_track[ITEM_KEY_ARTIST_ITEMS]:
+    if jellyfin_track.get(ITEM_KEY_ARTIST_ITEMS):
         for artist_item in jellyfin_track[ITEM_KEY_ARTIST_ITEMS]:
             track.artists.append(
                 ItemMapping(
@@ -285,7 +289,7 @@ def parse_track(
         (ITEM_KEY_MUSICBRAINZ_RECORDING, ExternalID.MB_RECORDING),
     ):
         if mbid := clean_mbid(
-            jellyfin_track[ITEM_KEY_PROVIDER_IDS].get(provider_id_key),
+            (jellyfin_track.get(ITEM_KEY_PROVIDER_IDS) or {}).get(provider_id_key),
             f"track {track.name}",
             logger,
         ):
