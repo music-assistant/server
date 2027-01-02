@@ -207,7 +207,7 @@ class SqueezelitePlayer(PlayerProtocol):
         if (bridge := self.sendspin_bridge) is not None:
             # the stream of the bridge plays on from track to track
             bridge.update_now_playing()
-        self._sync_live_stream_metadata()
+        self._sync_stream_metadata()
         if queue := self._active_queue():
             self._report_repeat_shuffle(queue)
 
@@ -363,10 +363,14 @@ class SqueezelitePlayer(PlayerProtocol):
             send_flush=True,
             auto_play=False,
         )
-        if media.media_type == MediaType.AUDIO_SOURCE:
+        shown = self.player.current_media if self.player else None
+        if media.media_type == MediaType.AUDIO_SOURCE or (
+            "/flow/" in stream_url and shown and shown.queue_item_id == media.queue_item_id
+        ):
             # a live source is handed over under its own name, also when it resumes: the track
-            # it reported before that brings no new media update
-            self._sync_live_stream_metadata()
+            # it reported before that brings no new media update. The same goes for the track of
+            # a continuous stream that starts over or from a seek.
+            self._sync_stream_metadata()
         self._sync_elapsed_after_flush()
         # the client's event for the new stream comes after the queue reads this media
         self._update_current_media()
@@ -474,17 +478,18 @@ class SqueezelitePlayer(PlayerProtocol):
             self._attr_elapsed_time_last_updated = time.time()
         self._update_current_media()
 
-    def _sync_live_stream_metadata(self) -> None:
-        """Hand what a radio stream or a live source plays now to the player."""
+    def _sync_stream_metadata(self) -> None:
+        """Hand what a radio stream, a live source or a continuous stream plays now to the player."""
         if (player := self.player) is None or (live := player.current_media) is None:
-            return
-        if live.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
-            # a track does not change what it carries while it plays, and the player may already hold the
-            # next track in its buffering media — this must not write one item's data onto another
             return
         if (media := self.client.current_media) is None:
             return
-        if media.metadata.get("queue_item_id") != live.queue_item_id:
+        is_continuous = self._plays_continuous_stream_of(live)
+        if not is_continuous and live.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+            # a track does not change what it carries while it plays, and the player may already hold the
+            # next track in its buffering media — this must not write one item's data onto another
+            return
+        if not is_continuous and media.metadata.get("queue_item_id") != live.queue_item_id:
             # the player holds the item that will play next (gapless buffering), not this one
             return
         is_live_source = live.media_type == MediaType.AUDIO_SOURCE
@@ -502,15 +507,27 @@ class SqueezelitePlayer(PlayerProtocol):
         # written even when empty: a station that sends no ICY titles would otherwise keep the
         # artist of the one heard before it
         metadata["artist"] = live.artist or ""
-        if is_live_source:
+        if is_live_source or is_continuous:
             metadata["album"] = live.album or ""
             metadata["duration"] = None if live.duration is None else round(live.duration)
         cover = self.player_artwork_url(live.image_url)
-        if cover or is_live_source:
+        if cover or is_live_source or is_continuous:
             metadata["image_url"] = cover or ""
         if metadata == media.metadata:
             return
         self.mass.create_task(self.client.update_metadata(cast("MediaMetadata", metadata)))
+
+    def _plays_continuous_stream_of(self, track: PlayerMedia) -> bool:
+        """Return whether the client plays the queue of a track as one continuous stream."""
+        media = self.client.current_media
+        return (
+            media is not None
+            # that stream keeps the queue item it started at, whatever track it is at
+            and "/flow/" in media.url
+            and track.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+            and track.queue_item_id is not None
+            and cast("str | None", media.metadata.get("source_id")) == track.source_id
+        )
 
     async def _handle_play_url_for_slimplayer(
         self,
