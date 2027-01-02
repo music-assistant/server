@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from types import NoneType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -692,7 +693,6 @@ class MediaResolver:
         collections: list[MediaCollection[Audiobook | MediaCollection[Audiobook]]] = []
         collection_item_ids: list[str] = []
 
-        books_with_collection: dict[str, set[str]] = {}  # book_item_id: {collection_ids}
         for book in audiobooks:
             for media_item_collection in book.metadata.collections or []:
                 # the outermost series has the order of all those nested in it
@@ -703,43 +703,29 @@ class MediaResolver:
                 )
                 if collection_item_id not in collection_item_ids:
                     collection_item_ids.append(collection_item_id)
-                entry = books_with_collection.get(book.item_id, set())
-                entry.add(collection_item_id)
-                books_with_collection[book.item_id] = entry
         async with ImpersonatedUser(self.mass, user=userid):
             for collection_item_id in collection_item_ids:
-                try:
-                    collection = await self.mass.music.audiobooks.get_collection(collection_item_id)
-                    collections.append(collection)
-                except MediaNotFoundError:
-                    # Remove invalid collection everywhere
-                    for book_collections in books_with_collection.values():
-                        book_collections.discard(collection_item_id)
-                    continue
-        # ensure, that books with collection only holds books which have a verified collection
-        books_with_collection = {
-            book_item_id: collection_ids
-            for book_item_id, collection_ids in books_with_collection.items()
-            if collection_ids
-        }
+                with suppress(MediaNotFoundError):
+                    collections.append(
+                        await self.mass.music.audiobooks.get_collection(collection_item_id)
+                    )
 
-        # remove books which are part of a collection
-        audiobooks = UniqueList(
-            [book for book in audiobooks if book.item_id not in books_with_collection]
-        )
         # enqueue books which are part of a collection in the collection's order, however, as a collection
         # may have books of different artists, only enqueue the books which belong to the artist.
         # if a book happens to be part of multiple collections, only enqueue once
-        books_with_collection_sorted: list[Audiobook] = []
-        for collection in collections:
-            for book in flatten_collection(collection.items):
-                if (
-                    book.item_id in books_with_collection
-                    and book not in books_with_collection_sorted
-                ):
-                    books_with_collection_sorted.append(book)
-
-        return list(audiobooks) + books_with_collection_sorted
+        listed_books = set(audiobooks)
+        books_with_collection_sorted = UniqueList(
+            book
+            for collection in collections
+            for book in flatten_collection(collection.items)
+            if book in listed_books
+        )
+        # a collection leaves out a book which is no longer in the library of its account
+        books_in_collections = set(books_with_collection_sorted)
+        return [
+            *(book for book in audiobooks if book not in books_in_collections),
+            *books_with_collection_sorted,
+        ]
 
     async def _set_episode_resume_point(
         self, episode: PodcastEpisode, userid: str | None, start_position: float | None
