@@ -3110,6 +3110,27 @@ async def test_track_metadata_surfaces_the_recording_genres() -> None:
     assert await provider.get_track_metadata(_track_item()) is None
 
 
+async def test_track_metadata_surfaces_the_recording_first_release_date() -> None:
+    """A track gets the first release date of its recording, only when it is a full date."""
+    provider, get_data = _routed_provider(
+        {
+            "recording/rec-1": {**_recording_lookup("rec-1"), "first-release-date": "1971-11-08"},
+            "recording/rec-2": {**_recording_lookup("rec-2"), "first-release-date": "1971"},
+        }
+    )
+
+    dated = await provider.get_track_metadata(
+        _track_item(external_ids={(ExternalID.MB_RECORDING, "rec-1")})
+    )
+    assert dated is not None
+    assert dated.release_date == datetime(1971, 11, 8, tzinfo=UTC)
+    assert dated.genres is None
+
+    year_only = _track_item(external_ids={(ExternalID.MB_RECORDING, "rec-2")})
+    assert await provider.get_track_metadata(year_only) is None
+    assert _requested(get_data) == ["recording/rec-1", "recording/rec-2"]
+
+
 async def test_artist_metadata_includes_genres_and_current_typed_links() -> None:
     """An artist gets its MusicBrainz genres and its current Discogs and homepage links."""
     lookup = _artist_lookup()
