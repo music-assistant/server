@@ -4,6 +4,9 @@ import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiomusiccast.features import DeviceFeature
+from music_assistant_models.enums import ConfigEntryType
+from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.providers.musiccast.constants import (
@@ -189,3 +192,51 @@ async def test_set_option_checks_the_value(
     await player.set_option(option_key, option_value)
 
     assert values[option_key] == expected_value
+
+
+@pytest.mark.parametrize(
+    ("zone", "features", "expected_actions"),
+    [
+        pytest.param(
+            "main",
+            DeviceFeature.SYSTEM_REBOOT | DeviceFeature.NETWORK_REBOOT,
+            ["reboot", "reboot_network_module"],
+            id="main-zone",
+        ),
+        pytest.param(
+            "main", DeviceFeature.NETWORK_REBOOT, ["reboot_network_module"], id="network-only"
+        ),
+        pytest.param("main", DeviceFeature.NONE, [], id="not-supported"),
+        pytest.param(
+            "zone2", DeviceFeature.SYSTEM_REBOOT | DeviceFeature.NETWORK_REBOOT, [], id="zone2"
+        ),
+    ],
+)
+async def test_main_zone_offers_the_restarts_of_the_device(
+    network: MusicCastNetwork, zone: str, features: DeviceFeature, expected_actions: list[str]
+) -> None:
+    """The main zone has a button for each restart the device supports, the other zones none."""
+    player = network.player(f"A___{zone}")
+    device = player.physical_device.device
+    device.features = features
+
+    actions = [x.key for x in await player.get_config_entries() if x.type == ConfigEntryType.ACTION]
+    for action in actions:
+        await player.handle_config_action(action)
+
+    assert actions == expected_actions
+    assert device.commands == expected_actions
+
+
+@pytest.mark.parametrize("action", ["reboot", "reboot_network_module"])
+async def test_a_restart_the_device_does_not_answer_is_reported(
+    network: MusicCastNetwork, action: str
+) -> None:
+    """A device that does not answer the restart gives an error the user can read."""
+    player = network.player("A___main")
+    player.physical_device.device.fail_restart = True
+
+    with pytest.raises(PlayerCommandFailed) as err:
+        await player.handle_config_action(action)
+
+    assert err.value.translation_key == "restart_not_confirmed"
