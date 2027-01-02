@@ -124,8 +124,8 @@ def parse_album(
             )
     if ITEM_KEY_SORT_NAME in jellyfin_album:
         album.sort_name = jellyfin_album[ITEM_KEY_SORT_NAME]
-    if ITEM_KEY_ALBUM_ARTIST in jellyfin_album:
-        for album_artist in jellyfin_album.get(ITEM_KEY_ALBUM_ARTISTS) or []:
+    if ITEM_KEY_ALBUM_ARTIST in jellyfin_album and jellyfin_album.get(ITEM_KEY_ALBUM_ARTISTS):
+        for album_artist in jellyfin_album[ITEM_KEY_ALBUM_ARTISTS]:
             album.artists.append(
                 ItemMapping(
                     media_type=MediaType.ARTIST,
