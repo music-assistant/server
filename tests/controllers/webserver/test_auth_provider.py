@@ -1844,7 +1844,7 @@ async def _start_app_sign_in(idp: IdentityAuthProvider, purpose: str) -> dict[st
     auth = idp.mass.webserver.auth
     client = MagicMock(auth_transport=AuthTransport.REMOTE, request_host="127.0.0.1:8095")
     with (
-        patch.object(auth, "_get_calling_client", return_value=client),
+        patch.object(auth, "get_calling_client", return_value=client),
         patch.object(idp, "supports_remote_app", AsyncMock(return_value=True)),
     ):
         return await auth.get_auth_url(

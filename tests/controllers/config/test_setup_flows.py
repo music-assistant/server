@@ -60,7 +60,12 @@ from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CONF_BOUND_ACCOUNT_ID
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.translations import TranslationController
-from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
+from music_assistant.controllers.webserver import WebserverController
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    set_current_client_id,
+    set_current_user,
+)
+from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player import Player
@@ -932,6 +937,116 @@ async def test_external_step_callback_roundtrip(flow_mass: MusicAssistant) -> No
     assert flow_mass.config.decrypt_string(raw_conf["setup_data"]["token"]) == "abc"
     # the route is released again when the flow ends
     await _wait_for(lambda: callback_path not in registered_routes)
+
+
+_HOME = "http://test.local:8095"
+_EXTERNAL = "https://ma.example.org"
+_REMOTE_ID = "KDMFRYEYL3GH6YCBRKXQZRNLLA"
+
+
+@pytest.mark.parametrize(
+    ("transport", "request_host", "external_url", "remote_access", "server_url", "remote"),
+    [
+        pytest.param(
+            AuthTransport.DIRECT, "test.local:8095", _EXTERNAL, True, _HOME, False, id="home"
+        ),
+        pytest.param(
+            AuthTransport.DIRECT, "ma.example.org", _EXTERNAL, True, _EXTERNAL, False, id="external"
+        ),
+        pytest.param(
+            AuthTransport.REMOTE, "127.0.0.1:8095", None, True, _HOME, True, id="remote-access"
+        ),
+        pytest.param(
+            AuthTransport.REMOTE,
+            "127.0.0.1:8095",
+            _EXTERNAL,
+            True,
+            _EXTERNAL,
+            True,
+            id="remote-access-with-external-url",
+        ),
+        pytest.param(
+            AuthTransport.REMOTE,
+            "127.0.0.1:8095",
+            None,
+            False,
+            _HOME,
+            True,
+            id="remote-access-while-signaling-is-down",
+        ),
+        pytest.param(
+            AuthTransport.INGRESS,
+            "homeassistant.local:8123",
+            _EXTERNAL,
+            True,
+            _HOME,
+            False,
+            id="home-assistant-at-home",
+        ),
+        pytest.param(
+            AuthTransport.INGRESS,
+            "ha.example.org",
+            None,
+            True,
+            _HOME,
+            True,
+            id="home-assistant-away",
+        ),
+        pytest.param(
+            AuthTransport.INGRESS,
+            "ha.example.org",
+            _EXTERNAL,
+            False,
+            _EXTERNAL,
+            False,
+            id="home-assistant-away-with-external-url",
+        ),
+        pytest.param(
+            AuthTransport.INGRESS,
+            "ha.example.org",
+            None,
+            False,
+            _HOME,
+            False,
+            id="home-assistant-away-without-a-way-in",
+        ),
+    ],
+)
+async def test_callback_follows_the_connection_of_the_user(
+    flow_mass: MusicAssistant,
+    transport: AuthTransport,
+    request_host: str,
+    external_url: str | None,
+    remote_access: bool,
+    server_url: str,
+    remote: bool,
+) -> None:
+    """A sign-in returns to an address the user can open over the connection they have."""
+    webserver = cast("Any", flow_mass.webserver)
+    webserver.external_url = external_url
+    webserver.get_auth_callback_base = partial(
+        WebserverController.get_auth_callback_base, webserver
+    )
+    webserver.remote_access = SimpleNamespace(remote_id=_REMOTE_ID, is_connected=remote_access)
+    client = SimpleNamespace(auth_transport=transport, request_host=request_host)
+    webserver.auth = SimpleNamespace(get_calling_client=lambda: client)
+    set_current_client_id("client-of-the-user")
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.external(session.callback_url)
+
+    with _use_flow(flow_mass, run_setup):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+    session = flow_mass.config._setup_flows[step.flow_id].session
+    callback_path = f"/setup_flow/callback/{step.flow_id}"
+    assert step.url == (
+        f"https://app.music-assistant.io/setup/callback/?flow={_REMOTE_ID}.{step.flow_id}"
+        if remote
+        else f"{server_url}{callback_path}"
+    )
+    assert session.server_url == server_url
+    # the sign-in reaches the flow on the same route, whatever address the browser returns to
+    assert callback_path in webserver.routes
 
 
 async def test_external_step_replaced_by_progress_on_callback(flow_mass: MusicAssistant) -> None:

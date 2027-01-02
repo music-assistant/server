@@ -186,7 +186,7 @@ async def _musickit_authenticate(session: SetupSession, app_token: str) -> dict[
 
     async def serve_mk_glue(request: web.Request) -> web.Response:  # noqa: ARG001
         glue = f"""
-        const return_url={_js_str(session.callback_url)};
+        const return_url={_js_str(session.server_url + session.callback_path)};
         const app_token={_js_str(app_token)};
         const callback_method='POST';
         const user_token={_js_str(user_token)};
@@ -204,7 +204,7 @@ async def _musickit_authenticate(session: SetupSession, app_token: str) -> dict[
     ]
     try:
         return await session.external(
-            f"{mass.webserver.base_url}{base_path}index.html",
+            f"{session.server_url}{base_path}index.html",
             step_id="auth",
             expires_in=MUSICKIT_FLOW_TIMEOUT,
         )

@@ -1,11 +1,18 @@
 """Unit tests for the Apple Music setup flow helpers."""
 
-from unittest.mock import MagicMock
+import asyncio
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientError
+from aiohttp.test_utils import make_mocked_request
 
-from music_assistant.providers.apple_music.setup_flow import _app_token_accepted
+from music_assistant.models.setup_flow import SetupFlowContext, SetupSession
+from music_assistant.providers.apple_music.setup_flow import (
+    _app_token_accepted,
+    _musickit_authenticate,
+)
 
 
 class _FakeRequestCtx:
@@ -59,3 +66,32 @@ async def test_app_token_accepted_network_error_is_inconclusive() -> None:
     mass = MagicMock()
     mass.http_session.get = MagicMock(side_effect=ClientError("boom"))
     assert await _app_token_accepted(mass, "app-token") is None
+
+
+async def test_sign_in_page_over_remote_access_returns_to_the_server() -> None:
+    """The sign-in page posts its result to the server it comes from."""
+    routes: dict[str, Any] = {}
+    mass = MagicMock()
+    mass.version = "0.0.0"
+    mass.webserver.register_dynamic_route = lambda path, handler: (
+        routes.update({path: handler}) or (lambda: routes.pop(path))
+    )
+    session = SetupSession(
+        mass,
+        "flow-test",
+        SetupFlowContext(kind="setup", reason="user", domain="apple_music"),
+        AsyncMock(),
+        server_url="https://ma.example.org",
+        remote_id="KDMFRYEYL3GH6YCBRKXQZRNLLA",
+    )
+    task = asyncio.create_task(_musickit_authenticate(session, "app-token"))
+    await session.wait_for_step_change(5)
+
+    assert session.current_step is not None
+    page_path = "/apple_music_auth/flow-test/"
+    assert session.current_step.url == f"https://ma.example.org{page_path}index.html"
+    script = await routes[f"{page_path}index.js"](make_mocked_request("GET", page_path))
+    callback_path = "/setup_flow/callback/flow-test"
+    assert f'return_url="https://ma.example.org{callback_path}"' in script.body.decode()
+    await routes[callback_path](make_mocked_request("GET", f"{callback_path}?token=abc"))
+    assert await asyncio.wait_for(task, 5) == {"token": "abc"}

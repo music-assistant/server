@@ -892,6 +892,30 @@ channels `>= 134` and `visualizer` `>= 150`. Bump
 `API_SCHEMA_VERSION` ([constants.py](../../constants.py)) when adding a label and gate the
 client on the new value.
 
+### Sign-ins of a Provider Setup
+
+The setup of a provider can send the user to a service to sign in, after which the service sends
+the browser back to `SetupSession.callback_url`. That has to be an address the user can open from
+where they are, so it follows the connection of the client that started the setup:
+
+| The client is connected over | The browser returns to |
+| --- | --- |
+| The Internal URL | `/setup_flow/callback/<flow id>` on the Internal URL |
+| The External URL | `/setup_flow/callback/<flow id>` on the External URL |
+| Remote Access | `https://app.music-assistant.io/setup/callback/?flow=<Remote ID>.<flow id>` |
+| Home Assistant Ingress, opened on a local address | `/setup_flow/callback/<flow id>` on the Internal URL |
+| Home Assistant Ingress, opened on an internet address | The page of Remote Access while that is connected, else the External URL, else the Internal URL |
+
+The page on app.music-assistant.io connects to the server over WebRTC and requests the callback path
+with an `http-proxy-request`. That needs no sign-in, since the browser that comes back from the
+service can be another one than the app runs in: the flow id, which cannot be guessed, is what
+gives access, the same as at home. Anyone can link to the page with the Remote ID of their own
+server, so it asks the user to confirm before it delivers anything. The gateway leaves the query of
+a proxied request out of its log, as it holds the authorization code.
+
+A sign-in page that the server serves itself (Apple Music, Alexa) is on `SetupSession.server_url`.
+Away from home without an External URL that is the Internal URL, so these two only work at home.
+
 ### ICE Servers (STUN/TURN)
 
 NAT traversal is critical for WebRTC connections. Music Assistant uses:

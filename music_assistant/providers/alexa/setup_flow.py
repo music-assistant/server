@@ -121,7 +121,7 @@ async def _proxy_login(session: SetupSession, login: AlexaLogin) -> bool:
     :param login: The AlexaLogin the reverse proxy autofills and captures cookies into.
     """
     proxy_path = f"/setup_flow/alexa_proxy/{session.flow_id}/"
-    proxy_url = f"{session.mass.webserver.base_url.rstrip('/')}{proxy_path}"
+    proxy_url = f"{session.server_url}{proxy_path}"
     proxy = AlexaProxy(login, proxy_url)
 
     async def proxy_handler(request: web.Request) -> web.StreamResponse:
@@ -129,7 +129,7 @@ async def _proxy_login(session: SetupSession, login: AlexaLogin) -> bool:
         if "Successfully logged in" in getattr(response, "text", ""):
             # the proxy captured the cookies; poke the flow's callback to resume it
             async with aiohttp.ClientSession() as http:
-                await http.get(session.callback_url)
+                await http.get(f"{session.mass.webserver.base_url}{session.callback_path}")
             return web.Response(text=_SUCCESS_HTML, content_type="text/html")
         return cast("web.StreamResponse", response)
 
