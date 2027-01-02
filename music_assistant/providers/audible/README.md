@@ -12,8 +12,8 @@ Progress moves both ways between the Audible app and Music Assistant.
 Only books that were started, finished or already have progress in Music Assistant are looked up, in
 batches.
 
-Audible has no known way to clear the finished state of a book. Music Assistant therefore remembers
-when a book was marked as unplayed, and ignores what Audible recorded before that.
+Music Assistant cannot clear the finished state of a book on Audible. It therefore remembers when a
+book was marked as unplayed, and ignores what Audible recorded before that.
 
 Audible may keep the finished state during a second listen, and a book can be marked as finished in
 the app at any position. Music Assistant therefore remembers when a finished book was last heard.

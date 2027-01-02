@@ -436,6 +436,22 @@ async def test_second_listen_after_finishing_in_music_assistant(
     assert (book.fully_played, book.resume_position_ms) == (False, 600000)
 
 
+async def test_listening_to_a_book_that_was_marked_as_finished_unheard(
+    helper: AudibleHelper, audible_client_mock: AsyncMock, music_mass: MusicAssistant
+) -> None:
+    """A book marked as finished without a position is in progress once it is heard."""
+    await music_mass.cache._setup_database()
+    helper.mass = music_mass
+    positions: dict[str, tuple[int, datetime | None]] = {}
+    audible_client_mock.get = _audible_get([_library_item("book_1", is_finished=True)], positions)
+    assert [book.fully_played async for book in helper.get_library()] == [None]
+
+    positions["book_1"] = (600, datetime.now(UTC) + timedelta(minutes=10))
+    (book,) = [book async for book in helper.get_library()]
+
+    assert (book.fully_played, book.resume_position_ms) == (False, 600000)
+
+
 @pytest.mark.parametrize(
     ("fully_played", "is_playing", "expected_positions"),
     [(False, False, [0]), (True, False, []), (False, True, [])],

@@ -89,11 +89,11 @@ API_RATE_PERIOD = 1
 
 # Audible is reported to refuse a position request for more books
 LAST_POSITIONS_BATCH_SIZE = 25
-# kept for good: there is no known way to clear the finished state of a book on Audible
+# kept for good: Music Assistant cannot clear the finished state of a book on Audible
 PROGRESS_STATE_EXPIRATION = 10 * 365 * 24 * 60 * 60
 # the running time of a book is only known in minutes
 END_MARGIN_SECONDS = 60
-# a finished book stopped before this share of its running time is being listened to again
+# only a later position before this share of the running time is a second listen
 FINISHED_MIN_SHARE = 0.95
 
 _AUTH_CACHE: dict[str, audible.Authenticator] = {}
@@ -297,11 +297,15 @@ class AudibleHelper:
         positions = await self._fetch_last_positions([book.item_id for book in heard_books], resets)
         for book in heard_books:
             await asyncio.sleep(0)
-            if last_position := positions.get(book.item_id):
-                finished = book.item_id in finished_asins
-                finish_time = finish_times.get(book.item_id)
-                if finished and finish_time is None and last_position.timestamp:
-                    await self.remember_finished(book.item_id, last_position.timestamp.timestamp())
+            last_position = positions.get(book.item_id)
+            finished = book.item_id in finished_asins
+            finish_time = finish_times.get(book.item_id)
+            if finished and finish_time is None:
+                heard_at = last_position.timestamp if last_position else None
+                await self.remember_finished(
+                    book.item_id, heard_at.timestamp() if heard_at else utc_timestamp()
+                )
+            if last_position:
                 self._set_progress(book, last_position, finished=finished, finish_time=finish_time)
             yield book
 
@@ -455,7 +459,7 @@ class AudibleHelper:
         except (ProviderUnavailableError, KeyError, TypeError, ValueError) as exc:
             self.logger.error("Error getting last position for ASIN %s: %s", asin, exc)
             return 0
-        return result[0] if result else 0
+        return result.position_ms if result else 0
 
     async def set_last_position(
         self,
@@ -525,10 +529,9 @@ class AudibleHelper:
         except (ProviderUnavailableError, KeyError, TypeError, ValueError) as exc:
             self.logger.debug("Audible lastpositions fetch failed for %s: %s", asin, exc)
             raise NotImplementedError from exc
-        if not result or result[0] == 0:
+        if not result or result.position_ms == 0:
             raise NotImplementedError
-        position_ms, timestamp = result
-        return False, position_ms, timestamp
+        return False, result.position_ms, result.timestamp
 
     async def remember_progress_reset(self, asin: str) -> None:
         """
@@ -540,7 +543,7 @@ class AudibleHelper:
 
     async def remember_finished(self, asin: str, timestamp: float) -> None:
         """
-        Count only what Audible records from now on as listening to a finished audiobook again.
+        Count only what Audible records after the given time as a second listen.
 
         :param asin: The ASIN of the finished audiobook.
         :param timestamp: When the audiobook was last heard (epoch seconds).
@@ -1135,7 +1138,7 @@ class AudibleHelper:
         :param book: The audiobook to update.
         :param last_position: The last heard position on Audible.
         :param finished: Whether Audible lists the audiobook as finished.
-        :param finish_time: When it was last heard before an earlier sync saw it as finished.
+        :param finish_time: When the finished audiobook was last heard, None if newly finished.
         """
         position = last_position.position_ms / 1000
         if finished:
