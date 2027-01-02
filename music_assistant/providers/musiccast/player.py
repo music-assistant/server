@@ -45,7 +45,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.helpers.upnp import AVTransport, search_xml
-from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
+from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_AUTO_ADVANCE,
@@ -54,8 +54,6 @@ from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_TURN_OFF_ON_LEAVE,
     MC_CAPABILITY_IDS_NOT_AS_OPTION,
     MC_CONTROL_SOURCE_IDS,
-    MC_DEVICE_UPNP_CTRL_ENDPOINT,
-    MC_DEVICE_UPNP_PORT,
     MC_DEVICE_UPNP_USER_AGENT,
     MC_LINK_SOURCES,
     MC_NETUSB_SOURCE_IDS,
@@ -183,10 +181,9 @@ class MusicCastPlayer(PlayerProtocol):
     @property
     def avt(self) -> AVTransport:
         """UPnP AVTransport of the physical device."""
-        host = format_ip_for_url(self.physical_device.device.device.ip)
         return AVTransport(
             client=self.mass.http_session,
-            ctrl_url=f"http://{host}:{MC_DEVICE_UPNP_PORT}/{MC_DEVICE_UPNP_CTRL_ENDPOINT}",
+            ctrl_url=self.physical_device.avt_control_url,
             user_agent=MC_DEVICE_UPNP_USER_AGENT,
         )
 

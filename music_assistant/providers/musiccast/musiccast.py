@@ -600,9 +600,11 @@ class MusicCastPhysicalDevice:
         self,
         device: MusicCastDevice,
         controller: MusicCastController,
+        avt_control_url: str,
     ):
         """Init."""
         self.device = device
+        self.avt_control_url = avt_control_url
         self.zone_devices: dict[str, MusicCastZoneDevice] = {}  # zone_name: device
         self.controller = controller
         self.controller.physical_devices.append(self)
