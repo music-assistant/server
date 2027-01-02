@@ -52,6 +52,7 @@ class RankingsMixin(_StatisticsBase):
         timezone: str = "UTC",
         users: list[str] | None = None,
         all_users: bool = False,
+        latest_first: bool = False,
     ) -> list[TopItemResult]:
         """
         Get most played items in a time period.
@@ -62,13 +63,15 @@ class RankingsMixin(_StatisticsBase):
         :param timezone: IANA timezone for calendar boundaries; defaults to UTC.
         :param users: User ids or usernames whose plays are combined; defaults to the current user.
         :param all_users: Combine the plays of every user, instead of the given users.
+        :param latest_first: Order by the latest play instead of the number of plays; ignored for
+            albums and artists.
         """
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
         limit = validate_statistics_limit(limit)
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
         return await self._get_top_items(
-            media_type, user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, limit
+            media_type, user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, limit, latest_first
         )
 
     @api_command("statistics/genre_distribution", required_scope=Scope.LIBRARY_READ)
@@ -280,6 +283,7 @@ class RankingsMixin(_StatisticsBase):
         cutoff_timestamp: float,
         end_timestamp: float,
         limit: int,
+        latest_first: bool = False,
     ) -> list[TopItemResult]:
         """Return the most played items of the given users in [cutoff, end)."""
         if media_type == MediaType.ARTIST:
@@ -330,6 +334,7 @@ class RankingsMixin(_StatisticsBase):
                         item_id,
                         media_type,
                         COUNT(*) AS play_count,
+                        MAX(timestamp) AS last_played,
                         MAX(name) AS name,
                         MAX(image) AS image
                     FROM {DB_TABLE_PLAY_HISTORY}
@@ -344,6 +349,7 @@ class RankingsMixin(_StatisticsBase):
                         {PLAYED_ITEM_KEY_COLUMNS},
                         played_pairs.media_type,
                         played_pairs.play_count,
+                        played_pairs.last_played,
                         played_pairs.name,
                         played_pairs.image
                     FROM played_pairs
@@ -358,7 +364,8 @@ class RankingsMixin(_StatisticsBase):
                     SUM(play_count) AS play_count
                 FROM normalized_history
                 GROUP BY item_id, provider, media_type
-                ORDER BY play_count DESC, provider, item_id
+                ORDER BY {"MAX(last_played)" if latest_first else "play_count"} DESC,
+                    provider, item_id
             """
             params = {
                 "user_ids": user_ids,
