@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING, Any
 from music_assistant.models.core_controller import CoreController
 
 if TYPE_CHECKING:
-    from contextlib import AbstractContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     from music_assistant_models.enums import QueueOption
-    from music_assistant_models.media_items import MediaItemType
+    from music_assistant_models.media_items import ItemMapping, MediaItemType
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
@@ -28,7 +28,11 @@ if TYPE_CHECKING:
     from music_assistant.controllers.player_queues.managed_pool import ManagedPool
     from music_assistant.controllers.player_queues.media_resolver import MediaResolver
     from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
-    from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.controllers.player_queues.state import (
+        LoadingStart,
+        PlayAction,
+        PlayerQueueData,
+    )
     from music_assistant.models.music_provider import MusicProvider
     from music_assistant.models.player import Player, PlayerMedia
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -122,8 +126,21 @@ class _PlayerQueuesBase(CoreController):
         def _item_position(self, queue: PlayerQueue) -> float: ...
         def _hands_over_next_item(self, queue: PlayerQueue) -> bool: ...
         def _schedule_autoplay_fill(self, queue_id: str) -> None: ...
-        def _drop_step(self, queue_id: str) -> bool: ...
-        def _in_place_of_step(self, queue_id: str) -> AbstractContextManager[None]: ...
+        def _drop_step(self, queue_id: str, drop_loading: bool = False) -> bool: ...
+        def _in_place_of_step(
+            self, queue_id: str, drop_loading: bool = False
+        ) -> AbstractContextManager[None]: ...
+        def _loading_start(
+            self, queue_id: str, index: int | None, starts_playback: bool | None = True
+        ) -> AbstractAsyncContextManager[LoadingStart]: ...
+        def _as_play_action(self, player_id: str | None) -> AbstractContextManager[PlayAction]: ...
+        async def _starts_playback(
+            self,
+            media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
+            queue_id: str,
+            option: QueueOption | None,
+            radio_mode: bool = False,
+        ) -> bool | None: ...
         def _show_play_action(
             self, queue_id: str, *, while_playing: bool = False
         ) -> AbstractContextManager[None]: ...

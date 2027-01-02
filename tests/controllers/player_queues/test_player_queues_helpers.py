@@ -37,7 +37,7 @@ from music_assistant.controllers.player_queues.helpers import (
     is_finite_radio,
     space_by_artist,
 )
-from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.player_queues.state import PlayAction, PlayerQueueData
 from music_assistant.controllers.players.constants import SwitchedOffAction
 from tests.common import UnlinkedQueueIds, use_queue_id_binding
 
@@ -351,6 +351,7 @@ class _FakeController(UnlinkedQueueIds):
             queue_id: PlayerQueueData(queue=cast("PlayerQueue", queue))
             for queue_id, queue in queues.items()
         }
+        self._play_actions: dict[asyncio.Task[Any] | None, PlayAction] = {}
         self.calls: list[str] = []
         # the queues whose pending step was dropped
         self.dropped: list[str] = []
@@ -368,6 +369,7 @@ class _FakeController(UnlinkedQueueIds):
         self.dropped.append(queue_id)
         yield
 
+    _as_play_action = PlayerQueuesController._as_play_action
     _show_play_action = PlayerQueuesController._show_play_action
 
 

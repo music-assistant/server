@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from enum import StrEnum
 
-from music_assistant_models.enums import AlbumType, MediaType
+from music_assistant_models.enums import AlbumType, MediaType, QueueOption
 
 from music_assistant.controllers.streams.constants import (
     BUFFER_INACTIVITY_TIMEOUT,
@@ -122,6 +122,9 @@ MANAGED_POOL_SOURCE_CAP = 250
 # topped up this many seconds later.
 RUNNING_LOW_ITEMS = 5
 REFILL_DELAY = 5
+
+# The options that add media to the queue, where the others start to play it.
+ENQUEUE_ONLY_OPTIONS = (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
 
 # Media types that are not a pool of tracks to shuffle: an album is sequenced by its artist, a
 # podcast or audiobook only makes sense front to back, and a radio station is a single endless

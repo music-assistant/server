@@ -12,6 +12,7 @@ the parts that must survive a restart; the wire model itself carries no cache lo
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import MISSING, dataclass, field, fields
 from enum import Enum, auto
@@ -80,6 +81,45 @@ class QueueStep(Enum):
     WAITING = auto()  # the queue shows the item, its start on the player is still to come
     STARTING = auto()  # the item starts on the player; a further step takes its place
     DROPPED = auto()  # the step gave way to another command, which ends the transition to the item
+
+
+class StartDropped(Exception):
+    """A start gave way to another command before anything of it went to the player."""
+
+
+class RequestDropped(StartDropped):
+    """A play request gave way before it was known whether it only enqueues its media."""
+
+
+# compared by identity: two commands for one player are not the same one
+@dataclass(slots=True, eq=False)
+class PlayAction:
+    """A command that can start playback, from its arrival until it is done."""
+
+    # the players it can start playback on
+    player_ids: set[str]
+    # a later command took the place of what it starts
+    gave_way: bool = False
+    # it runs on the queue, and no longer waits for other commands on the player
+    has_turn: bool = False
+    # a play request that only enqueues its media starts nothing and is not dropped. None while
+    # the default that decides it is not known
+    starts_playback: bool | None = True
+
+
+@dataclass(slots=True)
+class LoadingStart:
+    """A start of a queue that still loads what it plays: nothing of it went to the player yet."""
+
+    # the loading runs in this timeout, which expires once a command drops the start
+    scope: asyncio.Timeout
+    action: PlayAction
+    # the index of the item that loads, None while it is looked up what to play
+    index: int | None
+
+    def drop_error(self) -> StartDropped:
+        """Return the error that ends the loading once it is dropped."""
+        return StartDropped() if self.action.starts_playback else RequestDropped()
 
 
 class DetachedPosition(NamedTuple):
@@ -157,6 +197,8 @@ class PlayerQueueData:
     # (monotonic) the last one was asked for
     step: QueueStep | None = None
     last_step_time: float | None = None
+    # the start that loads what it plays, until that goes to the player
+    loading_start: LoadingStart | None = None
     # when (monotonic) the player was sent the item that starts. Kept when a further step or a
     # stop breaks that start off, as the player can still be about to play the item
     start_sent_at: float | None = None
@@ -518,6 +560,7 @@ FIELDS_RESET_BY_A_MOVE: Final = frozenset(
         "transitioning",
         "step",
         "last_step_time",
+        "loading_start",
         "start_sent_at",
         "session_id",
         "started_session_id",

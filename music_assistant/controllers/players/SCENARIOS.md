@@ -1394,11 +1394,12 @@ While the browser is away, the player is hidden, exposed to Home Assistant and n
 
 ## Commands to a busy player
 
-Playback commands to one player run one at a time: a command waits for the one before it. A
-volume command has a lock of its own and does not wait for a play. Moving a queue to another
-player holds both players until the other one plays, but not while a switched-off player starts
-up for it (BUSY-7): a play, a play of a queue item, stop, resume, next, previous or seek of either
-queue waits for the move. A pause and a clear of a queue take no lock and do not wait.
+Playback commands to one player run one at a time: a command waits for the one before it, except
+for a track that still loads, which gives way (BUSY-21 to BUSY-25). A volume command has a lock of
+its own and does not wait for a play. Moving a queue to another player holds both players until
+the other one plays, but not while a switched-off player starts up for it (BUSY-7): a play, a play
+of a queue item, stop, resume, next, previous or seek of either queue waits for the move. A pause
+and a clear of a queue take no lock and do not wait.
 
 ### BUSY-1 · A command waits for the command that holds the player
 
@@ -1638,6 +1639,96 @@ whose music service is still looking it up at the clear does not go to Den at al
 - Proven by:
   - `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
   - `test_commands.py::test_a_clear_while_a_track_still_loads_starts_nothing`
+
+### BUSY-21 · A stop or a pause ends a track that still loads
+
+Den plays or is stopped. The user picks another track, and its music service takes 20 s to have it
+ready. A stop or a pause in that time halts Den at once: the track never goes to the speaker, the
+play ends without an error, and the queue shows that track at its start. A play after that starts
+it. The same holds while a live source plays on Den, for a power off, and for a track picked on a
+speaker that still plays along with another one. A second pick, a play or a seek that waits behind the
+first one ends with it, and so does a Next or a Previous that waits for tracks that are added.
+
+- End-to-end: **possible with** a music provider in the lab that holds a track back for a while.
+- Proven by:
+  - `test_loading_start.py::test_a_stop_or_a_pause_ends_a_track_that_loads`
+  - `test_loading_start.py::test_a_halt_of_a_live_source_ends_a_track_that_loads`
+  - `test_loading_start.py::test_a_stop_ends_a_play_of_a_paused_live_source_that_waits`
+  - `test_loading_start.py::test_a_halt_of_a_group_member_ends_the_track_it_loads_for_itself`
+  - `test_loading_start.py::test_a_stop_or_a_pause_ends_a_start_that_waits_behind_a_track_that_loads`
+  - `test_loading_start.py::test_a_command_ends_a_step_that_waits_for_tracks_that_are_added`
+  - `test_loading_start.py::test_a_power_off_ends_a_track_that_loads`
+
+### BUSY-22 · Another track takes the place of a track that still loads
+
+While a track loads, the user presses Next or Previous, or picks another track. That one starts right
+away and the first one never plays. A Next goes to the track after the one that loaded, a Previous to
+the one before it. A Next at the end of the queue has no track to go to: it ends nothing, and skips
+no track of a request that is still looked up. One that waits for tracks that are added goes to
+those. Of two picks the last one plays, also when the first one takes longer to look up, and also
+when it is made on a speaker that is grouped with Den. A queue that is moved to Den, an input that is
+selected on it and a live source that starts on it take the place of the track in the same way.
+
+- End-to-end: **possible with** a music provider in the lab that holds a track back for a while.
+- Proven by:
+  - `test_loading_start.py::test_another_track_takes_the_place_of_a_track_that_loads`
+  - `test_loading_start.py::test_a_next_at_the_end_of_the_queue_leaves_the_track_that_loads_alone`
+  - `test_loading_start.py::test_a_next_at_the_end_of_the_queue_skips_no_track_of_a_play_request`
+  - `test_loading_start.py::test_an_older_pick_does_not_take_the_place_of_a_newer_one`
+  - `test_loading_start.py::test_a_next_at_the_end_of_the_queue_goes_to_the_track_that_is_added`
+  - `test_loading_start.py::test_a_pick_whose_lookup_takes_long_ends_the_track_that_loads_first`
+  - `test_loading_start.py::test_a_pick_on_a_group_member_ends_the_track_that_loads_first`
+  - `test_loading_start.py::test_a_request_takes_the_place_of_a_next_once_it_is_looked_up`
+  - `test_loading_start.py::test_a_next_leaves_a_pick_alone_that_waits_for_tracks_that_are_added`
+  - `test_loading_start.py::test_a_command_on_the_leader_ends_a_pick_on_a_member_that_goes_to_it`
+  - `test_loading_start.py::test_a_queue_that_moves_to_a_speaker_ends_the_track_it_loads`
+  - `test_loading_start.py::test_a_queue_that_moves_to_a_speaker_ends_a_pick_that_waits_on_it`
+  - `test_loading_start.py::test_an_input_ends_a_track_that_loads`
+  - `test_loading_start.py::test_a_live_source_ends_a_track_that_loads`
+
+### BUSY-23 · A command that picks nothing else leaves a track that loads alone
+
+While a track loads, the user presses play or resume, goes to a position, or adds a track to the
+queue. The track loads on and plays, and the command follows. A track picked on a speaker of a
+stopped group plays as well when the group is played while that track is looked up. A track that a
+Next or a Previous goes to is not left behind for a track that is added either. The end of a long
+pause, which stops a speaker, waits for a track that loads, but not longer for a track that is only
+added. The next track that the server starts by itself waits as well: it never takes the place of
+what a user picked. A track that took the only stream of its service over from another speaker, which
+stopped for it, is not ended by a command on that speaker.
+
+- End-to-end: **possible with** a music provider in the lab that holds a track back for a while.
+- Proven by:
+  - `test_loading_start.py::test_a_command_that_picks_nothing_else_leaves_a_track_that_loads_alone`
+  - `test_loading_start.py::test_a_play_on_the_leader_leaves_a_pick_on_a_member_alone`
+  - `test_loading_start.py::test_a_request_that_adds_its_tracks_leaves_a_next_alone`
+  - `test_loading_start.py::test_the_end_of_a_long_pause_leaves_a_track_alone_that_loads`
+  - `test_loading_start.py::test_a_track_that_is_added_does_not_make_a_pause_last_longer`
+  - `test_loading_start.py::test_a_command_on_a_speaker_that_gave_up_its_stream_leaves_the_track_that_took_it_alone`
+
+### BUSY-24 · A command ends a play request that still looks up its tracks
+
+Den plays. The user plays a large playlist, whose tracks take 20 s to look up. A stop, a pause or
+another pick in that time acts at once, on what Den plays, and the queue keeps its tracks. A request
+that only adds its tracks to the queue is not ended by a stop: they are added. The stop waits for
+that, unless only the lookup tells that the request adds its tracks. A station, whose first tracks
+are looked up once the queue plays from it, keeps the queue after a stop or a pause, but does not
+start: a play after that starts what the queue shows.
+
+- End-to-end: **possible with** a music provider in the lab that holds a lookup back for a while.
+- Proven by:
+  - `test_loading_start.py::test_a_command_ends_a_play_request_that_looks_up_its_tracks`
+  - `test_loading_start.py::test_a_play_after_a_station_was_halted_starts_what_the_queue_shows`
+  - `test_loading_start.py::test_a_stop_leaves_a_request_alone_that_adds_its_tracks`
+
+### BUSY-25 · A speaker that goes away ends a track that still loads
+
+Den is gone from the network or removed, or its provider goes, while a track loads for it. The play
+ends without an error. When Den comes back its queue shows that track, and a play starts it. A speaker
+that only loses its connection for a moment plays the track once it is ready.
+
+- End-to-end: **possible with** a music provider in the lab that holds a track back for a while.
+- Proven by: `test_loading_start.py::test_a_speaker_that_goes_ends_a_track_that_loads`
 
 ## What a stopped player keeps for a moment
 

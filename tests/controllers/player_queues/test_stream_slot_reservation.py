@@ -275,19 +275,15 @@ async def test_a_preview_that_waits_does_not_take_the_stream_at_a_skip(
     await asyncio.gather(preview, return_exceptions=True)
 
 
-@pytest.mark.parametrize(
-    "reported", [False, True], ids=["pause command", "pause the player reports"]
-)
-async def test_a_pause_during_a_skip_does_not_end_the_stream_kept_for_it(
-    rig: SlotRig, reported: bool
+async def test_a_pause_a_player_reports_during_a_skip_does_not_end_the_stream_kept_for_it(
+    rig: SlotRig,
 ) -> None:
-    """A pause while a skip fetches its track leaves the stream that is kept for that track."""
+    """A player that reports a pause while a skip fetches its track leaves that track its stream."""
     tracks = rig.play("track 0", "track 1", "track 2")
     await rig.ask(tracks[0])
     preview = asyncio.create_task(_preview(rig, BRIEF_WAIT))
     await _turns()
     allow_starts(rig)
-    rig.mass.players._handle_cmd_pause = AsyncMock()
     rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
     rig.queues._update_current_index_from_player = MagicMock(  # type: ignore[method-assign]
         return_value=False
@@ -297,18 +293,15 @@ async def test_a_pause_during_a_skip_does_not_end_the_stream_kept_for_it(
     async def _load(queue_item: QueueItem, **_kwargs: object) -> None:
         await rig.queues._abort_superseded_source_buffers(queue_item)
         await _turns()
-        # the user pauses while the skip still fetches the stream details of its track
-        if reported:
-            rig.queues._update_queue_from_player(
-                SimpleNamespace(  # type: ignore[arg-type]
-                    player_id=QUEUE_ID,
-                    name="Queue A",
-                    available=True,
-                    playback_state=PlaybackState.PAUSED,
-                )
+        # the report comes in while the skip still fetches the stream details of its track
+        rig.queues._update_queue_from_player(
+            SimpleNamespace(  # type: ignore[arg-type]
+                player_id=QUEUE_ID,
+                name="Queue A",
+                available=True,
+                playback_state=PlaybackState.PAUSED,
             )
-        else:
-            await rig.queues.pause(QUEUE_ID)
+        )
         await _turns()
         kept_after_the_pause.append(QUEUE_ID in rig.provider.stream_slot_reservations)
         await rig.audio.get_audio_buffer(queue_item, reason="prepare", capacity_wait_timeout=0)
@@ -321,6 +314,31 @@ async def test_a_pause_during_a_skip_does_not_end_the_stream_kept_for_it(
     assert rig.fills(rig.buffer(tracks[2]))
     with pytest.raises(ProviderStreamLimitError):
         await preview
+
+
+async def test_a_pause_command_during_a_skip_frees_the_stream_kept_for_it(rig: SlotRig) -> None:
+    """A pause while a skip fetches its track ends the skip, and its stream is free at once."""
+    tracks = rig.play("track 0", "track 1", "track 2")
+    await rig.ask(tracks[0])
+    allow_starts(rig)
+    rig.mass.players._handle_fake_pause = AsyncMock()
+    fetching = asyncio.Event()
+
+    async def _load(queue_item: QueueItem, **_kwargs: object) -> None:
+        await rig.queues._abort_superseded_source_buffers(queue_item)
+        fetching.set()
+        await asyncio.Event().wait()
+
+    rig.queues._load_item = AsyncMock(side_effect=_load)  # type: ignore[method-assign]
+    skip = asyncio.create_task(rig.queues.play_index(QUEUE_ID, 2))
+    await fetching.wait()
+    assert QUEUE_ID in rig.provider.stream_slot_reservations
+
+    await rig.queues.pause(QUEUE_ID)
+
+    await skip
+    assert QUEUE_ID not in rig.provider.stream_slot_reservations
+    assert await _preview(rig, BRIEF_WAIT)
 
 
 async def test_a_pause_during_a_skip_does_not_take_the_stream_from_the_track_it_plays(

@@ -64,6 +64,8 @@ from .grouping_plan import ChangeKind, GroupChange
 from .helpers import handle_player_command
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from music_assistant_models.media_items import MediaItemType
     from music_assistant_models.player import OutputProtocol
     from music_assistant_models.player_queue import PlayerQueue
@@ -90,12 +92,8 @@ class PlaybackMixin(_PlayerControllerBase):
         :param player_id: player_id of the player to handle the command.
         """
         async with contextlib.AsyncExitStack() as stack, contextlib.AsyncExitStack() as locks:
-            if active_queue := self.get_active_queue(self._get_player_with_redirect(player_id)):
-                # a step (next, previous) that still starts its item ends here: the stop does not
-                # wait for that item to play
-                stack.enter_context(
-                    self.mass.player_queues._in_place_of_step(active_queue.queue_id)
-                )
+            # the stop does not wait for what is about to play
+            stack.enter_context(self._in_place_of_starts(player_id))
             await locks.enter_async_context(
                 self._playback_owner_locks(player_id, hold_player=False)
             )
@@ -132,6 +130,8 @@ class PlaybackMixin(_PlayerControllerBase):
         :param player_id: player_id of the player to handle the command.
         """
         async with self._playback_owner_locks(player_id, hold_player=False):
+            if not self.mass.player_queues._start_goes_ahead():
+                return
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
             self.check_player_access(self.get_playback_owner(player).player_id)
@@ -174,12 +174,13 @@ class PlaybackMixin(_PlayerControllerBase):
         :param player_id: player_id of the player to handle the command.
         """
         player = self._get_player_with_redirect(player_id)
-        # Redirect to queue controller if it is active
-        if active_queue := self.get_active_queue(player):
-            await self.mass.player_queues.pause(active_queue.queue_id)
-            return
-        # Delegate to internal handler for actual implementation
-        await self._handle_cmd_pause(player.player_id)
+        with self._in_place_of_starts(player_id):
+            # Redirect to queue controller if it is active
+            if active_queue := self.get_active_queue(player):
+                await self.mass.player_queues.pause(active_queue.queue_id)
+                return
+            # Delegate to internal handler for actual implementation
+            await self._handle_cmd_pause(player.player_id)
 
     @api_command("players/cmd/play_pause", required_scope=Scope.PLAYERS_CONTROL)
     @handle_player_command(
@@ -195,9 +196,9 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         player = self._get_player_with_redirect(player_id)
         if player.playback_state == PlaybackState.PLAYING:
-            await self.cmd_pause(player.player_id)
+            await self.cmd_pause(player_id)
         else:
-            await self.cmd_play(player.player_id)
+            await self.cmd_play(player_id)
 
     @api_command("players/cmd/resume", required_scope=Scope.PLAYERS_CONTROL)
     @handle_player_command(switched_off=SwitchedOffAction.POWER_ON, to_playback_owner=True)
@@ -214,6 +215,8 @@ class PlaybackMixin(_PlayerControllerBase):
         :param media: Optional media to resume.
         """
         async with self._playback_owner_locks(player_id, hold_player=False):
+            if not self.mass.player_queues._start_goes_ahead():
+                return
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
             self.check_player_access(self.get_playback_owner(player).player_id)
@@ -739,6 +742,21 @@ class PlaybackMixin(_PlayerControllerBase):
                 translation_args=[player.name],
             )
         await self.mass.music.add_item_to_favorites(item)
+
+    @contextlib.contextmanager
+    def _in_place_of_starts(self, player_id: str) -> Iterator[None]:
+        """Take the place of what the queues that a halt of the player is for are about to play."""
+        player = self._get_player_with_redirect(player_id)
+        queues = self.mass.player_queues
+        # next to the queue that plays, its own queue and that of the player it plays along with:
+        # those can load what they play instead
+        queue_ids = {queues.queue_id_for(player_id), queues.queue_id_for(player.player_id)}
+        if active_queue := self.get_active_queue(player):
+            queue_ids.add(active_queue.queue_id)
+        with contextlib.ExitStack() as stack:
+            for queue_id in queue_ids:
+                stack.enter_context(queues._in_place_of_step(queue_id, drop_loading=True))
+            yield
 
     def _play_media_overrides_group(self, player_id: str) -> bool:
         """
@@ -1290,8 +1308,8 @@ class PlaybackMixin(_PlayerControllerBase):
             if (player := self.get_player(player_id)) is None or not player.fake_paused:
                 return
             if self._has_waiting_start(player):
-                # a start that waits for players to start up is about to play: the stop
-                # below would call it off, so the timeout counts again
+                # a start that loads, or waits for players to start up, is about to play: the
+                # stop below would call it off, so the timeout counts again
                 self._schedule_fake_pause_end(player_id)
                 return
             still_paused = (

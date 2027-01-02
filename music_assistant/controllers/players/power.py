@@ -16,7 +16,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AsyncExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -135,7 +135,16 @@ class PowerMixin(_PlayerControllerBase):
             if powered
             else self.get_group_and_player_lock(player_id)
         )
-        async with lock:
+        async with AsyncExitStack() as stack:
+            if not powered:
+                # what its queue is about to play (a next, a previous, a start that still loads)
+                # ends here: the player does not wait for that to play before it goes off
+                stack.enter_context(
+                    self.mass.player_queues._in_place_of_step(
+                        self.mass.player_queues.queue_id_for(player_id), drop_loading=True
+                    )
+                )
+            await stack.enter_async_context(lock)
             await self._handle_cmd_power(player_id, powered)
 
     @contextmanager
@@ -946,13 +955,21 @@ class PowerMixin(_PlayerControllerBase):
 
     def _has_waiting_start(self, player: Player) -> bool:
         """
-        Return whether a command still waits for players to start up before it acts on this one.
+        Return whether a command is still about to act on a player, such as to start playback.
 
-        That is a start of the player, or an addition to it, that waits for the switched-off
-        players it powered on, or a command that waits for the player itself.
+        That is a start of the player that loads what it plays or waits for its turn, a start of
+        the player, or an addition to it, that waits for the switched-off players it powered on,
+        or a command that waits for the player itself.
 
         :param player: The player to check.
         """
-        return player.player_id in self._power_on_waits or any(
-            owner_id == player.player_id for owner_id, _ in self._member_power_ons.values()
+        return (
+            player.player_id in self._power_on_waits
+            or any(owner_id == player.player_id for owner_id, _ in self._member_power_ons.values())
+            or any(
+                player.player_id in action.player_ids
+                and action.starts_playback is not False
+                and not action.gave_way
+                for action in self.mass.player_queues._play_actions.values()
+            )
         )

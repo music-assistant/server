@@ -9,10 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import itertools
 import random
 import secrets
 import time
-from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
+from contextlib import (
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -83,6 +91,7 @@ from music_assistant.controllers.player_queues.constants import (
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
     DEFAULT_PAUSE_TIMEOUT,
+    ENQUEUE_ONLY_OPTIONS,
     NEXT_ITEM_REPLACE_MARGIN,
     PAUSE_TIMEOUT_RANGE,
     PLAYBACK_START_TIMEOUT,
@@ -119,9 +128,13 @@ from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMi
 from music_assistant.controllers.player_queues.sleep_timer import QueueSleepTimerMixin
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import (
+    LoadingStart,
+    PlayAction,
     PlayerQueueData,
     QueueSnapshot,
     QueueStep,
+    RequestDropped,
+    StartDropped,
     exchange_fields_of_the_player,
     reset_fields_of_a_move,
 )
@@ -142,7 +155,7 @@ from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from music_assistant_models import BackgroundTask
     from music_assistant_models.config_entries import (
@@ -333,6 +346,9 @@ class PlayerQueuesController(
         # server-side per-queue records, keyed by queue_id; each bundles the wire PlayerQueue with
         # its items, dynamic-source items and runtime-only state (see PlayerQueueData)
         self._queue_data: dict[str, PlayerQueueData] = {}
+        # the commands that run or wait for their turn and can start playback, by their task, in
+        # the order they arrived
+        self._play_actions: dict[asyncio.Task[Any] | None, PlayAction] = {}
         # the id of the queue of each player, and the reverse, from its registration or from the
         # stored links (CONF_PLAYER_QUEUE_IDS)
         self._queue_id_by_player: dict[str, str] = {}
@@ -1042,60 +1058,46 @@ class PlayerQueuesController(
         # the request plays on the queue's player, with the queue that player holds after the
         # waits below
         player_id = self.player_id_for(queue.queue_id)
-        # a request with a sort that is not offered is rejected before anything is played
-        sort_field, sort_direction = await _resolve_play_sort(
-            media, sort_field, sort_direction, sort_by
-        )
-        # and so is one with a start position that has nothing to start
-        start_position = await _resolve_start_position(
-            media, start_item, start_position, start_from_beginning
-        )
-        # A live source is not queue content: it plays on the player while the queue
-        # keeps its own items. Selecting it is the real operation, so a play request
-        # naming one is forwarded there rather than enqueued.
-        if (
-            source_uri := await _resolve_audio_source_request(media, self.translation_owner)
-        ) is not None:
-            # selecting a source takes the player out of its group, so a player that plays no
-            # audio is refused first
-            self._check_plays_audio(player_id)
-            await self.mass.players.select_source(player_id, source_uri)
-            return
-        # the player whose queue the request goes to: the player itself or the owner of its group
-        player_id, option = await self._get_play_media_target(player_id, media, option, radio_mode)
-        # a player that plays no audio is refused before its queue is loaded or it is taken
-        # out of its group
-        self._check_plays_audio(player_id)
-        # a queue that does not play shows the play from the start of the power on
-        with ExitStack() as showing:
+        # another command that takes the place of the request counts from here
+        with (
+            suppress(StartDropped),
+            self._as_play_action(player_id) as action,
+            ExitStack() as making_way,
+        ):
+            # a request with a sort that is not offered is rejected before anything is played
+            sort_field, sort_direction = await _resolve_play_sort(
+                media, sort_field, sort_direction, sort_by
+            )
+            # and so is one with a start position that has nothing to start
+            start_position = await _resolve_start_position(
+                media, start_item, start_position, start_from_beginning
+            )
+            # A live source is not queue content: it plays on the player while the queue
+            # keeps its own items. Selecting it is the real operation, so a play request
+            # naming one is forwarded there rather than enqueued.
             if (
-                option not in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
-                and (player := self.mass.players.get_player(player_id)) is not None
-            ):
-                # media that starts to play takes the place of a step (next, previous) that has
-                # not played yet
-                showing.enter_context(self._in_place_of_step(self.queue_id_for(player_id)))
-                # powered on before the play action takes its locks, and so are the switched-off
-                # members of a group; media that is only enqueued leaves the player switched off
-                if (
-                    player.offline_by_power_control
-                    or (
-                        player.type == PlayerType.GROUP
-                        and self.mass.players._members_to_power_on(player)
-                    )
-                ) and not await self._only_enqueues_by_default(
-                    player_id, media, option, radio_mode
-                ):
-                    showing.enter_context(self._show_play_action(self.queue_id_for(player_id)))
-                    if player.offline_by_power_control:
-                        await self.mass.players._power_on_switched_off_player(player_id)
-                    else:
-                        await self.mass.players._power_on_members(player)
-            # Lock is acquired by the @handle_play_action decorator on the internal handler
-            await self._handle_play_media(
-                self.queue_id_for(player_id),
-                media,
-                option,
+                source_uri := await _resolve_audio_source_request(media, self.translation_owner)
+            ) is not None:
+                # selecting a source takes the player out of its group, so a player that plays no
+                # audio is refused first
+                self._check_plays_audio(player_id)
+                if not action.gave_way:
+                    await self.mass.players.select_source(player_id, source_uri)
+                return
+            action.starts_playback = await self._starts_playback(
+                media, self.queue_id_for(player_id), option, radio_mode
+            )
+            self._make_way_for_request(making_way, action, player_id)
+            # the player whose queue the request goes to: the player itself or the owner of its
+            # group
+            player_id, option = await self._get_play_media_target(
+                player_id, media, option, radio_mode
+            )
+            action.player_ids.add(player_id)
+            # a player that plays no audio is refused before its queue is loaded or it is taken
+            # out of its group
+            self._check_plays_audio(player_id)
+            details = (
                 radio_mode,
                 start_item,
                 sort_field,
@@ -1104,6 +1106,19 @@ class PlayerQueuesController(
                 start_position,
                 pin_source,
             )
+            try:
+                async with self._ready_to_play_media(action, player_id, media, option, radio_mode):
+                    # Lock is acquired by the @handle_play_action decorator on the internal handler
+                    await self._handle_play_media(
+                        self.queue_id_for(player_id), media, option, *details
+                    )
+            except RequestDropped:
+                # media that is only enqueued still goes in, behind the command that took its place
+                option = await self._get_default_option(player_id, media, radio_mode)
+                if option in ENQUEUE_ONLY_OPTIONS:
+                    await self._handle_play_media(
+                        self.queue_id_for(player_id), media, option, *details
+                    )
 
     @api_command(
         "player_queues/move_item",
@@ -1306,9 +1321,9 @@ class PlayerQueuesController(
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        # a step (next, previous) that still starts its item ends here: the stop does not wait
-        # for that item to play
-        with self._in_place_of_step(queue_id):
+        # a step (next, previous) that still starts its item, and any start that still loads what
+        # it plays, ends here: the stop does not wait for that to play
+        with self._in_place_of_step(queue_id, drop_loading=True):
             await self._handle_stop(queue_id)
 
     @api_command(
@@ -1340,12 +1355,18 @@ class PlayerQueuesController(
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        if (queue_data := self._queue_data.get(queue_id)) and queue_data.step is not None:
-            # its player plays the item before it, or nothing: the queue pauses at the start of
-            # the item it stepped to
-            with self._in_place_of_step(queue_id):
+        if (queue_data := self._queue_data.get(queue_id)) and (
+            queue_data.step is not None
+            or (queue_data.loading_start is not None and queue_data.loading_start.index is not None)
+        ):
+            # its player plays the item before it, or nothing: the queue pauses where the item it
+            # stepped to, or that it loads, starts
+            with self._in_place_of_step(queue_id, drop_loading=True):
                 await self._handle_stop(queue_id, pause=True)
             return
+        # what still looks up what to play, or waits for its turn, does not play after the pause
+        self._drop_waiting_starts(queue_id)
+        self._drop_loading(queue_id)
         self._set_transitioning(queue_id, False)
         if not (queue := self.get(queue_id)):
             return
@@ -1487,6 +1508,8 @@ class PlayerQueuesController(
         :param position: position in seconds to seek to in the current playing item.
         """
         self._check_player_permission(queue_id)
+        if not self._start_goes_ahead():
+            return
         queue = self._require_active_queue(queue_id)
         queue_player = self.mass.players.get_player(self.player_id_for(queue_id), True)
         if queue_player is None:
@@ -1610,7 +1633,6 @@ class PlayerQueuesController(
         required_scope=Scope.QUEUES_CONTROL,
         allow_impersonation=True,
     )
-    @handle_play_action(switched_off=SwitchedOffAction.POWER_ON)
     async def play_index(
         self,
         queue_id: str,
@@ -1630,8 +1652,15 @@ class PlayerQueuesController(
             and any other item at its start.
         :param fade_in: Fade the item in.
         """
+        queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        await self._play_index(queue_id, index, seek_position or None, fade_in)
+        # what the server plays on by itself waits for a start that still loads what a user picked,
+        # and so does a part of another command, such as a resume, that does not take its place
+        drop_loading = not (
+            self.mass.players.continues_playback() or asyncio.current_task() in self._play_actions
+        )
+        with self._in_place_of_step(queue_id, drop_loading=drop_loading):
+            await self._handle_play_index(queue_id, index, seek_position or None, fade_in)
 
     @api_command(
         "player_queues/transfer",
@@ -1677,8 +1706,8 @@ class PlayerQueuesController(
         target_player = self.mass.players.get_player(target_player_id)
         async with AsyncExitStack() as stack:
             # the target gets the items of the source, which take the place of a step (next,
-            # previous) on it that has not played yet
-            stack.enter_context(self._in_place_of_step(target_queue_id))
+            # previous) or a start on it that has not played yet
+            stack.enter_context(self._in_place_of_step(target_queue_id, drop_loading=True))
             # a target that does not play shows the transfer from the start of the power on
             start_up_indicator = stack.enter_context(ExitStack())
             shows_start_up = False
@@ -2926,13 +2955,7 @@ class PlayerQueuesController(
             and (option := await self._get_default_play_option(media, owner.player_id)) is None
         ):
             return player_id, option
-        if option in (QueueOption.PLAY, QueueOption.REPLACE) and bool(
-            self.mass.config.get_player_value(
-                player.player_id,
-                CONF_PLAY_MEDIA_OVERRIDES_GROUP,
-                CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP.default_value,
-            )
-        ):
+        if option in (QueueOption.PLAY, QueueOption.REPLACE) and self._leaves_group_to_play(player):
             # the loader settles a default against the player's own queue, which plays it
             return player_id, requested_option
         self._check_player_permission(self.queue_id_for(owner.player_id))
@@ -3067,14 +3090,50 @@ class PlayerQueuesController(
         queue_data = self._queue_data.get(queue_id)
         if queue_data is not None and queue_data.step == QueueStep.STARTING:
             self._handle_step(queue_id, find_index)
-        else:
-            await self._step_in_turn(queue_id, find_index)
+            return
+        drops_loading = False
+        request: PlayAction | None = None
+        if (
+            queue_data is not None
+            and (queue := queue_data.queue).active
+            and (start := queue_data.loading_start) is not None
+            # a step while media is only enqueued waits for that
+            and start.action.starts_playback is not False
+        ):
+            # any other start that still loads gives way too, and the step moves on from the item it
+            # loads. A step that has nowhere to go from there leaves it alone
+            origin = queue if start.index is None else replace(queue, current_index=start.index)
+            drops_loading = find_index(origin) is not None
+            if not drops_loading and start.index is None:
+                if start.action.starts_playback:
+                    # meant for what played before the request, not for the tracks it brings
+                    return
+                request = start.action
+        with (
+            self._in_place_of_step(queue_id, drop_loading=True) if drops_loading else nullcontext()
+        ):
+            await self._step_in_turn(queue_id, find_index, request)
 
     @handle_play_action
     async def _step_in_turn(
-        self, queue_id: str, find_index: Callable[[PlayerQueue], int | None]
+        self,
+        queue_id: str,
+        find_index: Callable[[PlayerQueue], int | None],
+        request: PlayAction | None,
     ) -> None:
-        """Handle a step within a queue once no other command holds its player (see _step)."""
+        """
+        Handle a step within a queue once no other command holds its player (see _step).
+
+        :param queue_id: The queue to step in.
+        :param find_index: Gives the index the queue steps to, None when it has nowhere to go.
+        :param request: The play request that was still looked up when the step had nowhere to go,
+            None when there was none.
+        """
+        if not self._start_goes_ahead():
+            return
+        if request is not None and request.starts_playback:
+            # it plays after all, and the step skips none of its tracks
+            return
         self._handle_step(queue_id, find_index)
 
     def _index_of_next(self, queue: PlayerQueue) -> int | None:
@@ -3235,8 +3294,8 @@ class PlayerQueuesController(
             self._end_session(queue_data, queue_data.session_id)
 
     def _cancel_pending_playback(self, queue_id: str) -> None:
-        """Cancel the queue's pending step, preload, enqueue-next and prewarm work."""
-        self._drop_step(queue_id)
+        """Cancel the queue's pending step or start, preload, enqueue-next and prewarm work."""
+        self._drop_step(queue_id, drop_loading=True)
         # cancel in-flight preload/enqueue-next so it can't enqueue after stop
         self.mass.cancel_task(f"preload_next_item_{queue_id}")
         self.mass.cancel_timer(f"enqueue_next_item_{queue_id}")
@@ -3265,7 +3324,171 @@ class PlayerQueuesController(
             self.mass.cancel_timer(task_id)
             self.mass.cancel_task(task_id)
 
-    def _drop_step(self, queue_id: str) -> bool:
+    @asynccontextmanager
+    async def _loading_start(
+        self, queue_id: str, index: int | None, starts_playback: bool | None = True
+    ) -> AsyncIterator[LoadingStart]:
+        """Let commands drop the start that loads in the block, which then raises StartDropped."""
+        queue_data = self._queue_data[queue_id]
+        with self._as_play_action(self.player_id_for(queue_id)) as action:
+            action.starts_playback = starts_playback
+            start = LoadingStart(asyncio.timeout(None), action, index)
+            if action.gave_way and starts_playback is not False:
+                # a command took its place while it waited for its turn
+                raise start.drop_error()
+            try:
+                async with start.scope:
+                    queue_data.loading_start = start
+                    try:
+                        yield start
+                    finally:
+                        queue_data.loading_start = None
+            except TimeoutError:
+                # a timeout of the loading itself is no drop
+                if not start.scope.expired():
+                    raise
+                raise start.drop_error() from None
+            if action.gave_way and action.starts_playback:
+                # the loading was done just before it got cancelled
+                raise start.drop_error()
+
+    def _drop_loading(self, queue_id: str) -> bool:
+        """Drop a start that still loads; return whether its transition is left to the caller."""
+        queue_data = self._queue_data.get(queue_id)
+        if (
+            queue_data is None
+            or (start := queue_data.loading_start) is None
+            # the start itself, such as one that stops the queue as nothing can play
+            or start.action is self._play_actions.get(asyncio.current_task())
+        ):
+            return False
+        start.action.gave_way = True
+        if start.action.starts_playback is False:
+            return False
+        queue_data.loading_start = None
+        start.scope.reschedule(0)
+        if start.index is None:
+            return False
+        # from here on it is like a step to that item that gave way
+        queue_data.step = QueueStep.DROPPED
+        return True
+
+    def _drop_waiting_starts(self, queue_id: str) -> None:
+        """Drop what the earlier play actions on the queue start that have not had their turn yet."""
+        for action in self._earlier_play_actions(queue_id):
+            action.gave_way = True
+
+    def _start_goes_ahead(self) -> bool:
+        """Return whether no later command took the place of the running one while it waited."""
+        action = self._play_actions.get(asyncio.current_task())
+        return action is None or not action.gave_way
+
+    def _earlier_play_actions(self, queue_id: str) -> list[PlayAction]:
+        """Return the play actions on the player of a queue that came before the running command."""
+        player_id = self.player_id_for(queue_id)
+        task = asyncio.current_task()
+        if task not in self._play_actions and self.mass.players.holds_player_lock(player_id):
+            # a command that has its turn already: what waits for the player came after it
+            return []
+        earlier = itertools.takewhile(lambda item: item[0] is not task, self._play_actions.items())
+        return [action for _, action in earlier if player_id in action.player_ids]
+
+    @contextmanager
+    def _as_play_action(self, player_id: str | None) -> Iterator[PlayAction]:
+        """
+        Let later commands drop what the block starts, also before it has its turn.
+
+        :param player_id: The player the block can start playback on, None when it starts nothing.
+        """
+        task = asyncio.current_task()
+        player_ids = set() if player_id is None else {player_id}
+        if (action := self._play_actions.get(task)) is not None:
+            # a part of the command that runs in this task
+            action.player_ids |= player_ids
+            yield action
+            return
+        action = self._play_actions[task] = PlayAction(player_ids)
+        try:
+            yield action
+        finally:
+            del self._play_actions[task]
+
+    def _make_way_for_request(
+        self, making_way: ExitStack[bool | None], action: PlayAction, player_id: str
+    ) -> None:
+        """
+        Let what came before a play request give way, before any of its media is looked up.
+
+        Nothing gives way as long as it is not known whether the request starts playback.
+
+        :param making_way: The stack that holds the place the request takes, until it is done.
+        :param action: The play request.
+        :param player_id: The player the play request is for.
+        """
+        if (player := self.mass.players.get_player(player_id)) is None:
+            return
+        owner = self.mass.players.get_playback_owner(player)
+        if (
+            owner is not player
+            and self.get(self.queue_id_for(owner.player_id)) is not None
+            and not self._leaves_group_to_play(player)
+        ):
+            player_id = owner.player_id
+            # a command on the owner can take the place of the request from here on
+            action.player_ids.add(player_id)
+        if not action.starts_playback or action.gave_way:
+            return
+        queue_id = self.queue_id_for(player_id)
+        takes_over = bool(self._earlier_play_actions(queue_id))
+        making_way.enter_context(self._in_place_of_step(queue_id, drop_loading=True))
+        if takes_over:
+            making_way.enter_context(self._show_play_action(queue_id))
+
+    @asynccontextmanager
+    async def _ready_to_play_media(
+        self,
+        action: PlayAction,
+        player_id: str,
+        media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
+        option: QueueOption | None,
+        radio_mode: bool,
+    ) -> AsyncIterator[None]:
+        """Make way on the queue and power its player on, for a play request that starts playback."""
+        player = self.mass.players.get_player(player_id)
+        if option in ENQUEUE_ONLY_OPTIONS or player is None:
+            # media that is only enqueued leaves the player switched off
+            yield
+            return
+        if action.gave_way:
+            # a command took its place during the lookups before
+            raise StartDropped if action.starts_playback or option is not None else RequestDropped
+        queue_id = self.queue_id_for(player_id)
+        # powered on before the play action takes its locks, and so are the switched-off members of
+        # a group. What did not give way to the request yet does then as well
+        prepares = (
+            player.offline_by_power_control
+            or (player.type == PlayerType.GROUP and self.mass.players._members_to_power_on(player))
+            or (action.starts_playback is None and self._earlier_play_actions(queue_id))
+        )
+        # a queue that does not play shows the play from the start of the power on
+        with ExitStack() as showing:
+            if prepares and (
+                option is not None
+                or await self._get_default_option(player_id, media, radio_mode)
+                not in ENQUEUE_ONLY_OPTIONS
+            ):
+                if action.gave_way:
+                    raise StartDropped
+                queue_id = self.queue_id_for(player_id)
+                showing.enter_context(self._in_place_of_step(queue_id, drop_loading=True))
+                showing.enter_context(self._show_play_action(queue_id))
+                if player.offline_by_power_control:
+                    await self.mass.players._power_on_switched_off_player(player_id)
+                elif player.type == PlayerType.GROUP:
+                    await self.mass.players._power_on_members(player)
+            yield
+
+    def _drop_step(self, queue_id: str, drop_loading: bool = False) -> bool:
         """
         Drop a step within a queue (next, previous) that has not played its item yet.
 
@@ -3274,12 +3497,13 @@ class PlayerQueuesController(
         player goes on.
 
         :param queue_id: The queue the step was asked for.
-        :return: Whether a step was dropped, so its transition is left to the caller to end
+        :param drop_loading: Drop any other start that still loads what it plays as well.
+        :return: Whether a step or start was dropped, so its transition is left to the caller to end
             (see _end_dropped_step).
         """
         queue_data = self._queue_data.get(queue_id)
         if queue_data is None or queue_data.step not in (QueueStep.WAITING, QueueStep.STARTING):
-            return False
+            return drop_loading and self._drop_loading(queue_id)
         task_id = f"queue_play_index_{queue_id}"
         if (task := self.mass.get_task(task_id)) is not None and task is asyncio.current_task():
             # the move of the step itself, which plays its item through a play action, or stops
@@ -3321,7 +3545,7 @@ class PlayerQueuesController(
             await self.mass.players._wait_for_playback_state(player, PlaybackState.PLAYING, timeout)
 
     @contextmanager
-    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+    def _in_place_of_step(self, queue_id: str, drop_loading: bool = False) -> Iterator[None]:
         """
         Take the place of a step within a queue (next, previous) that has not played its item yet.
 
@@ -3330,10 +3554,14 @@ class PlayerQueuesController(
         its player again after it. A user who may not use the player of the queue drops nothing.
 
         :param queue_id: The queue the step was asked for.
+        :param drop_loading: Also take the place of any other start that still loads what it plays
+            or waits for its turn.
         """
         # without the permission, the action that asks for it is refused
         is_refused = get_current_user() and not self._has_player_permission(queue_id)
-        dropped = not is_refused and self._drop_step(queue_id)
+        if drop_loading and not is_refused:
+            self._drop_waiting_starts(queue_id)
+        dropped = not is_refused and self._drop_step(queue_id, drop_loading)
         try:
             yield
         finally:
@@ -3720,8 +3948,8 @@ class PlayerQueuesController(
         pause_timeout = self.pause_timeout
         while _is_paused():
             if self.mass.players._has_waiting_start(player):
-                # a start that waits for players to start up is about to play: the
-                # stop below would call it off, so the timeout counts from its end
+                # a start that loads, or waits for players to start up, is about to play:
+                # the stop below would call it off, so the timeout counts from its end
                 count = 0
             elif count >= pause_timeout:
                 break
@@ -3816,7 +4044,14 @@ class PlayerQueuesController(
         self._queue_data[queue_id].step = QueueStep.STARTING
         await self._play_index(queue_id, index, None, fade_in=False)
 
-    async def _play_index(
+    @handle_play_action(switched_off=SwitchedOffAction.POWER_ON)
+    async def _handle_play_index(
+        self, queue_id: str, index: int | str, seek_position: int | None, fade_in: bool
+    ) -> None:
+        """Play an item under the player's playback lock, without checking any permissions."""
+        await self._play_index(queue_id, index, seek_position, fade_in)
+
+    async def _play_index(  # noqa: PLR0915
         self,
         queue_id: str,
         index: int | str,
@@ -3888,9 +4123,23 @@ class PlayerQueuesController(
 
             # try to load the item, retry with next item if it fails
             requested_index = index
-            index, queue_item = await self._load_start_item(
-                queue_id, queue_data, requested_index, seek_position, fade_in
-            )
+            try:
+                async with self._loading_start(queue_id, index=requested_index):
+                    index, queue_item = await self._load_start_item(
+                        queue_id, queue_data, requested_index, seek_position, fade_in
+                    )
+            except StartDropped:
+                # the command that took its place acts on the item that was asked for
+                if (picked := self.get_item(queue_id, requested_index)) is not None:
+                    self._make_start_item_current(
+                        queue_id, queue_data, requested_index, picked, seek_position
+                    )
+                    queue.resume_pos = seek_position
+                if queue.state != PlaybackState.PLAYING:
+                    # no playback of the queue is left whose end lets go of the audio of this start,
+                    # and a player that is paused holds what played before it
+                    self._end_session(queue_data, session_id)
+                return
             # from its start the item plays anew; a start further in is a seek or a resume of
             # the playback it was in
             if index != requested_index or not seek_position:
@@ -4114,32 +4363,64 @@ class PlayerQueuesController(
         # a seek within the item must not keep its position from before
         self._move_position_in_item(queue_data, int(queue.elapsed_time))
 
-    async def _only_enqueues_by_default(
+    async def _get_default_option(
         self,
         player_id: str,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
-        option: QueueOption | None,
         radio_mode: bool,
-    ) -> bool:
+    ) -> QueueOption | None:
         """
-        Return whether a request without an option only adds its media, as the user's default says.
+        Return the option of a play request that names none, before it has its turn on the queue.
 
         :param player_id: The player whose queue plays the request.
         :param media: The media of the play request.
-        :param option: The enqueue option of the play request.
         :param radio_mode: The deprecated radio mode of the play request.
+        :return: The option, None when the request plays none of its media.
         :raises PlayerCommandFailed: When looking up the media takes longer than the deadline
             of a play request.
         """
-        if option is not None:
-            return False
-        default: QueueOption | None
         if radio_mode:
-            default = self._default_enqueue_option(MediaType.PLAYLIST, self.queue_id_for(player_id))
-        else:
-            async with play_request_deadline(self.translation_owner):
-                default = await self._get_default_play_option(media, player_id)
-        return default in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
+            return self._default_enqueue_option(MediaType.PLAYLIST, self.queue_id_for(player_id))
+        async with play_request_deadline(self.translation_owner):
+            return await self._get_default_play_option(media, player_id)
+
+    async def _starts_playback(
+        self,
+        media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
+        queue_id: str,
+        option: QueueOption | None,
+        radio_mode: bool = False,
+    ) -> bool | None:
+        """
+        Return whether a play request starts playback, as far as it tells without a lookup.
+
+        :param media: The media of the play request.
+        :param queue_id: The queue that plays the request.
+        :param option: The enqueue option of the play request, None for the default.
+        :param radio_mode: The deprecated radio mode of the play request.
+        :return: False for a request that only enqueues. None when only a lookup tells: without
+            an option, and with media of more than one type or that does not name its type.
+        """
+        if option is None:
+            if radio_mode:
+                media_types = {MediaType.PLAYLIST}
+            else:
+                entries = media if isinstance(media, list) else [media]
+                media_types = {await _media_type(entry) for entry in entries}
+            if len(media_types) != 1 or MediaType.UNKNOWN in media_types:
+                return None
+            option = self._default_enqueue_option(media_types.pop(), queue_id)
+        return option not in ENQUEUE_ONLY_OPTIONS
+
+    def _leaves_group_to_play(self, player: Player) -> bool:
+        """Return whether new content for a player takes it out of its group, to play it there."""
+        return bool(
+            self.mass.config.get_player_value(
+                player.player_id,
+                CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+                CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP.default_value,
+            )
+        )
 
     def _resolve_queue_id(self, queue_id: str) -> str:
         """

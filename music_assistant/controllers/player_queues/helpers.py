@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
 
     from music_assistant import MusicAssistant
-    from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.controllers.player_queues.state import PlayAction, PlayerQueueData
     from music_assistant.models.player import Player
 
 
@@ -92,6 +92,8 @@ class _PlayActionHost(Protocol):
 
     def _in_place_of_step(self, queue_id: str) -> AbstractContextManager[None]: ...
 
+    def _as_play_action(self, player_id: str | None) -> AbstractContextManager[PlayAction]: ...
+
     def _show_play_action(
         self, queue_id: str, *, while_playing: bool = False
     ) -> AbstractContextManager[None]: ...
@@ -136,6 +138,8 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
     for players to start up. The action waits for a running one to finish and fails
     with ResourceBusyError when that takes too long, rather than run alongside it.
     Uses an internal refcount so nested actions don't clear the flag prematurely.
+    An action that powers the player on to start playback does nothing when a later command took
+    its place while it waited.
     The action belongs to the queue's player: it runs on the queue that player holds once
     the locks are held.
 
@@ -171,7 +175,15 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             player_id = self.player_id_for(queue_id)
             # the action shows on a queue that does not play from the start of its wait for
             # players to start up; once it holds the locks it shows by itself
-            with ExitStack() as in_place_of_step, ExitStack() as waiting:
+            with (
+                # what runs as is starts nothing by itself: a stop, also of another player for
+                # the action it is a part of, or the loading of a play request
+                self._as_play_action(
+                    None if switched_off == SwitchedOffAction.RUN else player_id
+                ) as play_action,
+                ExitStack() as in_place_of_step,
+                ExitStack() as waiting,
+            ):
                 if switched_off == SwitchedOffAction.POWER_ON or starts_unless_playing:
                     # the action takes the place of a step (next, previous) that has not played
                     # yet, from the moment it arrives
@@ -210,6 +222,14 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                 # player from it first, which takes the group's lock - so that one is taken
                 # before the player's own (see PlayerController.get_group_and_player_lock)
                 async with self.mass.players.get_group_and_player_lock(player_id):
+                    if (
+                        switched_off == SwitchedOffAction.POWER_ON
+                        and play_action.gave_way
+                        and not play_action.has_turn
+                    ):
+                        # a later command took the place of this start while it waited
+                        return None
+                    play_action.has_turn = True
                     if (queue_id := self.queue_id_for(player_id)) != requested_queue_id:
                         if "queue_id" in kwargs:
                             kwargs["queue_id"] = queue_id

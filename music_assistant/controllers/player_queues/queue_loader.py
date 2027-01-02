@@ -62,6 +62,7 @@ from music_assistant.controllers.player_queues.autoplay import (
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES,
+    ENQUEUE_ONLY_OPTIONS,
     ENQUEUE_OPTION_AUTO,
     MANAGED_POOL_MAX,
     ORDERED_MEDIA_TYPES,
@@ -1042,7 +1043,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """
         # media that is only enqueued starts nothing, so a step (next, previous) that has not
         # played yet still plays its item
-        if option not in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT):
+        starts_playback = await self._starts_playback(media, queue_id, option, radio_mode)
+        if starts_playback:
             # cancel any pending play_index calls for this queue to prevent conflicts
             self._drop_step(queue_id)
             self._set_transitioning(queue_id, False)
@@ -1106,7 +1108,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # reported to the caller when none of the requested items made it through
         last_item_error: MusicAssistantError | None = None
         # resolve all media items
-        async with play_request_deadline(self.translation_owner):
+        async with (
+            self._loading_start(
+                queue_id, index=None, starts_playback=starts_playback
+            ) as loading_start,
+            play_request_deadline(self.translation_owner),
+        ):
             for item in media_list:
                 try:
                     requested = item
@@ -1136,6 +1143,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                             QueueOption.ADD,
                             QueueOption.NEXT,
                         )
+                        loading_start.action.starts_playback = option not in ENQUEUE_ONLY_OPTIONS
 
                     # the user picked this to play next, so it is inserted literally: a track on
                     # any queue, and any finite item on a dynamic queue

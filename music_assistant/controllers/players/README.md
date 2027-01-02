@@ -825,8 +825,9 @@ added to ends the addition the same way, and removing that player from it ends t
 player alone. A new start right after that waits for what is left of the start-up time of such a
 member, without switching its control once more.
 
-Three stops the server sends by itself do not call a wait off. While a command still waits for
-players to start up before it acts on a player (`_has_waiting_start`):
+Three stops the server sends by itself do not call a wait off, and neither do they end a start that
+still loads what it plays. While a command waits for players to start up before it acts on a
+player, or a start of that player loads or waits for its turn (`_has_waiting_start`):
 
 - the pause timeout of a queue does not stop the paused queue of that player, and counts again
   from the end of the wait;
@@ -1190,7 +1191,8 @@ A command holds the lock of the player it works on, and of no player it only pas
   the way `get_group_and_player_lock` does. It holds the source's and the target's player from
   before it reads either queue until the target plays. A queue play action on either player
   (play, stop, resume, next, previous, seek, play index, play media) waits for it, and it for such
-  an action; a pause and a clear of a queue take no lock, so they do not wait. A transfer that
+  an action, except for one on the target that still loads what it plays: it takes the place of that
+  one. A pause and a clear of a queue take no lock, so they do not wait. A transfer that
   plays on a target switched off at its power control powers it on before it takes the locks, as
   a play action does, so one that then fails as busy has switched it on. A member change, or a
   group that takes its members itself (a sync group that forms, a universal group that powers

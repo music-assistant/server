@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlayerType, SortDirection, SortField
+from music_assistant_models.enums import (
+    MediaType,
+    PlayerType,
+    QueueOption,
+    SortDirection,
+    SortField,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
@@ -418,6 +424,7 @@ def _controller() -> Any:
     ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own
     ctrl._check_player_permission = MagicMock()  # type: ignore[method-assign]
     ctrl.get = MagicMock()  # type: ignore[method-assign]
+    ctrl._default_enqueue_option = MagicMock(return_value=QueueOption.PLAY)  # type: ignore[method-assign]
     ctrl._handle_play_media = AsyncMock()  # type: ignore[method-assign]
     return ctrl
 
