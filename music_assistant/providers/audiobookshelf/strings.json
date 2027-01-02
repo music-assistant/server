@@ -37,7 +37,7 @@
     },
     "nest_series": {
       "label": "Nest series.",
-      "description": "Show a series inside a larger one, when the larger one has all of its audiobooks. Such series are no longer merged with those of other providers. Takes effect with the next library sync."
+      "description": "Show a series inside a larger one, when the larger one has all of its audiobooks. Such series are no longer merged with those of other providers. Takes effect with the next library sync. If you added several accounts of the same server, set this the same for all of them, or each sync replaces the series of the other accounts."
     }
   },
   "setup_flow": {

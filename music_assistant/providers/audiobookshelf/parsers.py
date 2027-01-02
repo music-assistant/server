@@ -343,7 +343,8 @@ def parse_audiobook(
                 # only a collection of an account can be nested
                 provider_instance=None if ancestors is None else instance_id,
                 sequence=abs_series_sequence.sequence,
-                parent_sequences=[sequences.get(x.id_) for x in ancestors or []],
+                # ABS stores a blank sequence as an empty text
+                parent_sequences=[sequences.get(x.id_) or None for x in ancestors or []],
             )
         )
     mass_audiobook.metadata.collections = UniqueList(book_series)

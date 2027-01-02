@@ -110,10 +110,11 @@ def test_series_ancestors(
 
 
 @pytest.mark.parametrize(
-    ("enabled", "expected", "listings"),
+    ("enabled", "outer_sequence", "expected", "listings"),
     [
         (
             True,
+            "5",
             [
                 MediaItemCollection(
                     title="Mistborn",
@@ -127,7 +128,23 @@ def test_series_ancestors(
             1,
         ),
         (
+            True,
+            "",
+            [
+                MediaItemCollection(
+                    title="Mistborn",
+                    parents=["Cosmere"],
+                    provider_instance=INSTANCE_ID,
+                    sequence="2",
+                    parent_sequences=[None],
+                ),
+                MediaItemCollection(title="Discworld", sequence="4"),
+            ],
+            1,
+        ),
+        (
             False,
+            "5",
             [
                 MediaItemCollection(title="Cosmere", sequence="5"),
                 MediaItemCollection(title="Mistborn", sequence="2"),
@@ -138,7 +155,11 @@ def test_series_ancestors(
     ],
 )
 async def test_audiobook_series(
-    provider: Audiobookshelf, enabled: bool, expected: list[MediaItemCollection], listings: int
+    provider: Audiobookshelf,
+    enabled: bool,
+    outer_sequence: str,
+    expected: list[MediaItemCollection],
+    listings: int,
 ) -> None:
     """A nested book is only in its innermost series, and the option costs one listing."""
     listing = _nest_series(provider, enabled)
@@ -147,7 +168,7 @@ async def test_audiobook_series(
     provider._get_abs_expanded_audiobook = AsyncMock(  # type: ignore[method-assign]
         return_value=expanded_book(
             series=[
-                {"id": "cosmere", "name": "Cosmere", "sequence": "5"},
+                {"id": "cosmere", "name": "Cosmere", "sequence": outer_sequence},
                 {"id": "mistborn", "name": "Mistborn", "sequence": "2"},
                 {"id": "discworld", "name": "Discworld", "sequence": "4"},
             ]
