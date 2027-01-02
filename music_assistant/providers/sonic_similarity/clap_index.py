@@ -31,8 +31,8 @@ scripts/fit_clap_format_directions.py), and with those left in, the tracks of
 one file format rank together. They are taken out of every embedding that enters
 the index and of every query. Embeddings with and without them, or with other
 directions taken out, must never share an index: that is what the tag in the
-file names is for. Files under another name are removed on load, and the next
-rebuild fills the index from the stored analyses.
+file names is for. Index files under another name are removed on load, and the
+next rebuild fills the index from the stored analyses.
 """
 
 from __future__ import annotations
@@ -62,6 +62,8 @@ CLAP_EMBEDDING_DIM: int = 1024
 SAVE_MIN_ADDS: int = 1000
 SAVE_MIN_INTERVAL_SECONDS: float = 60.0
 FORMAT_DIRECTIONS_PATH: Path = Path(__file__).parent / "format_directions.npy"
+# what an index writes after its filename stem: the graph, the keys, and the keys mid-write
+INDEX_FILENAME_GLOBS: tuple[str, ...] = ("*.usearch", "*_keys.json", "*_keys.json.tmp")
 
 
 def derive_label(provider: str, item_id: str) -> int:
@@ -303,12 +305,13 @@ class ClapIndex:
             self._reverse = {}
             self._analysis_ids = {}
 
-            # Files under another name hold embeddings with other format directions taken
-            # out, or with none. They are not loaded, so the next rebuild reads every
+            # Index files under another name hold embeddings with other format directions
+            # taken out, or with none. They are not loaded, so the next rebuild reads every
             # stored analysis into this index.
             stale = [
                 path
-                for path in Path(self._mass.storage_path).glob(f"{self._filename_stem}*")
+                for pattern in INDEX_FILENAME_GLOBS
+                for path in Path(self._mass.storage_path).glob(f"{self._filename_stem}{pattern}")
                 if path.is_file() and path not in (self._index_path, self._keys_path)
             ]
             for path in stale:

@@ -13,6 +13,11 @@ The excerpt and its copies go through the provider's own window embedding, and t
 directions are the top right singular vectors of the differences. Fit on many
 albums of different kinds of music. Needs ffmpeg with libmp3lame.
 
+The fit sees one kind of input: every excerpt is brought to 44.1 kHz and 16 bit,
+and only the first window of a track is embedded (the "fast" setting). The server
+feeds the model the source's own sample rate as float, and the Balanced and
+Thorough settings average several windows. The directions are not fitted on those.
+
 Usage:
     python scripts/fit_clap_format_directions.py <folder with lossless music> [<folder> ...]
 """

@@ -249,8 +249,8 @@ async def test_index_files_with_raw_embeddings_are_not_loaded(
 async def test_folder_with_the_name_of_the_index_is_left_alone(
     tmp_path: Path, logger: logging.Logger
 ) -> None:
-    """Only files are removed on load; a folder that starts with the same name stays."""
-    folder = tmp_path / "sonic_similarity_clap_backup"
+    """Only files are removed on load; a folder with the name of an index file stays."""
+    folder = tmp_path / "sonic_similarity_clap_backup.usearch"
     folder.mkdir()
 
     idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
@@ -259,6 +259,27 @@ async def test_folder_with_the_name_of_the_index_is_left_alone(
 
     assert idx.contains("spotify", "track1")
     assert folder.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_other_files_that_start_with_the_name_of_the_index_are_left_alone(
+    tmp_path: Path, logger: logging.Logger
+) -> None:
+    """Only the kinds of file an index writes are removed on load."""
+    _write_index_files(tmp_path, "sonic_similarity_clap", {"track1": _unit_vec(1)})
+    old_keys_tmp = tmp_path / "sonic_similarity_clap_keys.json.tmp"
+    old_keys_tmp.write_text("{}", encoding="utf-8")
+    other_files = [
+        tmp_path / "sonic_similarity_clap.usearch.bak",
+        tmp_path / "sonic_similarity_clap_notes.txt",
+    ]
+    for path in other_files:
+        path.write_text("kept", encoding="utf-8")
+
+    idx = ClapIndex(_make_mass(tmp_path), logger)  # type: ignore[arg-type]
+    await idx.load()
+
+    assert sorted(tmp_path.iterdir()) == sorted(other_files)
 
 
 @pytest.mark.asyncio
