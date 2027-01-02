@@ -1154,7 +1154,7 @@ async def test_migration_moves_misplaced_classical_genre_aliases(
     assert aliases[3].count("Brass Band") == 1
     assert "Circus March" in aliases[3]
     assert aliases[4] == ["classical", "K-Pop"]
-    assert aliases[5] == ["pop", "K-Pop"]
+    assert aliases[5][:2] == ["pop", "K-Pop"]
     mapping_rows = await database.get_rows_from_query(
         f"SELECT genre_id, media_id FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}", limit=0
     )
@@ -1321,7 +1321,7 @@ async def test_migration_moves_more_classical_genre_aliases(
         *(x for x in ADDED_CLASSICAL_ALIASES if x != "Klassiek"),
     ]
     assert aliases[2] == ["new age", "Solo Piano", "Post-Classical"]
-    assert aliases[3] == ["soundtrack", "Cinematic Classical"]
+    assert aliases[3][:2] == ["soundtrack", "Cinematic Classical"]
     assert aliases[4] == ["classical", "Duets"]
     assert aliases[5] == ["jazz", "Third Stream"]
     assert aliases[6] == ["marching band", "March"]
@@ -1355,10 +1355,9 @@ async def test_migration_survives_missing_genres_for_more_classical_aliases(
     genre_rows = await database.get_rows_from_query(
         f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES}", limit=0
     )
-    assert {row["item_id"]: row["genre_aliases"] for row in genre_rows} == {
-        1: "not json",
-        2: serialize_to_json(["Cinematic Classical"]),
-    }
+    by_id = {row["item_id"]: row["genre_aliases"] for row in genre_rows}
+    assert by_id[1] == "not json"
+    assert json.loads(by_id[2])[:1] == ["Cinematic Classical"]
 
 
 async def test_migration_adds_is_endless_column_to_radios(
@@ -1955,3 +1954,108 @@ async def test_lossless_spotify_migration_survives_an_unreadable_config(
     mass.config.get_provider_setup_value.side_effect = MusicAssistantError("decryption failed")
 
     await migrate_database(mass, database, MagicMock(), prev_version=75, create_tables=AsyncMock())
+
+
+def test_genre_mapping_includes_common_aliases_without_conflicts() -> None:
+    """All schema 79 aliases live on their default genres without cross-genre collisions."""
+    aliases = {x["translation_key"]: x["aliases"] for x in DEFAULT_GENRE_MAPPING}
+    primary_norms = {create_safe_string(x["genre"], True, True) for x in DEFAULT_GENRE_MAPPING}
+    for translation_key, expected_aliases in migrations._COMMON_GENRE_ALIASES_V79.items():
+        genre_aliases = aliases[translation_key]
+        assert set(expected_aliases) <= set(genre_aliases)
+        # added aliases must be unique and not duplicate existing aliases on the same genre
+        added_norm_list = [create_safe_string(a, True, True) for a in expected_aliases]
+        assert len(added_norm_list) == len(set(added_norm_list))
+        added_norms = set(added_norm_list)
+        existing_same_genre_norms = {
+            create_safe_string(a, True, True) for a in genre_aliases if a not in expected_aliases
+        }
+        assert not added_norms & existing_same_genre_norms
+        # no added alias may collide with any primary genre name or another genre's aliases
+        assert not added_norms & primary_norms
+        other_norms = {
+            create_safe_string(alias, True, True)
+            for key, other_aliases in aliases.items()
+            if key != translation_key
+            for alias in other_aliases
+        }
+        assert not added_norms & other_norms
+
+
+async def test_migration_adds_common_genre_aliases(
+    database: DatabaseConnection,
+) -> None:
+    """
+    Schema 79 tops up default music genres with common aliases idempotently.
+
+    Non-music taxonomies and existing user/custom genres stay untouched.
+    """
+    await _create_genre_tables(database)
+    rows = (
+        (1, "christmas_music", ["christmas music", "Holiday"], None),
+        (2, "soundtrack", ["soundtrack", "score"], None),
+        # non-music taxonomy with the same key must stay untouched
+        (3, "comedy", ["Comedy"], "podcast"),
+        # existing custom/non-default genre (translation_key NULL) stays intact
+        (4, None, ["Christmas"], None),
+    )
+    for item_id, translation_key, stored_aliases, content_type in rows:
+        await database.execute(
+            f"INSERT INTO {DB_TABLE_GENRES} VALUES "
+            "(:item_id, :translation_key, :genre_aliases, :content_type)",
+            {
+                "item_id": item_id,
+                "translation_key": translation_key,
+                "genre_aliases": serialize_to_json(stored_aliases),
+                "content_type": content_type,
+            },
+        )
+    await database.commit()
+    mass = MagicMock()
+
+    for _ in range(2):
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=78, create_tables=AsyncMock()
+        )
+
+    genre_rows = {
+        row["item_id"]: json.loads(row["genre_aliases"])
+        for row in await database.get_rows_from_query(
+            f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES}", limit=0
+        )
+    }
+    assert genre_rows[1] == [
+        "christmas music",
+        "Holiday",
+        "Christmas",
+        "Christmas/Holiday",
+        "Holiday Music",
+        "Xmas",
+    ]
+    # existing "score" is matched case-insensitively and not duplicated
+    assert genre_rows[2] == ["soundtrack", "score", "OST", "Original Soundtrack"]
+    assert genre_rows[3] == ["Comedy"]
+    assert genre_rows[4] == ["Christmas"]
+
+
+async def test_migration_adds_common_genre_aliases_survives_corrupt_rows(
+    database: DatabaseConnection,
+) -> None:
+    """Missing genres or malformed genre_aliases JSON do not fail the schema 79 step."""
+    await _create_genre_tables(database)
+    await database.execute(
+        f"INSERT INTO {DB_TABLE_GENRES} VALUES (1, 'christmas_music', 'not json', NULL)"
+    )
+    await database.execute(f"INSERT INTO {DB_TABLE_GENRES} VALUES (2, 'comedy', '', NULL)")
+    await database.commit()
+    mass = MagicMock()
+
+    await migrate_database(mass, database, MagicMock(), prev_version=78, create_tables=AsyncMock())
+
+    genre_rows = {
+        row["item_id"]: row["genre_aliases"]
+        for row in await database.get_rows_from_query(
+            f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES}", limit=0
+        )
+    }
+    assert genre_rows == {1: "not json", 2: serialize_to_json(["Parody"])}
