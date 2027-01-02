@@ -425,6 +425,10 @@ async def test_one_id_for_both_roles_settles(mass: MusicAssistant) -> None:
     assert await _settled(mass, provider, book)
 
 
+def _own_folder(instance_id: str) -> MediaItemCollection:
+    return MediaItemCollection(title="Mine", provider_instance=instance_id)
+
+
 @contextmanager
 def _limited_user(mass: MusicAssistant) -> Iterator[None]:
     """Act as a user who may see all accounts but the hidden one."""
@@ -447,6 +451,7 @@ def _limited_user(mass: MusicAssistant) -> Iterator[None]:
         pytest.param(["unreachable", ["Austen"]], ["Emma"], id="first provider unreachable"),
         pytest.param(["gone", ["Austen"]], ["Austen"], id="first provider lost the book"),
         pytest.param(["folder", ["Austen"]], ["Austen"], id="first provider has only folders"),
+        pytest.param(["folder", []], [], id="one provider has only folders and one nothing"),
     ],
 )
 async def test_metadata_refresh_replaces_the_series(
@@ -478,7 +483,7 @@ async def test_metadata_refresh_replaces_the_series(
             return await mass.music.audiobooks.get_library_item(db_id)
         book = _book(instance_id=instance)
         if titles == "folder":
-            book.metadata.collections = UniqueList([HIDDEN_FOLDER])
+            book.metadata.collections = UniqueList([_own_folder(instance)])
         elif titles is not None:
             book.metadata.collections = UniqueList([MediaItemCollection(title=x) for x in titles])
         return book
@@ -496,6 +501,7 @@ async def test_metadata_refresh_replaces_the_series(
     library_book = await mass.music.audiobooks.get_library_item(db_id)
     assert library_book.metadata.collections == [
         HIDDEN_FOLDER,
+        *(_own_folder(instance) for instance, x in reported.items() if x == "folder"),
         *(MediaItemCollection(title=x) for x in expected),
     ]
 
