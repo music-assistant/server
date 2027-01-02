@@ -20,6 +20,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
     ProviderMapping,
+    Radio,
     Track,
 )
 from music_assistant_models.player_queue import PlayerQueue
@@ -194,6 +195,28 @@ async def test_a_single_track_is_pinned_when_the_request_asks_for_its_copy(
 
     assert queue_item.media_item is track
     assert queue_item.origin == QueueItemOrigin(provider_instance=pinned_instance, item_id=ITEM_ID)
+    assert queue_item.extra_attributes == {ATTR_SOURCE_PINNED: True}
+
+
+async def test_a_radio_station_is_pinned_when_the_request_asks_for_its_copy() -> None:
+    """A station played as itself is marked and pinned to the copy named, like a track."""
+    station = Radio(
+        item_id="9",
+        provider="library",
+        name="Station",
+        provider_mappings={_mapping(FIRST), _mapping(SECOND)},
+    )
+    ctrl = _controller(station)
+    set_music_source_access(ctrl.mass, dict.fromkeys((FIRST, SECOND)))
+
+    with patch(
+        f"{MediaResolver.__module__}.playback_sources_for",
+        return_value=PlaybackSources(None, []),
+    ):
+        queue_item = await _enqueued(ctrl, f"{SECOND}://radio/{ITEM_ID}", pin_source=True)
+
+    assert queue_item.media_item is station
+    assert queue_item.origin == QueueItemOrigin(provider_instance=SECOND, item_id=ITEM_ID)
     assert queue_item.extra_attributes == {ATTR_SOURCE_PINNED: True}
 
 

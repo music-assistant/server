@@ -666,6 +666,55 @@ def test_two_entries_of_a_version_never_share_a_row() -> None:
     assert listing.listed_ids == {TIDAL: {row.uri: "a", version[1].uri: "b"}}
 
 
+def test_a_version_numbered_differently_plays_each_track_once() -> None:
+    """An edition with a track more still plays the library rows as its own recordings of them."""
+    rows = [_row(str(x), x, _mapping(TIDAL, f"other{x}"), isrc=_isrc(x)) for x in (1, 2, 3)]
+    version = [
+        _entry(TIDAL, "v1", 1, isrc=_isrc(11), name="Song 1"),
+        _entry(TIDAL, "v2", 2, isrc=_isrc(14), name="Bonus"),
+        _entry(TIDAL, "v3", 3, isrc=_isrc(12), name="Song 2"),
+        _entry(TIDAL, "v4", 4, isrc=_isrc(13), name="Song 3"),
+    ]
+
+    listing = version_listing(rows, TIDAL, version)
+
+    assert listing.tracks == [*rows, version[1]]
+    assert [listing.listed_ids[TIDAL][str(x.uri)] for x in listing.tracks] == [
+        "v1",
+        "v3",
+        "v4",
+        "v2",
+    ]
+    assert [listing.own_entries[TIDAL][str(x.uri)] for x in rows] == [
+        version[0],
+        version[2],
+        version[3],
+    ]
+
+
+def test_a_version_spells_a_title_its_own_way() -> None:
+    """A title that only differs in punctuation is the same track at the same position."""
+    row = _row("1", 1, _mapping(TIDAL, "other"), isrc=_isrc(1), name="Don't Stop")
+    entry = _entry(TIDAL, "v1", 1, isrc=_isrc(11), name="Don\u2019t Stop")
+
+    listing = version_listing([row], TIDAL, [entry])
+
+    assert listing.tracks == [row]
+    assert listing.own_entries[TIDAL][str(row.uri)] is entry
+
+
+def test_another_track_at_a_rows_position_does_not_stand_in_for_it() -> None:
+    """Without an identifier, a position alone does not make an entry the version's copy of a row."""
+    row = _row("1", 1, _mapping(QOBUZ, "q1"), name="Song A")
+    entry = _entry(TIDAL, "v1", 1, name="Intro")
+
+    listing = version_listing([row], TIDAL, [entry])
+
+    assert listing.tracks == [row, entry]
+    assert listing.listed_ids == {TIDAL: {entry.uri: "v1"}}
+    assert not listing.own_entries
+
+
 @pytest.mark.parametrize("in_library_only", [False, True])
 async def test_one_version_of_an_album_is_listed_from_its_own_listing(
     mass: MusicAssistant, in_library_only: bool
@@ -733,3 +782,22 @@ async def test_a_version_is_the_albums_own_mapping(
     assert [track.name for track in listing.tracks] == ["Song 1"]
     assert bool(listing.listed_ids) is listed
     assert fetch.await_count == int(listed)
+
+
+async def test_a_version_on_a_source_hidden_from_the_user_lists_nothing(
+    mass: MusicAssistant,
+) -> None:
+    """A version the current user may not see is not fetched, the library tracks stay."""
+    album = await _album_of_files(mass, "qobuz_1", _source_track(FILES, "01.flac", 1))
+
+    with (
+        _sources(mass, "qobuz_1", {"qobuz_1": [_source_track("qobuz_1", "q1", 1)]}) as fetch,
+        patch.object(mass.music, "get_visible_provider", return_value=None),
+    ):
+        listing = await mass.music.albums.playback_listing(
+            album.item_id, "library", version=("qobuz_1", "album_s")
+        )
+
+    assert [track.name for track in listing.tracks] == ["Song 1"]
+    assert not listing.listed_ids
+    fetch.assert_not_awaited()

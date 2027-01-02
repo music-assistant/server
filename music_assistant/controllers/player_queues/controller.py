@@ -1025,7 +1025,8 @@ class PlayerQueuesController(
         :param pin_source: Play the copy a track or album uri (or item) of a music provider names,
             instead of the one Music Assistant picks by the source selection settings; another
             copy only plays when that one can not. For an album it holds for every track that
-            version of the album has, a track it does not have plays as without this. A library
+            version of the album has; a library track it does not have plays as without this,
+            and a track that only another source of the album lists is left out. A library
             uri names no copy and is played as without this, and so is any playlist, artist,
             genre, podcast or folder. Media added to a dynamic queue is mixed in from the copies
             Music Assistant picks, unless it is added to play next.

@@ -928,12 +928,16 @@ playback, so it reaches them as well. Neither reaches an album whose version was
 album mapping with that item id, on the named instance or on another account of the same streaming
 service. One instance can hold several versions of an album, such as a stereo and a 5.1 folder whose
 files are linked to the same library tracks, so the instance alone does not name one. The playback
-listing then holds that version's tracklist only (`playback_listing(version=...)`), which makes its
-source the album source in every mode, and its entries the only copies to pin. A library track that
-is not linked to the version's entry, as it is linked to another version on the same service, plays
-as that entry. Every track the version has is marked `source_pinned`; a library track it lacks plays
-as the album lists it, unpinned and unmarked. A version with nothing to play (its mapping or provider
-is gone, or the playback user may not use it) is ignored, and the album chooses its source as above.
+listing then holds the album's library tracks and that version's tracklist, with that version as
+its only source (`playback_listing(version=...)`), which makes it the album source in every mode, and
+its entries the only copies to pin. A library track that is not linked to the version's entry, as it
+is linked to another version on the same service, plays as that entry: the entry is that track when
+its provider id or ISRC says so, else when it has the track's title, at the track's position or as
+the only one of that title. A position alone does not say so, as another edition can order its
+tracks differently. Every track the version has is marked `source_pinned`; a library track it lacks
+plays as the album lists it, unpinned and unmarked, and a track outside the library that only
+another source lists is left out. A version with nothing to play (its mapping or provider is gone,
+or the playback user may not use it) is ignored, and the album chooses its source as above.
 
 An album with nothing to play whose own sources give it, or every track it lists, as unplayable
 (a catalogue album on a free account, a region-blocked album) is linked to the same album on
