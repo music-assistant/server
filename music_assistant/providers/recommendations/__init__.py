@@ -33,6 +33,7 @@ from music_assistant.controllers.tasks.context import (
 )
 from music_assistant.helpers.audio import get_probed_duration
 from music_assistant.helpers.provider_access import exact_provider
+from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
@@ -433,8 +434,16 @@ class LibraryRecommendationsProvider(PluginProvider):
             await self._store_latest_episodes(latest_episodes)
 
     def _on_music_sync_completed(self, _event: MassEvent) -> None:
-        """Look for the new episodes a library sync may have found."""
-        self.mass.tasks.run_task(LATEST_EPISODES_TASK_ID)
+        """Look for the new episodes a podcast sync may have found."""
+        last_refresh = self.mass.tasks.get_task(LATEST_EPISODES_TASK_ID).last_run
+        # the event also follows a sync without podcasts, which runs every few hours
+        if any(
+            sync.finished_at and (last_refresh is None or sync.finished_at > last_refresh)
+            for sync in self.mass.tasks.get_tasks_by_metadata(
+                task_domain="music_sync", media_type=MediaType.PODCAST.value
+            )
+        ):
+            self.mass.tasks.run_task(LATEST_EPISODES_TASK_ID)
 
     def _on_media_item_changed(self, event: MassEvent) -> None:
         """Look for a new episode of a library podcast that was added or changed."""
@@ -451,8 +460,10 @@ class LibraryRecommendationsProvider(PluginProvider):
         )
 
     async def _refresh_latest_episodes_of_podcast(self, podcast: Podcast) -> None:
+        """Store the newest episode of a single library podcast and keep those of the others."""
         async with self._latest_episodes_lock:
-            latest_episodes = await self._get_latest_episodes_of_podcast(podcast)
+            with request_priority(RequestPriority.LOW):
+                latest_episodes = await self._get_latest_episodes_of_podcast(podcast)
             await self._store_latest_episodes(
                 [x for x in self._latest_episodes if x[0] != podcast.item_id] + latest_episodes
             )

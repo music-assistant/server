@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
@@ -21,6 +21,7 @@ from music_assistant_models.media_items import (
     ProviderMapping,
 )
 
+from music_assistant.helpers.throttle_retry import RequestPriority, current_priority
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.recommendations import (
     LATEST_EPISODES_TASK_ID,
@@ -248,8 +249,27 @@ async def test_event_only_when_a_latest_episode_changed(
     signal_event.assert_called_once_with(*event, **event_details)
 
 
-async def test_library_sync_refreshes_the_row(provider: LibraryRecommendationsProvider) -> None:
-    """A finished library sync runs the refresh, as it does not signal single podcasts."""
+@pytest.mark.parametrize(
+    ("media_type", "minutes_after_refresh", "refreshes"),
+    [("podcast", 1, True), ("podcast", -1, False), ("radio", 1, False)],
+)
+async def test_podcast_sync_refreshes_the_row(
+    provider: LibraryRecommendationsProvider,
+    media_type: str,
+    minutes_after_refresh: int,
+    refreshes: bool,
+) -> None:
+    """Only a podcast sync that finished since the last refresh runs the refresh."""
+    last_refresh = datetime(2026, 1, 1, tzinfo=UTC)
+    sync = Mock(
+        metadata={"task_domain": "music_sync", "media_type": media_type},
+        finished_at=last_refresh + timedelta(minutes=minutes_after_refresh),
+    )
+    tasks = _mass(provider).tasks
+    tasks.get_task.return_value.last_run = last_refresh
+    tasks.get_tasks_by_metadata.side_effect = lambda **metadata: (
+        [sync] if metadata.items() <= sync.metadata.items() else []
+    )
     await provider.handle_async_init()
     (on_sync_completed,) = (
         x.args[0]
@@ -259,7 +279,8 @@ async def test_library_sync_refreshes_the_row(provider: LibraryRecommendationsPr
 
     on_sync_completed(MassEvent(EventType.MUSIC_SYNC_COMPLETED))
 
-    _mass(provider).tasks.run_task.assert_called_once_with(LATEST_EPISODES_TASK_ID)
+    runs = [x.args for x in tasks.run_task.call_args_list]
+    assert runs == ([(LATEST_EPISODES_TASK_ID,)] if refreshes else [])
 
 
 @pytest.mark.parametrize(
@@ -311,6 +332,27 @@ async def test_changed_podcast_is_read_right_away(
         await target(*args)
 
     assert {x[0]: x[1].item_id for x in provider._latest_episodes} == {"pod": latest, "other": "o1"}
+
+
+async def test_changed_podcast_is_read_at_low_priority(
+    provider: LibraryRecommendationsProvider,
+) -> None:
+    """The read of a changed podcast gives way to what a user asks of the same provider."""
+    priorities: list[RequestPriority] = []
+
+    async def get_podcast_episodes(_item_id: str) -> AsyncIterator[PodcastEpisode]:
+        priorities.append(current_priority())
+        yield _episode("e1", "prov", 1)
+
+    _mass(provider).get_provider.return_value = Mock(
+        spec=MusicProvider,
+        instance_id="prov",
+        available=True,
+        get_podcast_episodes=get_podcast_episodes,
+    )
+    await provider._refresh_latest_episodes_of_podcast(_podcast("pod", ["prov"]))
+
+    assert priorities == [RequestPriority.LOW]
 
 
 async def test_resume_rule_gets_the_provider_state(
