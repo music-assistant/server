@@ -29,7 +29,7 @@ from music_assistant_models.enums import ConfigEntryType, EventType, FlowStepTyp
 from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.setup_flow import SetupFlowStep, TranslationRef
 
-from music_assistant.constants import ENCRYPT_SUFFIX
+from music_assistant.constants import APP_MA_HOST, ENCRYPT_SUFFIX
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.security import contains_encrypted_value
 
@@ -158,6 +158,9 @@ class SetupSession:
             [SetupSession, dict[str, ConfigValueType]], Awaitable[dict[str, str]]
         ],
         translation_owner: str | None = None,
+        *,
+        server_url: str | None = None,
+        remote_id: str | None = None,
     ) -> None:
         """
         Initialize the session (done by the flow engine, never by flow authors).
@@ -169,6 +172,10 @@ class SetupSession:
             and creates/reloads the target when the flow finishes.
         :param translation_owner: The namespace the flow's strings resolve under; by default
             that of the provider of the flow (``provider.<domain>``).
+        :param server_url: The URL of this server the browser of the user can open; by default
+            the Internal URL.
+        :param remote_id: The Remote ID of this server when the user is connected over Remote
+            Access, None otherwise.
         """
         self.mass = mass
         self.flow_id = flow_id
@@ -185,11 +192,23 @@ class SetupSession:
         self.finish_options: dict[str, ConfigValueType] = {}
         self._finish_handler = finish_handler
         self._translation_owner = translation_owner or f"provider.{context.domain}"
+        self._server_url = server_url
+        self._remote_id = remote_id
         self._callback_path = f"/setup_flow/callback/{flow_id}"
         self._input_future: asyncio.Future[dict[str, ConfigValueType]] | None = None
         self._callback_future: asyncio.Future[dict[str, str]] | None = None
         self._step_changed = asyncio.Event()
         self._unregister_callback_route: Callable[[], None] | None = None
+
+    @property
+    def server_url(self) -> str:
+        """
+        Return the URL of this server (without trailing slash) for pages the flow serves itself.
+
+        Over Remote Access without an External URL this is the Internal URL, which the user can
+        only open at home.
+        """
+        return self._server_url or self.mass.webserver.base_url
 
     @property
     def callback_path(self) -> str:
@@ -199,8 +218,17 @@ class SetupSession:
 
     @property
     def callback_url(self) -> str:
-        """Return the public callback URL that resumes this flow's external step."""
-        return f"{self.mass.webserver.base_url}{self.callback_path}"
+        """
+        Return the URL a service sends the browser of the user back to after the sign-in.
+
+        It is not always an address of this server: a page this server serves itself has to
+        use ``callback_path``.
+        """
+        callback_path = self.callback_path
+        if self._remote_id:
+            # one parameter only: Last.fm gets this URL unencoded inside another one
+            return f"{APP_MA_HOST}/setup/callback/?flow={self._remote_id}.{self.flow_id}"
+        return f"{self.server_url}{callback_path}"
 
     async def form(
         self,

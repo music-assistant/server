@@ -630,7 +630,9 @@ class WebRTCGateway:
         # Keep `path` as a URI path so an `@`/`//` prefix can't repoint the host (SSRF).
         local_http_url = f"{http_scheme}://{parsed.netloc}/{path.lstrip('/')}"
 
-        self.logger.debug("HTTP proxy request: %s %s", method, local_http_url)
+        # a query can carry an authorization code or a token
+        logged_url = local_http_url.partition("?")[0]
+        self.logger.debug("HTTP proxy request: %s %s", method, logged_url)
 
         async with self._http_proxy_semaphore:
             try:
@@ -666,7 +668,7 @@ class WebRTCGateway:
                         send_lock,
                     )
             except TimeoutError:
-                self.logger.warning("Timeout proxying %s %s", method, local_http_url)
+                self.logger.warning("Timeout proxying %s %s", method, logged_url)
                 await self._send_http_proxy_response(
                     channel,
                     request_id,

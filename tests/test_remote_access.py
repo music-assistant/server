@@ -2059,6 +2059,29 @@ async def test_http_proxy_channel_answers_on_its_own_channel(cert_pems: tuple[st
         await gateway._close_session("proxy-session")
 
 
+@pytest.mark.parametrize("times_out", [False, True])
+async def test_http_proxy_keeps_the_query_out_of_the_log(
+    cert_pems: tuple[str, str], caplog: pytest.LogCaptureFixture, times_out: bool
+) -> None:
+    """The authorization code of a provider setup is delivered, but never logged."""
+    http_session = _FakeHttpSession()
+    gateway = _routing_gateway(cert_pems, http_session)
+    channel = _FakeBidiChannel()
+    request = json.loads(_proxy_request("cb-1", "/setup_flow/callback/abc?code=secret-code"))
+    with caplog.at_level(logging.DEBUG):
+        if times_out:
+            with patch.object(http_session, "request", side_effect=TimeoutError):
+                await gateway._handle_http_proxy_request(cast("Any", channel), request)
+        else:
+            await gateway._handle_http_proxy_request(cast("Any", channel), request)
+            assert http_session.requested == [
+                "http://127.0.0.1:8095/setup_flow/callback/abc?code=secret-code"
+            ]
+
+    assert "/setup_flow/callback/abc" in caplog.text
+    assert "secret-code" not in caplog.text
+
+
 async def test_http_proxy_request_on_the_api_channel_is_still_answered(
     cert_pems: tuple[str, str],
 ) -> None:

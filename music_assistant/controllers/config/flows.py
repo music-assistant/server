@@ -577,7 +577,11 @@ class SetupFlowMixin:
         # imported here: the webserver helpers pull in the full auth stack,
         # which must not be imported with the config controller at startup
         from music_assistant.controllers.webserver.helpers.auth_middleware import (  # noqa: PLC0415
+            get_current_client_id,
             get_current_user,
+        )
+        from music_assistant.controllers.webserver.helpers.login_flow import (  # noqa: PLC0415
+            AuthTransport,
         )
 
         # the flow belongs to the user starting it; no user context means the
@@ -592,7 +596,26 @@ class SetupFlowMixin:
         ):
             await self._abort_flow(existing_flow, reason="replaced")
         flow_id = uuid4().hex
-        session = SetupSession(self.mass, flow_id, context, finish_handler, translation_owner)
+        # a sign-in at a service has to come back to an address the user can open from where
+        # they are now, which the connection of their client tells
+        server_url: str | None = None
+        remote_id: str | None = None
+        if get_current_client_id() and (client := self.mass.webserver.auth.get_calling_client()):
+            webserver = self.mass.webserver
+            server_url = webserver.get_auth_callback_base(
+                client.auth_transport, request_host=client.request_host
+            )
+            if client.auth_transport is AuthTransport.REMOTE:
+                remote_id = webserver.remote_access.remote_id
+        session = SetupSession(
+            self.mass,
+            flow_id,
+            context,
+            finish_handler,
+            translation_owner,
+            server_url=server_url,
+            remote_id=remote_id,
+        )
         flow = ActiveSetupFlow(session=session, target_key=target_key, access=access)
         self._setup_flows[flow_id] = flow
         LOGGER.debug("Starting setup flow %s for %s", flow_id, target_key)

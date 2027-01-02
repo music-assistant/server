@@ -1224,6 +1224,11 @@ class AuthenticationManager:
         provider = self._get_linked_auth_provider(provider_id)
         return provider.sign_in_method_id if provider else None
 
+    def get_calling_client(self) -> WebsocketClientHandler | None:
+        """Return the websocket connection the current command came in on, if any."""
+        client_id = get_current_client_id()
+        return next((c for c in self.webserver.clients if c.client_id == client_id), None)
+
     def on_auth_provider_changed(self, instance_id: str, loaded: bool) -> None:
         """
         Handle an auth provider that was loaded or unloaded.
@@ -1425,7 +1430,7 @@ class AuthenticationManager:
                 "error": "code_challenge requires a return_url with redirect_target server",
             }
 
-        client = self._get_calling_client()
+        client = self.get_calling_client()
         transport = client.auth_transport if client else AuthTransport.DIRECT
         if redirect_target == "app":
             if transport is not AuthTransport.REMOTE or not code_challenge:
@@ -1563,7 +1568,7 @@ class AuthenticationManager:
         :raises LoginFlowError: If the sign-in can not be started, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
-        client = self._get_calling_client()
+        client = self.get_calling_client()
         # the result goes to the setup flow and not to the browser session, so a test works over
         # Ingress as well and returns to the address of the server itself
         if client is None or client.auth_transport is AuthTransport.INGRESS:
@@ -3980,14 +3985,9 @@ class AuthenticationManager:
         for callback in list(self._access_revoked_callbacks):
             self.mass.loop.call_soon(callback, user)
 
-    def _get_calling_client(self) -> WebsocketClientHandler | None:
-        """Return the websocket connection the current command came in on, if any."""
-        client_id = get_current_client_id()
-        return next((c for c in self.webserver.clients if c.client_id == client_id), None)
-
     def _get_calling_transport(self) -> AuthTransport:
         """Return how the client of the current command reaches the server."""
-        client = self._get_calling_client()
+        client = self.get_calling_client()
         return client.auth_transport if client else AuthTransport.DIRECT
 
     async def _create_session(self, user: User, device_name: str | None) -> dict[str, Any]:
