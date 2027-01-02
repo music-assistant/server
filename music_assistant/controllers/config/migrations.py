@@ -95,6 +95,7 @@ from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.helpers.upnp import get_sonos_zone
 from music_assistant.helpers.util import system_meets_requirements
+from music_assistant.providers.builtin.constants import CONF_KEY_RADIOS, CONF_KEY_TRACKS
 from music_assistant.providers.filesystem_local.constants import (
     CONF_FILE_NAMES_REREAD_DUE,
     CONF_FOLDER_NAMES_REREAD_DUE,
@@ -1002,6 +1003,11 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # setting that took its place.
     # TODO: remove after 2.13 release
     if _migrate_background_scan_concurrency_to_analysis_speed(data):
+        changed = True
+
+    # Strip surrounding whitespace from stored builtin radio and track URLs and merge duplicates.
+    # TODO: remove after 2.13 release
+    if _migrate_strip_builtin_stream_urls(data):
         changed = True
 
     return changed
@@ -3155,6 +3161,48 @@ def _migrate_background_scan_concurrency_to_analysis_speed(data: dict[str, Any])
         speed.value,
     )
     return True
+
+
+def _migrate_strip_builtin_stream_urls(data: dict[str, Any]) -> bool:
+    """Strip surrounding whitespace from stored builtin radio and track URLs."""
+    changed = False
+    for key in (CONF_KEY_RADIOS, CONF_KEY_TRACKS):
+        items = data.get(key)
+        if not isinstance(items, list):
+            continue
+        merged: dict[str, dict[str, Any]] = {}
+        result: list[Any] = []
+        list_changed = False
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(raw_id := item.get("item_id"), str):
+                result.append(item)
+                continue
+            stripped_id = raw_id.strip()
+            was_padded = stripped_id != raw_id
+            if existing := merged.get(stripped_id):
+                # Prefer an already-clean entry over a whitespace-padded duplicate.
+                if was_padded:
+                    if not existing.get("image_url") and item.get("image_url"):
+                        existing["image_url"] = item["image_url"]
+                else:
+                    if not item.get("image_url") and existing.get("image_url"):
+                        item["image_url"] = existing["image_url"]
+                    result[result.index(existing)] = item
+                    merged[stripped_id] = item
+                list_changed = True
+                continue
+            entry = item
+            if was_padded:
+                entry = {**item, "item_id": stripped_id}
+                list_changed = True
+            merged[stripped_id] = entry
+            result.append(entry)
+        if list_changed:
+            data[key] = result
+            changed = True
+    if changed:
+        LOGGER.info("Trimmed surrounding whitespace from stored builtin stream URLs")
+    return changed
 
 
 def _is_gain(value: Any) -> TypeIs[int | float]:

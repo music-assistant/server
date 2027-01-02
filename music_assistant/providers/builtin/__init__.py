@@ -524,6 +524,7 @@ class BuiltinProvider(MusicProvider):
         :param name: Display name.
         :param image_url: Image URL.
         """
+        url = url.strip()
         self._ensure_stream_url(url)
         if image_url:
             self._ensure_remote_image_url(image_url)
@@ -552,6 +553,7 @@ class BuiltinProvider(MusicProvider):
         :param name: Display name.
         :param image_url: Image URL.
         """
+        url = url.strip()
         self._ensure_stream_url(url)
         if image_url:
             self._ensure_remote_image_url(image_url)
@@ -896,6 +898,7 @@ class BuiltinProvider(MusicProvider):
         :param requested_media_type: The media type the caller asks for; MediaType.UNKNOWN lets
             the stream decide.
         """
+        url = url.strip()
         media_info = await self._get_media_info(url, force_refresh)
         is_live = _is_live_stream(media_info)
         provider_mappings = {
@@ -1009,6 +1012,7 @@ class BuiltinProvider(MusicProvider):
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get stream details for a track, radio stream, or sound effect."""
+        item_id = item_id.strip()
         media_info = await self._get_media_info(item_id)
         is_radio = media_info.get("icyname") or not media_info.duration
         stream_media_type = (
@@ -2214,6 +2218,8 @@ class BuiltinProvider(MusicProvider):
                         orphaned.add(index)
                         has_changes = True
                         continue
+                    if _trim_builtin_provider_ids(item, self.domain):
+                        has_changes = True
                     force_migration = (
                         item.metadata and item.metadata.get("album") and not item.album
                     )
@@ -2325,6 +2331,25 @@ class BuiltinProvider(MusicProvider):
                 return True
             return False
         return False
+
+
+def _trim_builtin_provider_ids(item: PlaylistItem, domain: str) -> bool:
+    """Trim surrounding whitespace from builtin provider item_ids and paths in place."""
+    changed = False
+    for prov_mapping in item.providers:
+        if prov_mapping.domain != domain:
+            continue
+        stripped_id = prov_mapping.item_id.strip()
+        if stripped_id != prov_mapping.item_id:
+            if item.path.endswith(prov_mapping.item_id):
+                item.path = item.path[: -len(prov_mapping.item_id)] + stripped_id
+            prov_mapping.item_id = stripped_id
+            changed = True
+    stripped_path = item.path.strip()
+    if stripped_path != item.path and any(p.domain == domain for p in item.providers):
+        item.path = stripped_path
+        changed = True
+    return changed
 
 
 def _is_orphaned_entry_path(path: str) -> bool:

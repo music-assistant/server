@@ -74,6 +74,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_smart_fades_below_recommended,
     _migrate_sonos_zones,
     _migrate_stereo_pair_player_type,
+    _migrate_strip_builtin_stream_urls,
     _migrate_unrenamed_player_names,
     _migrate_zeroconf_interfaces_to_player_network,
     migrate,
@@ -4207,5 +4208,69 @@ def test_migrate_background_scan_concurrency_leaves_other_data_alone(data: dict[
     before = deepcopy(data)
 
     assert _migrate_background_scan_concurrency_to_analysis_speed(data) is False
+
+    assert data == before
+
+
+async def test_migrate_strip_builtin_stream_urls() -> None:
+    """Stored builtin radio and track URLs are trimmed, duplicates merged, and reruns no-op."""
+    data: dict[str, Any] = {
+        "stored_radios": [
+            {
+                "item_id": "http://radio.example.com/a ",
+                "name": "Padded A",
+                "image_url": "http://img/a",
+            },
+            {"item_id": "http://radio.example.com/a", "name": "Clean A"},
+            {"item_id": " http://radio.example.com/b ", "name": "B"},
+        ],
+        "stored_tracks": [
+            {"item_id": "http://track.example.com/1", "name": "Clean 1"},
+            {
+                "item_id": "http://track.example.com/1  ",
+                "name": "Padded 1",
+                "image_url": "http://img/1",
+            },
+            {"item_id": "http://track.example.com/2\n", "name": "Track 2"},
+        ],
+    }
+
+    assert await migrate(data) is True
+    assert data["stored_radios"] == [
+        {
+            "item_id": "http://radio.example.com/a",
+            "name": "Clean A",
+            "image_url": "http://img/a",
+        },
+        {"item_id": "http://radio.example.com/b", "name": "B"},
+    ]
+    assert data["stored_tracks"] == [
+        {
+            "item_id": "http://track.example.com/1",
+            "name": "Clean 1",
+            "image_url": "http://img/1",
+        },
+        {"item_id": "http://track.example.com/2", "name": "Track 2"},
+    ]
+
+    # Idempotent: a second run makes no changes.
+    assert _migrate_strip_builtin_stream_urls(data) is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"stored_radios": "broken", "stored_tracks": None},
+        {"stored_radios": ["not-a-dict", {"name": "no-id"}, {"item_id": 123}]},
+        {"stored_radios": [{"item_id": "http://radio.example.com/clean", "name": "Clean"}]},
+        {"stored_tracks": [{"item_id": "http://track.example.com/clean", "name": "Clean"}]},
+    ],
+)
+def test_migrate_strip_builtin_stream_urls_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """Missing, malformed, or already-clean stored builtin lists are left unchanged."""
+    before = deepcopy(data)
+
+    assert _migrate_strip_builtin_stream_urls(data) is False
 
     assert data == before
