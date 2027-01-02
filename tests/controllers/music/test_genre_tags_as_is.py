@@ -394,3 +394,21 @@ async def test_a_podcast_tag_becomes_a_genre_of_the_podcast_taxonomy(
 
     mapped = await genres.get_genres_for_media_item(MediaType.PODCAST, podcast.item_id)
     assert [(g.name, g.content_type) for g in mapped] == [(tag, MediaType.PODCAST)]
+
+
+async def test_as_tagged_mapped_genres_appear_in_default_listing_count_and_search(
+    mass: MusicAssistant, genres: GenreController
+) -> None:
+    """Mapped as-tagged genres show up in default listing, library_count, and search."""
+    await _tagged_album(mass, "Album", [RAP_TAG, HIP_HOP_ALIAS_TAG])
+    await _set_as_is(mass, True)
+    await genres._scan_genre_mappings()
+
+    items = await genres.library_items(limit=0)
+    assert {g.name for g in items} == {RAP_TAG, HIP_HOP_ALIAS_TAG}
+    assert await genres.library_count() == 2
+
+    literal = await genres.search(HIP_HOP_ALIAS_TAG, "library")
+    assert [g.name for g in literal] == [HIP_HOP_ALIAS_TAG]
+    tolerant = await genres.search_library_tolerant("Clood Rap")
+    assert [g.name for g in tolerant] == [HIP_HOP_ALIAS_TAG]
