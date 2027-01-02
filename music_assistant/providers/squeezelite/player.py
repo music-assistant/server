@@ -28,6 +28,7 @@ from music_assistant_models.media_items import MediaItemImage
 from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
     CONF_SYNC_ADJUST,
+    MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
     IcyMetadata,
     PlaybackMethod,
@@ -510,8 +511,11 @@ class SqueezelitePlayer(PlayerProtocol):
         if is_live_source or is_continuous:
             metadata["album"] = live.album or ""
             metadata["duration"] = None if live.duration is None else round(live.duration)
-        cover = self.player_artwork_url(live.image_url)
-        if cover or is_live_source or is_continuous:
+        # a track without a cover has our logo, as with a stream per track
+        cover = self.player_artwork_url(
+            live.image_url or (MASS_LOGO_ONLINE if is_continuous else None)
+        )
+        if cover or is_live_source:
             metadata["image_url"] = cover or ""
         if metadata == media.metadata:
             return

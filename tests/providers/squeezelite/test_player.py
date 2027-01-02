@@ -38,6 +38,7 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.constants import (
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
+    MASS_LOGO_ONLINE,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -1744,6 +1745,28 @@ async def test_a_continuous_stream_gets_only_the_tracks_it_carries(
     await asyncio.sleep(0)
 
     cast("AsyncMock", player.client.update_metadata).assert_not_awaited()
+
+
+async def test_a_track_without_a_cover_has_our_logo_in_a_continuous_stream() -> None:
+    """The cover of the track before it does not stay, and the device can fetch the logo."""
+    player, mass = _player_playing_a_radio(
+        PlayerMedia(
+            uri="library://track/2",
+            media_type=MediaType.TRACK,
+            title="Highway Star",
+            source_id="queue_1",
+            queue_item_id="item_2",
+        )
+    )
+    held = _client_of(player).current_media
+    held.url = "http://streams:8097/flow/session/queue_1/item_1/player_1.flac"
+    held.metadata |= {"source_id": "queue_1", "image_url": DEVICE_ARTWORK_URL}
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    assert _sent_metadata(player)["image_url"] == PLAYER_ARTWORK_URL
+    assert mass.metadata.get_image_url.call_args.args[0].path == MASS_LOGO_ONLINE
 
 
 async def test_a_station_without_an_artist_clears_the_one_of_before() -> None:
