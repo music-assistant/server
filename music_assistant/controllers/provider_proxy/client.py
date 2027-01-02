@@ -232,11 +232,17 @@ class ProxyClient:
             self._logger.info("Registered this server with the provider proxy")
             return True
         delay = max(retry_after, REGISTRATION_RETRY) + _jitter(REGISTRATION_RETRY_SPREAD)
-        self._logger.warning(
-            "Registering with the provider proxy failed (%s), trying again in %s minutes",
-            status or "unreachable",
-            round(delay / 60),
-        )
+        if status == 429:
+            self._logger.info(
+                "The provider proxy has no room for this server yet, trying again in %s minutes",
+                round(delay / 60),
+            )
+        else:
+            self._logger.warning(
+                "Registering with the provider proxy failed (%s), trying again in %s minutes",
+                status or "unreachable",
+                round(delay / 60),
+            )
         # replaces a registration scheduled in the meantime: the proxy's wait comes first
         self._registration_scheduled = True
         self._mass.call_later(delay, self._register_when_due, task_id=REGISTRATION_TASK_ID)

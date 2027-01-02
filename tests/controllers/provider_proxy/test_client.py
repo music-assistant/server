@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -110,6 +111,20 @@ async def test_failed_registration_is_tried_later(
     await wait_for_registration(rig.mass)
     assert delays == [7200 + 1800]
     assert not rig.controller._client.registered
+
+
+@pytest.mark.parametrize(("status", "level"), [(429, logging.INFO), (503, logging.WARNING)])
+async def test_log_of_a_refused_registration(
+    rig: Rig, caplog: pytest.LogCaptureFixture, status: int, level: int
+) -> None:
+    """Being asked to register later is no warning, a registration that fails is."""
+    rig.proxy.register_answers.append(Answer(status, {"Retry-After": "7200"}, {}))
+    with pytest.raises(ProxyUnavailableError):
+        await rig.controller._client.get_token()
+    with caplog.at_level(logging.INFO):
+        await wait_for_registration(rig.mass)
+    [record] = [record for record in caplog.records if "trying again in" in record.message]
+    assert record.levelno == level
 
 
 async def test_running_registration_is_not_scheduled_again(
