@@ -13,7 +13,11 @@ from music_assistant.helpers.playlists import (
     PlaylistItem,
     ProviderMappingInfo,
 )
-from music_assistant.providers.builtin import BuiltinProvider, _is_orphaned_entry_path
+from music_assistant.providers.builtin import (
+    BuiltinProvider,
+    _is_orphaned_entry_path,
+    _trim_builtin_provider_ids,
+)
 from music_assistant.providers.builtin.constants import StoredItem
 
 STREAM_URL = "http://stream.example.com/live"
@@ -61,6 +65,35 @@ def _stored(
         MediaType.RADIO.value: {STREAM_URL: stored_item},
         MediaType.TRACK.value: {},
     }
+
+
+def test_trim_builtin_provider_ids_strips_padded_url() -> None:
+    """Padded builtin #EXTPROV item_ids and paths are trimmed in place."""
+    padded = f"  {STREAM_URL}  "
+    entry = PlaylistItem(
+        path=f"builtin://radio/{padded}",
+        title="My Station",
+        metadata={"media_type": MediaType.RADIO.value, "name": "My Station"},
+        providers=[ProviderMappingInfo(domain="builtin", item_id=padded)],
+    )
+    assert _trim_builtin_provider_ids(entry, "builtin") is True
+    assert entry.providers[0].item_id == STREAM_URL
+    assert entry.path == f"builtin://radio/{STREAM_URL}"
+    # Running again is a no-op.
+    assert _trim_builtin_provider_ids(entry, "builtin") is False
+
+
+def test_trim_builtin_provider_ids_ignores_other_providers() -> None:
+    """Mappings owned by other providers are never rewritten."""
+    padded = f"  {STREAM_URL}  "
+    entry = PlaylistItem(
+        path=f"spotify://track/{padded}",
+        title="Track",
+        metadata={"media_type": MediaType.TRACK.value, "name": "Track"},
+        providers=[ProviderMappingInfo(domain="spotify", item_id=padded)],
+    )
+    assert _trim_builtin_provider_ids(entry, "builtin") is False
+    assert entry.providers[0].item_id == padded
 
 
 def test_no_builtin_mapping_is_never_stale() -> None:
