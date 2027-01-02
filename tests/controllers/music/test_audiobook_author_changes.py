@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -30,7 +31,7 @@ from music_assistant.models.music_provider import MusicProvider
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
 
     from music_assistant_models.enums import MediaType
 
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
 INSTANCE_A = "test--a"
 INSTANCE_B = "test--b"
 ACCOUNTS = (INSTANCE_A, INSTANCE_B)
+# a folder of an account that the user may not see
+HIDDEN_ACCOUNT = "other_account"
+HIDDEN_FOLDER = MediaItemCollection(title="Classics", provider_instance=HIDDEN_ACCOUNT)
 
 
 @pytest.fixture(name="mass")
@@ -421,6 +425,18 @@ async def test_one_id_for_both_roles_settles(mass: MusicAssistant) -> None:
     assert await _settled(mass, provider, book)
 
 
+@contextmanager
+def _limited_user(mass: MusicAssistant) -> Iterator[None]:
+    """Act as a user who may see all accounts but the hidden one."""
+    private = ProviderAccess(owner="other", sharing=ProviderSharing.PRIVATE)
+    set_music_source_access(mass, {**dict.fromkeys(ACCOUNTS), HIDDEN_ACCOUNT: private})
+    with patch(
+        "music_assistant.controllers.music.media.base.get_current_user",
+        return_value=User(user_id="user", username="user", role=UserRole.USER),
+    ):
+        yield
+
+
 @pytest.mark.parametrize(
     ("listed", "expected"),
     [
@@ -430,6 +446,7 @@ async def test_one_id_for_both_roles_settles(mass: MusicAssistant) -> None:
         pytest.param([[], ["Austen"]], ["Austen"], id="only the second provider has one"),
         pytest.param(["unreachable", ["Austen"]], ["Emma"], id="first provider unreachable"),
         pytest.param(["gone", ["Austen"]], ["Austen"], id="first provider lost the book"),
+        pytest.param(["folder", ["Austen"]], ["Austen"], id="first provider has only folders"),
     ],
 )
 async def test_metadata_refresh_replaces_the_series(
@@ -438,11 +455,7 @@ async def test_metadata_refresh_replaces_the_series(
     """A refresh stores the series the providers list now and keeps another account's folder."""
     reported = dict(zip(ACCOUNTS, listed, strict=False))
     stored = _book()
-    # the user who refreshes may not see this account
-    folder = MediaItemCollection(title="Classics", provider_instance="other_account")
-    private = ProviderAccess(owner="other", sharing=ProviderSharing.PRIVATE)
-    set_music_source_access(mass, {**dict.fromkeys(ACCOUNTS), "other_account": private})
-    stored.metadata.collections = UniqueList([folder, MediaItemCollection(title="Emma")])
+    stored.metadata.collections = UniqueList([HIDDEN_FOLDER, MediaItemCollection(title="Emma")])
     db_id = await _sync(_provider(mass, INSTANCE_A, linked=False), stored)
     for instance in reported:
         mappings = _book(instance_id=instance).provider_mappings
@@ -464,7 +477,9 @@ async def test_metadata_refresh_replaces_the_series(
         if titles == "gone":
             return await mass.music.audiobooks.get_library_item(db_id)
         book = _book(instance_id=instance)
-        if titles is not None:
+        if titles == "folder":
+            book.metadata.collections = UniqueList([HIDDEN_FOLDER])
+        elif titles is not None:
             book.metadata.collections = UniqueList([MediaItemCollection(title=x) for x in titles])
         return book
 
@@ -472,10 +487,7 @@ async def test_metadata_refresh_replaces_the_series(
         patch.object(mass, "get_provider", _get_provider),
         patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         patch.object(mass.music.audiobooks, "get_provider_item", _get_provider_item),
-        patch(
-            "music_assistant.controllers.music.media.base.get_current_user",
-            return_value=User(user_id="user", username="user", role=UserRole.USER),
-        ),
+        _limited_user(mass),
     ):
         await enrichment._update_audiobook_metadata(
             await mass.music.audiobooks.get_library_item(db_id), force_refresh=True
@@ -483,7 +495,7 @@ async def test_metadata_refresh_replaces_the_series(
 
     library_book = await mass.music.audiobooks.get_library_item(db_id)
     assert library_book.metadata.collections == [
-        folder,
+        HIDDEN_FOLDER,
         *(MediaItemCollection(title=x) for x in expected),
     ]
 
@@ -503,7 +515,7 @@ async def test_refresh_item_keeps_the_other_providers(
     """Refreshing a book from one provider keeps its links to the others, and their series."""
     reported = dict(zip(ACCOUNTS, listed, strict=False))
     stored = _book()
-    stored.metadata.collections = UniqueList([MediaItemCollection(title="Emma")])
+    stored.metadata.collections = UniqueList([HIDDEN_FOLDER, MediaItemCollection(title="Emma")])
     db_id = await _sync(_provider(mass, INSTANCE_A, linked=False), stored)
     loaded = {}
     for instance, titles in reported.items():
@@ -528,9 +540,15 @@ async def test_refresh_item_keeps_the_other_providers(
         patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         patch.object(mass.metadata, "update_metadata", enrichment._update_audiobook_metadata),
         patch("music_assistant.controllers.music.controller.invalidate_listings", AsyncMock()),
+        _limited_user(mass),
     ):
-        await mass.music.refresh_item(await mass.music.audiobooks.get_library_item(db_id))
+        refreshed = await mass.music.refresh_item(
+            await mass.music.audiobooks.get_library_item(db_id)
+        )
 
     library_book = await mass.music.audiobooks.get_library_item(db_id)
-    assert [x.title for x in library_book.metadata.collections or []] == expected
+    series = [MediaItemCollection(title=x) for x in expected]
+    assert refreshed is not None
+    assert refreshed.metadata.collections == series
+    assert library_book.metadata.collections == [HIDDEN_FOLDER, *series]
     assert {x.provider_instance for x in library_book.provider_mappings} == set(reported)

@@ -135,6 +135,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_player_access,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.collections import is_playlist_folder
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.uri import parse_uri
@@ -2962,7 +2963,9 @@ class PlayerQueuesController(
             with suppress(MusicAssistantError):
                 media_item = await self._resolve_play_media_entry(entry, user)
                 return self._default_enqueue_option(
-                    media_item.media_type, self.queue_id_for(player_id)
+                    # a folder plays as its playlists
+                    MediaType.PLAYLIST if is_playlist_folder(media_item) else media_item.media_type,
+                    self.queue_id_for(player_id),
                 )
         return None
 

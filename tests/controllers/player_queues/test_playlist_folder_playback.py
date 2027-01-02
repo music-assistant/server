@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from music_assistant_models.enums import PlaybackState, QueueOption
 from music_assistant_models.errors import ProviderUnavailableError
@@ -87,3 +87,14 @@ async def test_folder_added_to_a_mix_feeds_it_with_its_playlists() -> None:
 
     assert ctrl._queue_data["q1"].source_items[1:] == [PUNK, ROCK]
     assert {x.split("_")[0] for x in _ids(ctrl)} >= {"punk", "rock"}
+
+
+async def test_folder_on_a_grouped_player_follows_the_playlist_default() -> None:
+    """A request without an option uses the one for playlists, like on a player of its own."""
+    ctrl = _controller(RecencySnapshot(now=NOW))
+    options = {"playlist": "play", "collection": "replace"}
+    ctrl.get_config_value = Mock(  # type: ignore[method-assign]
+        side_effect=lambda key, **_: options[key.removeprefix("default_enqueue_option_")]
+    )
+
+    assert await ctrl._get_default_play_option(FOLDER, "player") == QueueOption.PLAY
