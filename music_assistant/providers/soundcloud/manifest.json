@@ -7,7 +7,7 @@
   "codeowners": ["@robsonke"],
   "provides": ["artist", "track", "playlist"],
   "credits": ["[soundcloudpy](https://github.com/Enubia/soundcloud-py)"],
-  "requirements": ["soundcloudpy==0.1.4"],
+  "requirements": ["soundcloudpy==0.1.5"],
   "documentation": "https://music-assistant.io/music-providers/soundcloud/",
   "multi_instance": true
 }
