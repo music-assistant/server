@@ -96,11 +96,12 @@ def parse_album(
     album.metadata.images = _get_artwork(instance_id, connection, jellyfin_album)
     if ITEM_KEY_OVERVIEW in jellyfin_album:
         album.metadata.description = jellyfin_album[ITEM_KEY_OVERVIEW]
-    if ITEM_KEY_MUSICBRAINZ_ALBUM in jellyfin_album[ITEM_KEY_PROVIDER_IDS]:
+    provider_ids = jellyfin_album.get(ITEM_KEY_PROVIDER_IDS, {})
+    if ITEM_KEY_MUSICBRAINZ_ALBUM in provider_ids:
         try:
             album.add_external_id(
                 ExternalID.MB_ALBUM,
-                jellyfin_album[ITEM_KEY_PROVIDER_IDS][ITEM_KEY_MUSICBRAINZ_ALBUM],
+                provider_ids[ITEM_KEY_MUSICBRAINZ_ALBUM],
             )
         except InvalidDataError as error:
             logger.warning(
@@ -108,11 +109,11 @@ def parse_album(
                 album.name,
                 exc_info=error if logger.isEnabledFor(logging.DEBUG) else None,
             )
-    if ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP in jellyfin_album[ITEM_KEY_PROVIDER_IDS]:
+    if ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP in provider_ids:
         try:
             album.add_external_id(
                 ExternalID.MB_RELEASEGROUP,
-                jellyfin_album[ITEM_KEY_PROVIDER_IDS][ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP],
+                provider_ids[ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP],
             )
         except InvalidDataError as error:
             logger.warning(
@@ -169,9 +170,10 @@ def parse_artist(
     )
     if ITEM_KEY_OVERVIEW in jellyfin_artist:
         artist.metadata.description = jellyfin_artist[ITEM_KEY_OVERVIEW]
-    if ITEM_KEY_MUSICBRAINZ_ARTIST in jellyfin_artist[ITEM_KEY_PROVIDER_IDS]:
+    provider_ids = jellyfin_artist.get(ITEM_KEY_PROVIDER_IDS, {})
+    if ITEM_KEY_MUSICBRAINZ_ARTIST in provider_ids:
         try:
-            artist.mbid = jellyfin_artist[ITEM_KEY_PROVIDER_IDS][ITEM_KEY_MUSICBRAINZ_ARTIST]
+            artist.mbid = provider_ids[ITEM_KEY_MUSICBRAINZ_ARTIST]
         except InvalidDataError as error:
             logger.warning(
                 "Jellyfin has an invalid musicbrainz id for artist %s",
@@ -285,7 +287,7 @@ def parse_track(
         (ITEM_KEY_MUSICBRAINZ_RECORDING, ExternalID.MB_RECORDING),
     ):
         if mbid := clean_mbid(
-            jellyfin_track[ITEM_KEY_PROVIDER_IDS].get(provider_id_key),
+            jellyfin_track.get(ITEM_KEY_PROVIDER_IDS, {}).get(provider_id_key),
             f"track {track.name}",
             logger,
         ):
