@@ -62,3 +62,14 @@ async def test_get_track_returns_a_track_for_a_stream_without_duration() -> None
     prov = _make_provider(icyname=None, duration=None)
 
     assert isinstance(await prov.get_track(STREAM_URL), Track)
+
+
+async def test_parse_item_strips_surrounding_whitespace() -> None:
+    """Leading and trailing whitespace on a pasted stream URL is stripped before probing."""
+    prov = _make_provider(icyname="SOME RADIO", duration=None)
+
+    result = await prov.parse_item(f"  {STREAM_URL}  ", force_radio=True)
+
+    assert isinstance(result, Radio)
+    assert result.item_id == STREAM_URL
+    prov._get_media_info.assert_awaited_once_with(STREAM_URL, False)  # type: ignore[attr-defined]

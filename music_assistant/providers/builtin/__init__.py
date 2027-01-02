@@ -524,6 +524,7 @@ class BuiltinProvider(MusicProvider):
         :param name: Display name.
         :param image_url: Image URL.
         """
+        url = url.strip()
         self._ensure_stream_url(url)
         if image_url:
             self._ensure_remote_image_url(image_url)
@@ -552,6 +553,7 @@ class BuiltinProvider(MusicProvider):
         :param name: Display name.
         :param image_url: Image URL.
         """
+        url = url.strip()
         self._ensure_stream_url(url)
         if image_url:
             self._ensure_remote_image_url(image_url)
@@ -896,6 +898,7 @@ class BuiltinProvider(MusicProvider):
         :param requested_media_type: The media type the caller asks for; MediaType.UNKNOWN lets
             the stream decide.
         """
+        url = url.strip()
         media_info = await self._get_media_info(url, force_refresh)
         is_live = _is_live_stream(media_info)
         provider_mappings = {
