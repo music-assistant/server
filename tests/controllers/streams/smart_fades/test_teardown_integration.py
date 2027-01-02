@@ -149,3 +149,76 @@ async def test_mix_output_matches_direct_apply(
 
     assert via_mixer == via_apply
     assert all(proc.returncode is not None for proc in tracked_processes)
+
+
+class _CancelSwallowingFade:
+    """A fade whose cleanup swallows a cancellation, as closing its ffmpeg can."""
+
+    def __init__(self, plays_on: bool) -> None:
+        """
+        Initialize the fade.
+
+        :param plays_on: Whether more audio follows its cleanup.
+        """
+        self.plays_on = plays_on
+        self.cleaning_up = asyncio.Event()
+
+    async def apply(self, *_args: object) -> AsyncGenerator[bytes]:
+        """Yield two chunks, clean up until cancelled, and yield one more when it plays on."""
+        yield b"blend"
+        yield b"rest"
+        self.cleaning_up.set()
+        with suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        if self.plays_on:
+            yield b"more"
+
+
+async def _run_the_loop(passes: int = 100) -> None:
+    """Let the other tasks run, without a limit in real time."""
+    for _ in range(passes):
+        await asyncio.sleep(0)
+
+
+swallowed_cancellation = pytest.mark.parametrize(
+    "plays_on", [True, False], ids=["more audio follows", "the mix is done"]
+)
+
+
+@pytest.mark.asyncio
+@swallowed_cancellation
+async def test_close_ends_a_mix_whose_fade_swallowed_the_cancellation(plays_on: bool) -> None:
+    """A mix that is closed while its fade cleans up does not wait for a reader that left."""
+    mixer = SmartFadesMixer(_StubStreams())  # type: ignore[arg-type]
+    fade = _CancelSwallowingFade(plays_on)
+    mix = mixer.mix(fade, b"", b"", PCM)  # type: ignore[arg-type]
+    assert await anext(mix) == b"blend"
+    await fade.cleaning_up.wait()
+
+    closing = asyncio.ensure_future(mix.aclose())
+    await _run_the_loop()
+
+    assert closing.done()
+    await closing
+
+
+@pytest.mark.asyncio
+@swallowed_cancellation
+async def test_loop_shutdown_ends_a_mix_whose_fade_swallowed_the_cancellation(
+    plays_on: bool,
+) -> None:
+    """A loop that stops cancels every task once, and the mix of a stream nobody reads ends."""
+    mixer = SmartFadesMixer(_StubStreams())  # type: ignore[arg-type]
+    fade = _CancelSwallowingFade(plays_on)
+    mix = mixer.mix(fade, b"", b"", PCM)  # type: ignore[arg-type]
+    assert await anext(mix) == b"blend"
+    await fade.cleaning_up.wait()
+
+    left = asyncio.all_tasks() - {asyncio.current_task()}
+    for task in left:
+        task.cancel()
+    await _run_the_loop()
+
+    assert left
+    assert all(task.done() for task in left)
+    await mix.aclose()
