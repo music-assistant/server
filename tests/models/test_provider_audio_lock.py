@@ -20,9 +20,9 @@ from music_assistant_models.errors import ProviderPermissionDenied
 from music_assistant_models.media_items import ProviderMapping, Track
 
 from music_assistant import providers as providers_package
+from music_assistant.helpers import provider_callers
 from music_assistant.helpers.util import load_provider_module, purge_provider_modules
 from music_assistant.mass import _PROVIDER_FOLDERS
-from music_assistant.models import media_capabilities
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.filesystem_cloud.base import CloudFileSystemProvider
@@ -170,7 +170,7 @@ async def providers(
 ) -> AsyncGenerator[_Providers]:
     """Load the provider packages; only what this adds to the imported modules is undone."""
     monkeypatch.setattr(_PROVIDER_FOLDERS, "_folders", {})
-    monkeypatch.setattr(media_capabilities, "_logged_refusals", set())
+    monkeypatch.setattr(provider_callers, "_logged_refusals", set())
     original_path = list(providers_package.__path__)
     location = tmp_path / "lock_providers"
     mass_minimal.add_provider_location(str(location))
