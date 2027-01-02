@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade
 from music_assistant.controllers.streams.smart_fades.levels import (
-    DROP_DB,
     SILENCE_DB,
     UNHEARD_DB,
     last_above,
@@ -27,6 +26,9 @@ if TYPE_CHECKING:
 
     from music_assistant_models.media_items import AudioFormat
 
+# How far below its usual level a track sinks before the next one starts, so that the soft last
+# words and notes of a song are still heard by themselves
+HANDOVER_DB = 18.0
 # The most of a quiet outro that plays under the next track
 MAX_OVERLAP_SECONDS = 8.0
 # The shortest overlap that hands over without a click
@@ -102,7 +104,7 @@ def find_ending(
         raise SmartFadeNotApplicable("the outgoing tail is silent")
 
     end = last_above(levels, max(SILENCE_DB, usual - UNHEARD_DB)) * hop_seconds
-    start = max(last_above(levels, usual - DROP_DB) * hop_seconds, end - MAX_OVERLAP_SECONDS)
+    start = max(last_above(levels, usual - HANDOVER_DB) * hop_seconds, end - MAX_OVERLAP_SECONDS)
     if start < vocal_end <= start + MAX_VOCAL_WAIT_SECONDS:
         start = vocal_end
         # a word can be softer than what is heard under the next track, and still plays out
