@@ -11,7 +11,7 @@ import music_assistant.providers.sonic_analysis.vendored_clap.clap_wrapper as cw
 
 
 def test_checkpoint_is_loaded_memory_mapped(tmp_path: Path) -> None:
-    """The checkpoint stays on disk, so the text branch is not read when it is skipped."""
+    """The wrapper loads its checkpoint memory-mapped and hands its weights to the model."""
     checkpoint = tmp_path / "checkpoint.pth"
     weights = {"audio_encoder.weight": torch.arange(4.0)}
     torch.save({"model": weights}, checkpoint)

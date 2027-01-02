@@ -141,7 +141,7 @@ class CLAPWrapper:
             # (microsoft/msclap on HuggingFace Hub) so the unsafe-deserialization
             # risk that motivated CVE-2026-1839 doesn't apply here.
             # MA MOD: mmap=True leaves the checkpoint on disk and reads only the weights the
-            # model takes, so the text branch stays out of memory when it is skipped.
+            # model takes, so those of a skipped text model never enter memory.
             model_state_dict = torch.load(
                 self.model_fp, map_location=torch.device("cpu"), mmap=True
             )["model"]
