@@ -995,6 +995,7 @@ class PlayerQueuesController(
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
         start_position: float | None = None,
+        pin_source: bool = False,
     ) -> None:
         """
         Play media item(s) on the given queue.
@@ -1021,6 +1022,13 @@ class PlayerQueuesController(
         :param start_position: Position in seconds to start an audiobook or episode at, e.g. a
             bookmark, instead of its resume position; for a podcast, the episode it resolves
             to. The stored progress itself is left untouched.
+        :param pin_source: Play the copy a track or album uri (or item) of a music provider names,
+            instead of the one Music Assistant picks by the source selection settings; another
+            copy only plays when that one can not. For an album it holds for every track that
+            version of the album has, a track it does not have plays as without this. A library
+            uri names no copy and is played as without this, and so is any playlist, artist,
+            genre, podcast or folder. Media added to a dynamic queue is mixed in from the copies
+            Music Assistant picks, unless it is added to play next.
         :raises InvalidDataError: When the sort key is unknown, an album or playlist does
             not offer the sort field, or a start position does not fit a single audiobook,
             podcast or episode, or comes with a chapter of an audiobook.
@@ -1093,6 +1101,7 @@ class PlayerQueuesController(
                 sort_direction,
                 shuffle,
                 start_position,
+                pin_source,
             )
 
     @api_command(

@@ -1,19 +1,20 @@
 """
-Tests for the copy an audiobook played on its own is pinned to.
+Tests for the copy an item played on its own is pinned to.
 
-Playing an audiobook by the uri of one provider copy swaps in the library item, which carries
-every copy. The queue item keeps the copy the play request named, so the audiobook plays and
-resumes from the account it was started from.
+Playing an item by the uri of one provider copy swaps in the library item, which carries
+every copy. An audiobook keeps the copy the play request named, so it plays and resumes from
+the account it was started from. A track only keeps it when the request asks for that copy.
 """
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, QueueOption
+from music_assistant_models.enums import MediaType, PlayerType, QueueOption
 from music_assistant_models.media_items import (
     Audiobook,
     ItemMapping,
@@ -24,10 +25,12 @@ from music_assistant_models.media_items import (
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
+from music_assistant.constants import ATTR_SOURCE_PINNED
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from tests.common import bare_queue_controller
+from music_assistant.helpers.provider_access import PlaybackSources
+from tests.common import bare_queue_controller, set_music_source_access
 
 FIRST = "spotify--first"
 SECOND = "spotify--second"
@@ -48,11 +51,13 @@ LIBRARY_BOOK = Audiobook(
 )
 
 
-def _loaded_provider(instance_or_domain: str) -> SimpleNamespace | None:
+def _loaded_provider(instance_or_domain: str, **_kwargs: bool) -> SimpleNamespace | None:
     """Return the loaded account for an instance id, or the first account of a service."""
     return next(
         (
-            SimpleNamespace(instance_id=instance)
+            SimpleNamespace(
+                instance_id=instance, domain="spotify", available=True, is_streaming_provider=True
+            )
             for instance in (FIRST, SECOND)
             if instance_or_domain in (instance, instance.split("--", maxsplit=1)[0])
         ),
@@ -94,9 +99,11 @@ def _controller(resolved: MediaItemType) -> PlayerQueuesController:
     return ctrl
 
 
-async def _enqueued(ctrl: PlayerQueuesController, request: str | ItemMapping) -> QueueItem:
+async def _enqueued(
+    ctrl: PlayerQueuesController, request: str | ItemMapping, pin_source: bool = False
+) -> QueueItem:
     """Play the request and return the single queue item it enqueued."""
-    await ctrl._handle_play_media("q1", request)
+    await ctrl._handle_play_media("q1", request, pin_source=pin_source)
     enqueue = cast("AsyncMock", ctrl._enqueue_with_option).await_args
     assert enqueue is not None
     queue_items = cast("list[QueueItem]", enqueue.args[1])
@@ -154,3 +161,70 @@ async def test_a_single_track_is_not_pinned() -> None:
     queue_item = await _enqueued(_controller(track), f"{SECOND}://track/{ITEM_ID}")
 
     assert queue_item.origin is None
+    assert ATTR_SOURCE_PINNED not in queue_item.extra_attributes
+
+
+@pytest.mark.parametrize(
+    ("request_", "allowed", "pinned_instance"),
+    [
+        (f"{SECOND}://track/{ITEM_ID}", None, SECOND),
+        # an account the listener may not play from is served by their own one of that service
+        (f"{FIRST}://track/{ITEM_ID}", [SECOND], SECOND),
+    ],
+    ids=["the account named", "the listener's own account"],
+)
+async def test_a_single_track_is_pinned_when_the_request_asks_for_its_copy(
+    request_: str, allowed: list[str] | None, pinned_instance: str
+) -> None:
+    """The library track a provider uri resolves to is marked and pinned to the copy named."""
+    track = Track(
+        item_id="9",
+        provider="library",
+        name="Song",
+        provider_mappings={_mapping(FIRST), _mapping(SECOND)},
+    )
+    ctrl = _controller(track)
+    set_music_source_access(ctrl.mass, dict.fromkeys((FIRST, SECOND)))
+
+    with patch(
+        f"{MediaResolver.__module__}.playback_sources_for",
+        return_value=PlaybackSources(allowed, []),
+    ):
+        queue_item = await _enqueued(ctrl, request_, pin_source=True)
+
+    assert queue_item.media_item is track
+    assert queue_item.origin == QueueItemOrigin(provider_instance=pinned_instance, item_id=ITEM_ID)
+    assert queue_item.extra_attributes == {ATTR_SOURCE_PINNED: True}
+
+
+@pytest.mark.parametrize("pin_source", [True, False])
+async def test_a_play_request_hands_over_whether_its_copy_is_asked_for(pin_source: bool) -> None:
+    """The API argument reaches the handler that resolves the request."""
+    ctrl = _controller(LIBRARY_BOOK)
+    player = ctrl.mass.players.get_player.return_value  # type: ignore[attr-defined]
+    player.type = PlayerType.PLAYER
+    player.offline_by_power_control = False
+    ctrl.mass.players.get_playback_owner = Mock(side_effect=lambda player: player)  # type: ignore[method-assign]
+    ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
+    handler = AsyncMock()
+
+    with patch.object(ctrl, "_handle_play_media", handler):
+        await ctrl.play_media("q1", f"{SECOND}://track/{ITEM_ID}", pin_source=pin_source)
+
+    assert handler.await_args is not None
+    assert (
+        inspect.signature(PlayerQueuesController._handle_play_media)
+        .bind(ctrl, *handler.await_args.args)
+        .arguments["pin_source"]
+        is pin_source
+    )
+
+
+async def test_a_library_track_names_no_copy_to_pin() -> None:
+    """Asking for the copy of a library uri plays the track as without asking."""
+    track = Track(item_id="9", provider="library", name="Song", provider_mappings={_mapping(FIRST)})
+
+    queue_item = await _enqueued(_controller(track), "library://track/9", pin_source=True)
+
+    assert queue_item.origin is None
+    assert ATTR_SOURCE_PINNED not in queue_item.extra_attributes

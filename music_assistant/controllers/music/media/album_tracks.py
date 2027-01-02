@@ -85,6 +85,41 @@ def album_listing(
     return AlbumListing([*library, *slots.listed()], listed_ids, own_entries, copy_ids)
 
 
+def version_listing(library: list[Track], instance: str, version: Sequence[Track]) -> AlbumListing:
+    """
+    Return the tracks of an album to play from one version of it, and the version's entry for each.
+
+    The tracks are the library rows, which stay listed when the version does not have them,
+    followed by the version's entries the library has no row for. The version's entry of a
+    library row is its own recording of that track, so a row it is not mapped to can still be
+    played from the version.
+
+    :param library: The album's library rows.
+    :param instance: The provider instance that served the version's tracklist.
+    :param version: The version's tracklist.
+    """
+    entries = _entries(library, [version])
+    tracks = list(library)
+    listed_ids: dict[str, dict[str, str]] = {}
+    own_entries: dict[str, dict[str, Track]] = {}
+    copy_ids: dict[str, dict[str, set[str]]] = {}
+    for track in version:
+        if track.provider == "library":
+            for mapping in track.provider_mappings:
+                if mapping.provider_instance == instance:
+                    _list(listed_ids, instance, track, mapping.item_id, copy_ids)
+            continue
+        listed = _library_row(track, entries) or _row_of_same_title(track, entries)
+        if listed is None or listed.uri in listed_ids.get(instance, {}):
+            # a version is authoritative about itself: two of its entries stay two
+            listed = track
+            tracks.append(track)
+        else:
+            _keep_own_entry(own_entries, instance, listed, track)
+        _list(listed_ids, instance, listed, track.item_id, copy_ids)
+    return AlbumListing(tracks, listed_ids, own_entries, copy_ids)
+
+
 def mapped_album_listing(tracks: list[Track]) -> AlbumListing:
     """
     Return the tracks of an album, each listed by every instance it has a copy on.
@@ -445,6 +480,15 @@ def _library_row(track: Track, entries: _Entries) -> Track | None:
         return None
     # another recording at the row's position is no copy of it
     if row is None or _contradict(isrcs, entries.row_isrcs[id(row)]):
+        return None
+    return row
+
+
+def _row_of_same_title(track: Track, entries: _Entries) -> Track | None:
+    """Return the library row at a provider entry's position if they share a title, else None."""
+    # another edition can carry another recording, with an ISRC of its own, of the same track
+    row = entries.row_of_position.get(_position(track))
+    if row is None or row.name.lower() != track.name.lower():
         return None
     return row
 

@@ -25,6 +25,7 @@ from music_assistant.controllers.music.media.album_tracks import (
     album_listing,
     mapped_album_listing,
     select_album_tracks,
+    version_listing,
 )
 
 from .helpers import create_album, create_track
@@ -630,3 +631,105 @@ async def test_the_album_page_keeps_the_links_its_listing_made(mass: MusicAssist
     assert fetch.await_count == 2
     assert [_copies(row, "qobuz_1") for row in assembled] == [{"q1"}]
     assert [_copies(row, "qobuz_1") for row in cached] == [{"q1"}]
+
+
+def test_a_version_lists_each_of_its_tracks_once() -> None:
+    """The library rows keep their slot, and every entry of the version is listed once."""
+    linked = _row("1", 1, _mapping(TIDAL, "v1"), _mapping(TIDAL, "other1"))
+    other_recording = _row("2", 2, _mapping(TIDAL, "other2"), isrc=_isrc(2))
+    missing = _row("3", 3, _mapping(TIDAL, "other3"))
+    version = [
+        _entry(TIDAL, "v1", 1),
+        _entry(TIDAL, "v2", 2, isrc=_isrc(12)),
+        # another track than the row at its position
+        _entry(TIDAL, "v4", 4),
+    ]
+
+    listing = version_listing([linked, other_recording, missing], TIDAL, version)
+
+    assert listing.tracks == [linked, other_recording, missing, version[2]]
+    assert listing.listed_ids == {
+        TIDAL: {linked.uri: "v1", other_recording.uri: "v2", version[2].uri: "v4"}
+    }
+    assert listing.copy_ids[TIDAL][str(linked.uri)] == {"v1"}
+    assert listing.own_entries[TIDAL][str(other_recording.uri)] is version[1]
+
+
+def test_two_entries_of_a_version_never_share_a_row() -> None:
+    """A version that numbers both its discs from one as disc one keeps all of its tracks."""
+    row = _row("1", 1, _mapping(QOBUZ, "q1"))
+    version = [_entry(TIDAL, "a", 1, name="Song 1"), _entry(TIDAL, "b", 1, name="Live 1")]
+
+    listing = version_listing([row], TIDAL, version)
+
+    assert listing.tracks == [row, version[1]]
+    assert listing.listed_ids == {TIDAL: {row.uri: "a", version[1].uri: "b"}}
+
+
+@pytest.mark.parametrize("in_library_only", [False, True])
+async def test_one_version_of_an_album_is_listed_from_its_own_listing(
+    mass: MusicAssistant, in_library_only: bool
+) -> None:
+    """Only the version asked for is fetched; a library track it does not have stays listed."""
+    album = await _album_of_files(
+        mass, "qobuz_1", _source_track(FILES, "01.flac", 1), _source_track(FILES, "02.flac", 2)
+    )
+    qobuz = [_source_track("qobuz_1", "q1", 1), _source_track("qobuz_1", "q3", 3)]
+
+    with _sources(mass, "qobuz_1", {"qobuz_1": qobuz}) as fetch:
+        listing = await mass.music.albums.playback_listing(
+            album.item_id,
+            "library",
+            in_library_only=in_library_only,
+            version=("qobuz_1", "album_s"),
+        )
+
+    fetch.assert_awaited_once_with("album_s", "qobuz_1")
+    names = ["Song 1", "Song 2"] + ([] if in_library_only else ["Song 3"])
+    assert [track.name for track in listing.tracks] == names
+    assert set(listing.listed_ids) == {"qobuz_1"}
+    assert listing.listed_ids["qobuz_1"][str(listing.tracks[0].uri)] == "q1"
+    assert str(listing.tracks[1].uri) not in listing.listed_ids["qobuz_1"]
+    # the track is linked to the service, so the library track itself plays from it
+    assert _copies(listing.tracks[0], "qobuz_1") == {"q1"}
+
+
+@pytest.mark.parametrize(
+    ("version", "listed"),
+    [
+        # another account of the streaming service names the same album
+        (("qobuz_2", "album_s"), True),
+        (("qobuz_1", "album_x"), False),
+        # a folder of the same name on another file source is another album
+        (("filesystem_2", "album_f"), False),
+    ],
+)
+async def test_a_version_is_the_albums_own_mapping(
+    mass: MusicAssistant, version: tuple[str, str], listed: bool
+) -> None:
+    """A version the album has no mapping of lists nothing, its library tracks stay."""
+    album = await _album_of_files(mass, "qobuz_1", _source_track(FILES, "01.flac", 1))
+    domain = version[0].split("_", maxsplit=1)[0]
+    asked_for = SimpleNamespace(
+        instance_id=version[0],
+        domain=domain,
+        available=True,
+        is_streaming_provider=domain == "qobuz",
+    )
+
+    with _sources(mass, "qobuz_1", {"qobuz_1": [_source_track("qobuz_1", "q1", 1)]}) as fetch:
+        loaded = mass.get_provider
+        with patch.object(
+            mass,
+            "get_provider",
+            side_effect=lambda instance, *_, **__: (
+                loaded(instance) or (asked_for if instance == version[0] else None)
+            ),
+        ):
+            listing = await mass.music.albums.playback_listing(
+                album.item_id, "library", version=version
+            )
+
+    assert [track.name for track in listing.tracks] == ["Song 1"]
+    assert bool(listing.listed_ids) is listed
+    assert fetch.await_count == int(listed)

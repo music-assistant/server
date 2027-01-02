@@ -22,7 +22,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
-from music_assistant.constants import ATTR_MIXED_IN, EXTERNAL_ID_PROVIDER
+from music_assistant.constants import ATTR_MIXED_IN, ATTR_SOURCE_PINNED, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
     RUNNING_LOW_ITEMS,
@@ -292,6 +292,7 @@ def build_queue_item(
     *,
     userid: str | None,
     origin: QueueItemOrigin | None = None,
+    source_pinned: bool = False,
 ) -> QueueItem:
     """
     Build a QueueItem for enqueueing, keeping its media item slim.
@@ -304,10 +305,15 @@ def build_queue_item(
     :param queue_id: The id of the queue the item is created for.
     :param media_item: The source media item to enqueue.
     :param userid: The user a play of the item counts for; None for anonymous playback.
-    :param origin: Where the item was played from, when it was played from a container.
+    :param origin: Where the item was played from, when it was played from a container, and the
+        copy it is pinned to, if any.
+    :param source_pinned: Whether the play request asked for the copy the origin pins, which
+        then plays whatever the source selection settings say.
     """
     queue_item = QueueItem.from_media_item(queue_id, media_item)
     queue_item.origin = origin
+    if source_pinned:
+        queue_item.extra_attributes[ATTR_SOURCE_PINNED] = True
     queue_item.userid = userid
     if isinstance(queue_item.media_item, Track):
         # the list-row artwork is already captured on QueueItem.image, so dropping the

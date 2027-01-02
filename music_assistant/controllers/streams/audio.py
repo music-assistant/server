@@ -85,6 +85,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.constants import (
+    ATTR_SOURCE_PINNED,
     CONF_BASS_MANAGEMENT,
     CONF_CROSSOVER_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
@@ -208,9 +209,9 @@ from music_assistant.controllers.streams.source_length import (
 from music_assistant.controllers.streams.source_selection import SourceSelection
 from music_assistant.controllers.streams.stream_sources import (
     QualityTier,
-    StreamSourceMode,
     below_upgrade_quality,
     listed_as_unplayable,
+    policy_to_keep_pin,
     quality_tier,
     read_stream_source_policy,
 )
@@ -5215,13 +5216,15 @@ class StreamsAudio:
                 else None
             )
             policy = read_stream_source_policy(mass, queue_item.queue_id)
-            if media_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE):
+            if media_item.media_type in (
+                MediaType.AUDIOBOOK,
+                MediaType.PODCAST_EPISODE,
+            ) or queue_item.extra_attributes.get(ATTR_SOURCE_PINNED):
                 # ranking every track on its own and upgrading a copy are about music: the pin
                 # keeps an audiobook or episode, and its progress, on the account it was
-                # started from
-                policy = replace(policy, upgrade_below=None)
-                if policy.mode == StreamSourceMode.BEST_QUALITY_PER_TRACK:
-                    policy = replace(policy, mode=StreamSourceMode.BEST_QUALITY)
+                # started from. A copy the play request asked for is no automatic pick, so they
+                # leave its pin alone as well
+                policy = policy_to_keep_pin(policy)
 
             def streamdetail_candidates(
                 allowed_sources: list[str] | None, stand_ins: Sequence[str] = ()
