@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ArtistType,
+    CollectionType,
     ConfigEntryType,
     ContentType,
     ImageType,
@@ -27,6 +28,7 @@ from music_assistant_models.media_items import (
     MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
+    Playlist,
     Podcast,
     PodcastEpisode,
     ProviderMapping,
@@ -68,6 +70,7 @@ DEFAULT_FANART = MediaItemImage(
 CONF_KEY_NUM_ARTISTS = "num_artists"
 CONF_KEY_NUM_ALBUMS = "num_albums"
 CONF_KEY_NUM_TRACKS = "num_tracks"
+CONF_KEY_NUM_PLAYLISTS = "num_playlists"
 CONF_KEY_NUM_PODCASTS = "num_podcasts"
 CONF_KEY_NUM_AUDIOBOOKS = "num_audiobooks"
 CONF_KEY_AUTHORS_NARRATORS_AS_ARTISTS = "authors_narrators_as_artists"
@@ -81,11 +84,31 @@ AUDIOBOOK_COLLECTIONS_TITLE = {
     2: "Collection 2",
 }
 
+# the folders the playlists are spread over, outermost title first
+PLAYLIST_FOLDERS = (
+    (),
+    ("Folder 1",),
+    ("Folder 1", "Subfolder 1"),
+    ("Folder 1", "Subfolder 2"),
+    ("Folder 2",),
+)
+
+# the series of each nested audiobook, outermost first: {title: position of the book in it}
+NESTED_AUDIOBOOKS = {
+    "nested_1": {"Nested Series": 1},
+    "nested_2": {"Nested Series": 2, "Inner Series 1": 1},
+    "nested_3": {"Nested Series": 3, "Inner Series 1": 2},
+    "nested_4": {"Nested Series": 4, "Inner Series 2": 1, "Innermost Series": 1},
+    "nested_5": {"Nested Series": 5, "Inner Series 2": 2},
+    "nested_6": {"Nested Series": 6},
+}
+
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.LIBRARY_ARTISTS,
     ProviderFeature.LIBRARY_ALBUMS,
     ProviderFeature.LIBRARY_TRACKS,
+    ProviderFeature.LIBRARY_PLAYLISTS,
     ProviderFeature.LIBRARY_PODCASTS,
     ProviderFeature.LIBRARY_AUDIOBOOKS,
     ProviderFeature.SIMILAR_TRACKS,
@@ -133,6 +156,14 @@ class TestProvider(MusicProvider):
                 required=False,
             ),
             ConfigEntry(
+                key=CONF_KEY_NUM_PLAYLISTS,
+                type=ConfigEntryType.INTEGER,
+                label="Number of (test) playlists",
+                description="Number of test playlists to generate, most of them in folders",
+                default_value=10,
+                required=False,
+            ),
+            ConfigEntry(
                 key=CONF_KEY_NUM_PODCASTS,
                 type=ConfigEntryType.INTEGER,
                 label="Number of (test) podcasts",
@@ -144,7 +175,7 @@ class TestProvider(MusicProvider):
                 key=CONF_KEY_NUM_AUDIOBOOKS,
                 type=ConfigEntryType.INTEGER,
                 label="Number of (test) audiobooks",
-                description="Number of test audiobooks to generate",
+                description="Number of test audiobooks to generate, besides the six in nested series",
                 default_value=20,
                 required=False,
             ),
@@ -295,6 +326,43 @@ class TestProvider(MusicProvider):
             for track_idx in range(num_tracks)
         ]
 
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Get full playlist details by id."""
+        folders: UniqueList[MediaItemCollection] = UniqueList()
+        if path := PLAYLIST_FOLDERS[int(prov_playlist_id) % len(PLAYLIST_FOLDERS)]:
+            *parents, title = path
+            folders.append(
+                MediaItemCollection(
+                    title=title,
+                    collection_type=CollectionType.FOLDER,
+                    parents=parents,
+                    provider_instance=self.instance_id,
+                )
+            )
+        return Playlist(
+            item_id=prov_playlist_id,
+            provider=self.instance_id,
+            name=f"Test Playlist {prov_playlist_id}",
+            owner="Test Owner",
+            metadata=MediaItemMetadata(images=UniqueList([DEFAULT_THUMB]), collections=folders),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=prov_playlist_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                )
+            },
+        )
+
+    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
+        """Get the tracks of the given playlist."""
+        if page > 0:
+            return []
+        tracks = [await self.get_track(f"{prov_playlist_id}_0_{idx}") for idx in range(10)]
+        for position, track in enumerate(tracks, 1):
+            track.position = position
+        return tracks
+
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Get full podcast details by id."""
         genre = random.Random(prov_podcast_id).choice(DEFAULT_GENRES)  # noqa: S311 - fake test data
@@ -364,12 +432,9 @@ class TestProvider(MusicProvider):
             yield await self.get_artist(str(artist_idx))
         if not self.config.get_value(CONF_KEY_AUTHORS_NARRATORS_AS_ARTISTS):
             return
-        num_audiobooks = self.config.get_value(CONF_KEY_NUM_AUDIOBOOKS)
-        if TYPE_CHECKING:
-            assert isinstance(num_audiobooks, int)
-        for audiobook_idx in range(num_audiobooks):
-            yield self._get_audiobook_artist(f"{AUTHOR_ID_PREFIX}_{audiobook_idx}")
-            yield self._get_audiobook_artist(f"{NARRATOR_ID_PREFIX}_{audiobook_idx}")
+        for audiobook_id in self._get_audiobook_ids():
+            yield self._get_audiobook_artist(f"{AUTHOR_ID_PREFIX}_{audiobook_id}")
+            yield self._get_audiobook_artist(f"{NARRATOR_ID_PREFIX}_{audiobook_id}")
 
     async def get_library_albums(self) -> AsyncGenerator[Album]:
         """Retrieve library albums from the provider."""
@@ -396,6 +461,13 @@ class TestProvider(MusicProvider):
                     track_item_id = f"{artist_idx}_{album_idx}_{track_idx}"
                     yield await self.get_track(track_item_id)
 
+    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
+        """Retrieve library playlists from the provider."""
+        num_playlists = self.config.get_value(CONF_KEY_NUM_PLAYLISTS)
+        assert isinstance(num_playlists, int)
+        for playlist_idx in range(num_playlists):
+            yield await self.get_playlist(str(playlist_idx))
+
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve library tracks from the provider."""
         num_podcasts = self.config.get_value(CONF_KEY_NUM_PODCASTS)
@@ -405,10 +477,8 @@ class TestProvider(MusicProvider):
 
     async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
         """Retrieve library audiobooks from the provider."""
-        num_audiobooks = self.config.get_value(CONF_KEY_NUM_AUDIOBOOKS)
-        assert isinstance(num_audiobooks, int)
-        for audiobook_idx in range(num_audiobooks):
-            yield await self.get_audiobook(str(audiobook_idx))
+        for audiobook_id in self._get_audiobook_ids():
+            yield await self.get_audiobook(audiobook_id)
 
     async def get_podcast_episodes(
         self,
@@ -476,6 +546,13 @@ class TestProvider(MusicProvider):
             allow_seek=True,
         )
 
+    def _get_audiobook_ids(self) -> list[str]:
+        """Get the ids of all audiobooks, those of the nested series last."""
+        num_audiobooks = self.config.get_value(CONF_KEY_NUM_AUDIOBOOKS)
+        assert isinstance(num_audiobooks, int)
+        # without audiobooks, there is no nested series either
+        return [*map(str, range(num_audiobooks)), *(NESTED_AUDIOBOOKS if num_audiobooks else ())]
+
     def _get_audiobook_artist(self, prov_artist_id: str) -> Artist:
         """Build the author or narrator artist for the given prefixed item id."""
         prefix, audiobook_idx = prov_artist_id.split("_", 1)
@@ -505,6 +582,20 @@ class TestProvider(MusicProvider):
         self, prov_audiobook_id: str
     ) -> UniqueList[MediaItemCollection] | None:
         """Get the collection(s) the given audiobook is part of, if any."""
+        if series := NESTED_AUDIOBOOKS.get(prov_audiobook_id):
+            *parents, title = series
+            *parent_sequences, sequence = series.values()
+            return UniqueList(
+                [
+                    MediaItemCollection(
+                        title=title,
+                        parents=parents,
+                        provider_instance=self.instance_id,
+                        sequence=sequence,
+                        parent_sequences=[*parent_sequences],
+                    )
+                ]
+            )
         audiobook_idx = int(prov_audiobook_id)
         num_collections = len(AUDIOBOOK_COLLECTIONS_TITLE)
         collection_title = AUDIOBOOK_COLLECTIONS_TITLE.get(audiobook_idx % (num_collections + 1))

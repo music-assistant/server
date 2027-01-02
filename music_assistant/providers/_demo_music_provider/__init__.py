@@ -348,6 +348,9 @@ class MyDemoMusicprovider(MusicProvider):
         # It allows retrieving the library/favorite playlists from your provider.
         # Warning: Async generator:
         # You should yield Playlist objects for each playlist in the library.
+        # To show folders, set metadata.collections to a list with a MediaItemCollection of type
+        # FOLDER (your instance_id, the titles of the folders above it as parents), or to an
+        # empty list for a playlist in no folder: None keeps the folder stored before.
         # NOTE: This is only called on each full sync of the library (at the specified interval).
         # You are free to implement caching in your provider, as long as you return all items
         # on each call. The Music Assistant will take care of adding/removing items from the
