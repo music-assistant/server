@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.enums import ArtistType, ProviderType
@@ -472,3 +472,51 @@ async def test_metadata_refresh_replaces_the_series(
 
     library_book = await mass.music.audiobooks.get_library_item(db_id)
     assert [x.title for x in library_book.metadata.collections or []] == expected
+
+
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        pytest.param([None, ["Austen"]], ["Emma"], id="preferred provider unreachable"),
+        pytest.param([None, []], ["Emma"], id="unreachable, the other has no series"),
+        pytest.param([["Austen"], ["Emma"]], ["Austen"], id="moved at the preferred provider"),
+        pytest.param([["Austen"]], ["Austen"], id="moved at the only provider"),
+    ],
+)
+async def test_refresh_item_keeps_the_other_providers(
+    mass: MusicAssistant, listed: list[list[str] | None], expected: list[str]
+) -> None:
+    """Refreshing a book from one provider keeps its links to the others, and their series."""
+    reported = dict(zip(ACCOUNTS, listed, strict=False))
+    stored = _book()
+    stored.metadata.collections = UniqueList([MediaItemCollection(title="Emma")])
+    db_id = await _sync(_provider(mass, INSTANCE_A, linked=False), stored)
+    loaded = {}
+    for instance, titles in reported.items():
+        book = _book(instance_id=instance)
+        for mapping in book.provider_mappings:
+            # a copy in the library goes before one that is not
+            mapping.in_library = instance == INSTANCE_A
+        await mass.music.audiobooks.add_provider_mappings(db_id, book.provider_mappings)
+        if titles is None:
+            continue
+        book.metadata.collections = UniqueList([MediaItemCollection(title=x) for x in titles])
+        provider = loaded[instance] = _provider(mass, instance, linked=False)
+        provider.available = True
+        provider.get_audiobook = AsyncMock(return_value=book)  # type: ignore[method-assign]
+    enrichment = MetadataEnrichmentMixin()
+    enrichment.logger = MagicMock()
+    enrichment.mass = mass
+
+    with (
+        patch.dict(mass._providers, loaded),
+        patch.object(_Provider, "is_streaming_provider", False),
+        patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        patch.object(mass.metadata, "update_metadata", enrichment._update_audiobook_metadata),
+        patch("music_assistant.controllers.music.controller.invalidate_listings", AsyncMock()),
+    ):
+        await mass.music.refresh_item(await mass.music.audiobooks.get_library_item(db_id))
+
+    library_book = await mass.music.audiobooks.get_library_item(db_id)
+    assert [x.title for x in library_book.metadata.collections or []] == expected
+    assert {x.provider_instance for x in library_book.provider_mappings} == set(reported)
