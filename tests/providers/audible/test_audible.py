@@ -12,13 +12,21 @@ import audible
 import httpx
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import ProviderUnavailableError, RateLimited, RetriesExhausted
+from music_assistant_models.enums import ArtistType, MediaType
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    RateLimited,
+    RetriesExhausted,
+)
 from music_assistant_models.media_items import (
+    Artist,
     Audiobook,
+    ItemMapping,
     MediaItemCollection,
     PodcastEpisode,
     ProviderMapping,
+    UniqueList,
 )
 
 from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
@@ -40,6 +48,7 @@ def mass_mock() -> AsyncMock:
     mass.cache.get = AsyncMock(return_value=None)
     mass.cache.get_all = AsyncMock(return_value={})
     mass.cache.set = AsyncMock()
+    mass.music.artists.get_library_item_by_prov_id.return_value = None
     return mass
 
 
@@ -593,14 +602,14 @@ async def test_sync_fills_in_missing_details_once(
 
 
 async def test_pagination_browse_helpers(helper: AudibleHelper) -> None:
-    """Test browse helpers (like get_authors) use pagination."""
+    """Test browse helpers (like get_genres) use pagination."""
     # Mock _call_api to return items across pages
     # Page 1 must be full (50 items) to trigger next page
     page1_items = [
         {
             "asin": f"1_{i}",
             "content_delivery_type": "SinglePartBook",
-            "authors": [{"asin": f"A1_{i}", "name": f"Author 1_{i}"}],
+            "thesaurus_subject_keywords": [f"genre_1_{i}"],
         }
         for i in range(50)
     ]
@@ -608,7 +617,7 @@ async def test_pagination_browse_helpers(helper: AudibleHelper) -> None:
         {
             "asin": "2_1",
             "content_delivery_type": "SinglePartBook",
-            "authors": [{"asin": "A2_1", "name": "Author 2_1"}],
+            "thesaurus_subject_keywords": ["genre_2_1"],
         },
     ]
 
@@ -620,12 +629,10 @@ async def test_pagination_browse_helpers(helper: AudibleHelper) -> None:
         return {"items": []}
 
     with patch.object(helper, "_call_api", side_effect=side_effect):
-        authors = await helper.get_authors()
+        genres = await helper.get_genres()
 
-        # 50 authors from page 1 + 1 from page 2 = 51
-        assert len(authors) == 51
-        assert authors["A1_0"] == "Author 1_0"
-        assert authors["A2_1"] == "Author 2_1"
+        # 50 genres from page 1 + 1 from page 2 = 51
+        assert len(genres) == 51
 
 
 async def test_acr_caching(helper: AudibleHelper, audible_client_mock: AsyncMock) -> None:
@@ -946,12 +953,7 @@ async def test_browse_decoding(provider: Audibleprovider) -> None:
     # We mocked the helper in the provider fixture.
 
     # Mock helper methods to return empty lists/dicts so we just check calls
-    provider.helper.get_audiobooks_by_author = AsyncMock(return_value=[])  # type: ignore[method-assign]
     provider.helper.get_audiobooks_by_genre = AsyncMock(return_value=[])  # type: ignore[method-assign]
-
-    # Test Author with special chars
-    await provider.browse("audible://authors/Author%20Name")
-    provider.helper.get_audiobooks_by_author.assert_called_with("Author Name")
 
     # Test Genre with slash (encoded)
     await provider.browse("audible://genres/Sci-Fi%2FFantasy")
@@ -1097,3 +1099,196 @@ async def test_legacy_show_episodes_use_the_listing_order(helper: AudibleHelper)
     parsed = [ep async for ep in helper.get_podcast_episodes("parent")]
 
     assert {ep.item_id: ep.position for ep in parsed} == {"ep5": 3, "ep4": 2, "ep3": 1}
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (
+            [{"asin": "B000000001", "name": "Jane Doe"}, {"name": "John Roe"}],
+            ["Jane Doe", "John Roe"],
+        ),
+        ([{"name": "Jane Doe"}, {"name": "John Roe - translator"}], ["Jane Doe"]),
+        ([{"name": "Jane Doe"}, {"name": "John Roe \u2014 Translator"}], ["Jane Doe"]),
+        ([{"name": "John Roe - Übersetzer"}], ["John Roe - Übersetzer"]),
+        ([{"name": "Anna-Lena Doe"}, {"name": None}], ["Anna-Lena Doe"]),
+        (None, []),
+    ],
+    ids=[
+        "with-and-without-id",
+        "translator",
+        "translator-long-dash",
+        "only-translator",
+        "hyphen",
+        "none",
+    ],
+)
+async def test_authors_are_artists_without_translators(
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    entries: list[dict[str, Any]] | None,
+    expected: list[str],
+) -> None:
+    """A book and the library list the same authors."""
+    item = {
+        "asin": "book_1",
+        "title": "Book",
+        "content_delivery_type": "SinglePartBook",
+        "authors": entries,
+        "narrators": [{"name": "Jane Doe"}],
+    }
+
+    async def library_page(_path: str, **kwargs: Any) -> dict[str, Any]:
+        return {"items": [item] if kwargs["page"] == 1 else []}
+
+    audible_client_mock.get = AsyncMock(side_effect=library_page)
+
+    book = helper._parse_audiobook(item)
+    artists = [artist async for artist in helper.get_library_artists()]
+
+    assert [x.name for x in book.authors if isinstance(x, Artist)] == expected
+    assert {(artist.item_id, artist.artist_type) for artist in artists} == {
+        *((f"author:{name}", ArtistType.AUTHOR) for name in expected),
+        ("narrator:Jane Doe", ArtistType.NARRATOR),
+    }
+    for artist in artists:
+        assert await helper.get_artist(artist.item_id) == artist
+
+
+@pytest.mark.parametrize("artist_id", ["B000000001", "author:", "singer:Jane Doe"])
+async def test_unknown_artist_id_is_not_found(helper: AudibleHelper, artist_id: str) -> None:
+    """Only an id with a known role and a name is an artist."""
+    with pytest.raises(MediaNotFoundError):
+        await helper.get_artist(artist_id)
+
+
+@pytest.mark.parametrize(
+    ("author", "picture", "biography"),
+    [
+        (
+            {"name": "J.R. Doe", "profile_image_url": "https://img/doe.jpg", "bio": "Writes."},
+            "https://img/doe.jpg",
+            "Writes.",
+        ),
+        ({"name": "J.R. Doe"}, None, None),
+    ],
+    ids=["known", "without-details"],
+)
+async def test_author_details_are_requested_once(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    music_mass: MusicAssistant,
+    author: dict[str, str],
+    picture: str | None,
+    biography: str | None,
+) -> None:
+    """An author gets picture and biography on refresh, not during the sync."""
+    await music_mass.cache._setup_database()
+    provider.mass = helper.mass = music_mass
+    provider.helper = helper
+    book = {
+        "title": "Book",
+        "content_delivery_type": "SinglePartBook",
+        "narrators": [{"name": "John Roe"}],
+    }
+    library = [
+        # only the second book carries the id of the author
+        {**book, "asin": "book_1", "authors": [{"name": "J.R. Doe"}]},
+        {**book, "asin": "book_2", "authors": [{"asin": "author_1", "name": "J.R. Doe"}]},
+        {**book, "asin": "book_3", "authors": [{"name": "J. R. Doe"}]},
+    ]
+    music_mass.metadata.locale = "de_DE"  # type: ignore[misc]
+    author_requests: list[tuple[str, str]] = []
+
+    async def get(path: str, **kwargs: Any) -> dict[str, Any]:
+        if path == "library":
+            return {"items": library if kwargs["page"] == 1 else []}
+        author_requests.append((path, kwargs["locale"]))
+        return {"contributor": author}
+
+    audible_client_mock.get = AsyncMock(side_effect=get)
+    await provider._sync_library_audiobooks()
+    await provider._sync_library_artists()
+    await provider._sync_library_audiobooks()
+    assert author_requests == []
+
+    for name in ("J.R. Doe", "J. R. Doe"):
+        artist = await provider.get_artist(f"author:{name}")
+        assert artist.metadata.description == biography
+        assert (artist.image.path if artist.image else None) == picture
+    await provider.get_artist("narrator:John Roe")
+    assert author_requests == [("catalog/contributors/author_1", "de-DE")]
+
+
+async def test_sync_turns_stored_names_into_artists(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    music_mass: MusicAssistant,
+) -> None:
+    """A book synced before gets linked artists, and a second account changes nothing."""
+    await music_mass.cache._setup_database()
+    provider.mass = helper.mass = music_mass
+    provider.helper = helper
+    controller = music_mass.music.audiobooks
+    item = {
+        "asin": "book_1",
+        "title": "Memoir",
+        "content_delivery_type": "SinglePartBook",
+        "authors": [
+            {"asin": "B000000001", "name": "Jane Doe"},
+            {"name": "John Roe - translator"},
+        ],
+        "narrators": [{"name": "Jane Doe"}],
+    }
+
+    async def library_page(_path: str, **kwargs: Any) -> dict[str, Any]:
+        return {"items": [item] if kwargs["page"] == 1 else []}
+
+    audible_client_mock.get = AsyncMock(side_effect=library_page)
+    stored = helper._parse_audiobook(item)
+    stored.authors = UniqueList(["Jane Doe", "John Roe - translator"])
+    stored.narrators = UniqueList(["Jane Doe"])
+    item_id = (await controller.add_item_to_library(stored)).item_id
+
+    async def browse(folder: str) -> list[tuple[str, str]]:
+        artists = await provider.browse(f"audible_test://{folder}")
+        assert all(isinstance(artist, Artist) for artist in artists)
+        return [(artist.provider, artist.name) for artist in artists]
+
+    # listed by Audible until the first sync
+    assert await browse("authors") == await browse("narrators") == [("audible_test", "Jane Doe")]
+
+    with patch.object(
+        controller, "update_item_in_library", wraps=controller.update_item_in_library
+    ) as update:
+        for instance_id in ("audible_test", "audible_other", "audible_test"):
+            provider.config.instance_id = helper.provider_instance = instance_id
+            await provider._sync_library_artists()
+            await provider._sync_library_audiobooks()
+
+            book = await controller.get_library_item(item_id)
+            linked = [
+                [
+                    (artist.provider, artist.name)
+                    for artist in artists
+                    if isinstance(artist, ItemMapping)
+                ]
+                for artists in (book.authors, book.narrators)
+            ]
+            assert linked == [[("library", "Jane Doe")], [("library", "Jane Doe")]]
+            assert await browse("authors") == await browse("narrators") == linked[0]
+        # one update per account, none when nothing changed
+        assert update.await_count == 2
+
+    artists = await music_mass.music.artists.library_items()
+    assert {artist.artist_type for artist in artists} == {ArtistType.AUTHOR, ArtistType.NARRATOR}
+    assert len(artists) == 2
+    for instance_id in ("audible_test", "audible_other"):
+        with patch.object(music_mass.music, "get_visible_provider", return_value=provider):
+            provider.config.instance_id = instance_id
+            books = await music_mass.music.artists.get_provider_author_audiobooks(
+                "author:Jane Doe", instance_id
+            )
+        assert [book.item_id for book in books] == [item_id]

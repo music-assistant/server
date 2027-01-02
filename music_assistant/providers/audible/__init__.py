@@ -11,13 +11,14 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import quote, unquote
 
 import audible
-from music_assistant_models.enums import MediaType, ProviderFeature
+from music_assistant_models.enums import ArtistType, MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapping
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.music.media.base import AudiobookSyncDetails
 from music_assistant.helpers.datetime import utc_timestamp
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
         ProviderConfig,
     )
     from music_assistant_models.media_items import (
+        Artist,
         MediaItemType,
         Podcast,
         PodcastEpisode,
@@ -53,6 +55,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.LIBRARY_AUDIOBOOKS,
     ProviderFeature.LIBRARY_PODCASTS,
+    ProviderFeature.LIBRARY_ARTISTS,  # authors/ narrators
 }
 
 
@@ -92,6 +95,20 @@ class Audibleprovider(MusicProvider):
         """Return True if the provider is a streaming provider."""
         return True
 
+    @property
+    def supported_artist_types(self) -> set[ArtistType]:
+        """Return the artist types of this provider."""
+        return {ArtistType.AUTHOR, ArtistType.NARRATOR}
+
+    async def get_library_artists(self) -> AsyncGenerator[Artist]:
+        """Get all authors and narrators from the library."""
+        async for artist in self.helper.get_library_artists():
+            yield artist
+
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """Get an author or narrator by id."""
+        return await self.helper.get_artist(prov_artist_id)
+
     async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
         """Get all audiobooks from the library."""
         async for audiobook in self.helper.get_library():
@@ -116,10 +133,7 @@ class Audibleprovider(MusicProvider):
 
         # Authors listing
         if parts[0] == "authors":
-            if len(parts) == 1:
-                return await self._browse_authors(path)
-            # Specific author's books
-            return await self._browse_author_books(unquote(parts[1]))
+            return await self._browse_artists(ArtistType.AUTHOR)
 
         # Series listing
         if parts[0] == "series":
@@ -130,9 +144,7 @@ class Audibleprovider(MusicProvider):
 
         # Narrators listing
         if parts[0] == "narrators":
-            if len(parts) == 1:
-                return await self._browse_narrators(path)
-            return await self._browse_narrator_books(unquote(parts[1]))
+            return await self._browse_artists(ArtistType.NARRATOR)
 
         # Genres listing
         if parts[0] == "genres":
@@ -384,22 +396,18 @@ class Audibleprovider(MusicProvider):
             ),
         ]
 
-    async def _browse_authors(self, base_path: str) -> list[BrowseFolder]:
-        """Return list of all authors."""
-        authors = await self.helper.get_authors()
-        return [
-            BrowseFolder(
-                item_id=asin,
-                provider=self.instance_id,
-                path=f"{base_path}/{quote(asin)}",
-                name=name,
-            )
-            for asin, name in sorted(authors.items(), key=lambda x: x[1])
-        ]
-
-    async def _browse_author_books(self, author_asin: str) -> list[Audiobook]:
-        """Return audiobooks by a specific author."""
-        return await self.helper.get_audiobooks_by_author(author_asin)
+    async def _browse_artists(self, artist_type: ArtistType) -> list[Artist]:
+        """Return list of all authors or narrators."""
+        if artists := await self.mass.music.artists.library_items(
+            provider=self.instance_id, artist_type=artist_type, limit=0, summary=False
+        ):
+            return artists
+        # library items not (yet) synced, fallback to direct retrieval
+        artists = await collect_cooperatively(self.get_library_artists())
+        return sorted(
+            (artist for artist in artists if artist.artist_type == artist_type),
+            key=lambda artist: artist.name,
+        )
 
     async def _browse_series(self, base_path: str) -> list[BrowseFolder]:
         """Return list of all series."""
@@ -417,23 +425,6 @@ class Audibleprovider(MusicProvider):
     async def _browse_series_books(self, series_asin: str) -> list[Audiobook]:
         """Return audiobooks in a specific series."""
         return await self.helper.get_audiobooks_by_series(series_asin)
-
-    async def _browse_narrators(self, base_path: str) -> list[BrowseFolder]:
-        """Return list of all narrators."""
-        narrators = await self.helper.get_narrators()
-        return [
-            BrowseFolder(
-                item_id=asin,
-                provider=self.instance_id,
-                path=f"{base_path}/{quote(asin)}",
-                name=name,
-            )
-            for asin, name in sorted(narrators.items(), key=lambda x: x[1])
-        ]
-
-    async def _browse_narrator_books(self, narrator_asin: str) -> list[Audiobook]:
-        """Return audiobooks by a specific narrator."""
-        return await self.helper.get_audiobooks_by_narrator(narrator_asin)
 
     async def _browse_genres(self, base_path: str) -> list[BrowseFolder]:
         """Return list of all genres."""
