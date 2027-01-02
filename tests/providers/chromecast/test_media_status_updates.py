@@ -45,6 +45,7 @@ def _fake_player(
     fake.cc = MagicMock(app_id=MASS_APP_ID)
     fake.update_state = MagicMock()
     fake._media_error_reported = False
+    fake.flow_meta_checksum = None
     fake._app_quit_task_id = "cast_quit_app_test"
     fake._app_track_change_task_id = "cast_app_track_change_test"
     fake.active_cast_group = None

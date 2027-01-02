@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from scipy.fft import next_fast_len
 
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.room_correction.analysis import (
+    _fdw_kernels,
     _noise_issue,
     _pilot_issue,
     analyze_spot,
@@ -42,6 +44,8 @@ TREBLE = (FREQ_HZ >= 4000) & (FREQ_HZ <= 8000)
 WOBBLE_PERIOD_S = 5.0
 RATE_PLATEAUS_PPM = (400.0, -300.0, 600.0, -500.0, 100.0, -600.0, 300.0)
 ECHO_N = 3900
+# how many times its recording as float64 an analysis may take at its peak
+PEAK_MEMORY_RECORDINGS = 8.5
 
 
 @pytest.fixture(scope="module")
@@ -899,3 +903,21 @@ def test_room_noise_in_the_bass_is_not_a_changed_speaker(schedule: Schedule) -> 
     result = analyze_spot(rec, FS, schedule)
 
     assert "speaker_changed" not in [i.code for i in result.issues]
+
+
+def test_analysis_peak_memory_stays_a_few_times_the_recording(schedule: Schedule) -> None:
+    """An analysis takes no more memory at its peak than a few times its recording."""
+    if tracemalloc.is_tracing():
+        pytest.skip("tracemalloc is in use by another measurement")
+    rec = _record(schedule).astype(np.float32)
+    # held for as long as the process lives, so no part of what one analysis takes
+    _fdw_kernels(FS)
+    tracemalloc.start()
+    try:
+        result = analyze_spot(rec, FS, schedule)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert not result.issues
+    assert peak < PEAK_MEMORY_RECORDINGS * rec.size * np.dtype(np.float64).itemsize

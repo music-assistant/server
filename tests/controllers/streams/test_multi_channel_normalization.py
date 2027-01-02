@@ -647,6 +647,9 @@ async def test_a_pulled_stream_folds_to_the_loudness_of_the_provider(
     _pulls_item_by_item(mass, monkeypatch, wide_player, 6)
 
     assert _front_gain(*await _pull(mass, item)) == pytest.approx(-6.0, abs=0.1)
+    assert item.streamdetails is not None
+    mix_loudness = await mass.streams.audio.get_source_loudness(item.streamdetails)
+    assert mix_loudness == pytest.approx(-8.0 + OFFSET_5_1)
 
 
 @pytest.mark.parametrize("loudness_album", [-2.0, None], ids=["album value", "own value"])

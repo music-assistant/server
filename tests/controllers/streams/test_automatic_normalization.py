@@ -177,6 +177,10 @@ class _Harness:
         assert item_gain is not None
         return item_gain.start_gain
 
+    async def source_loudness(self, queue_item: MagicMock) -> float | None:
+        """Return the loudness the audio of an item is taken to have."""
+        return await self.controller.get_source_loudness(queue_item.streamdetails)
+
     async def stream_filters(self, queue_item: MagicMock) -> list[str]:
         """Stream a queue item and return the filter chain applied to its buffer."""
         async for _ in self.controller.get_queue_item_stream(queue_item, PCM_FORMAT):
@@ -443,6 +447,13 @@ async def test_a_positive_estimated_gain_is_limited(harness: _Harness) -> None:
 
     assert await harness.stream_filters(queue_item) == [LIMITER]
     assert harness.estimated_gain(queue_item) == 7.0
+    assert await harness.source_loudness(queue_item) == -21.0
+    # a value of its own takes the place of the estimate
+    queue_item.streamdetails.loudness = -20.0
+    assert await harness.source_loudness(queue_item) == -20.0
+    # and says nothing of audio that its source brought to another level
+    harness.mass.streams.source_normalizes_audio.return_value = True
+    assert await harness.source_loudness(queue_item) is None
 
 
 @pytest.mark.asyncio
@@ -469,6 +480,7 @@ async def test_an_item_without_any_estimate_plays_at_the_fixed_gain(
 
     assert await harness.stream_filters(queue_item) == [LIMITER]
     assert harness.estimated_gain(queue_item) == expected_gain
+    assert await harness.source_loudness(queue_item) is None
 
 
 @pytest.mark.asyncio
@@ -1210,6 +1222,7 @@ async def test_an_album_never_plays_louder_than_mastered_on_an_estimate(
     queue_item.streamdetails.audio_format = replace(PCM_FORMAT, channels=channels)
 
     assert await harness.stream_filters(queue_item) == expected
+    assert await harness.source_loudness(queue_item) == loudness
 
 
 @pytest.mark.asyncio

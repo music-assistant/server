@@ -14,7 +14,7 @@ import plexapi.exceptions
 import plexapi.utils
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import Artist, ItemMapping, ProviderMapping
 
 from music_assistant.providers.plex import PlexProvider
@@ -979,6 +979,80 @@ class TestOnPlayed:
             call_info[0] == track.updateTimeline and call_info[2].get("state") == "playing"
             for call_info in call_log
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fully_played", "position", "expected_call", "expected_args"),
+        [
+            (True, 20, "markPlayed", ()),
+            (False, 0, "markUnplayed", ()),
+            (False, 12, "updateTimeline", (12000,)),
+        ],
+    )
+    async def test_an_episode_leaves_the_rest_of_the_podcast_alone(
+        self,
+        podcast_provider: Any,
+        fully_played: bool,
+        position: int,
+        expected_call: str,
+        expected_args: tuple[int, ...],
+    ) -> None:
+        """Only the episode itself is updated, not its podcast or another episode."""
+        podcast = MagicMock()
+        podcast.key = "/library/metadata/100"
+        podcast.tracks.return_value = episodes = [
+            MagicMock(key=f"/library/metadata/{number}", parentKey=podcast.key, duration=10000)
+            for number in (1, 2, 3)
+        ]
+        items = {item.key: item for item in (podcast, *episodes)}
+        self._setup_call_log(podcast_provider, podcast)
+        podcast_provider._plex_library.fetchItem = lambda key, _cls: items[key]
+
+        await podcast_provider.on_played(
+            MediaType.PODCAST_EPISODE,
+            "podcast_episode:/library/metadata/3",
+            fully_played=fully_played,
+            position=position,
+            media_item=MagicMock(),
+        )
+
+        updates = {
+            (key, name): call.args
+            for key, item in items.items()
+            for name in ("markPlayed", "markUnplayed", "updateTimeline")
+            for call in getattr(item, name).call_args_list
+        }
+        assert updates == {("/library/metadata/3", expected_call): expected_args}
+
+    @pytest.mark.asyncio
+    async def test_starting_a_podcast_marks_nothing(self, podcast_provider: Any) -> None:
+        """A podcast counts as played when it starts, which says nothing about its episodes."""
+        podcast = MagicMock()
+        call_log = self._setup_call_log(podcast_provider, podcast)
+
+        await podcast_provider.on_played(
+            MediaType.PODCAST,
+            "podcast:/library/metadata/100",
+            fully_played=True,
+            position=0,
+            media_item=MagicMock(),
+        )
+
+        assert call_log == []
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_server_is_raised(self, podcast_provider: Any) -> None:
+        """A report that can not reach the server fails, so further ones are not tried."""
+        podcast_provider._run_async = AsyncMock(side_effect=ProviderUnavailableError("gone"))
+
+        with pytest.raises(ProviderUnavailableError):
+            await podcast_provider.on_played(
+                MediaType.PODCAST_EPISODE,
+                "podcast_episode:/library/metadata/3",
+                fully_played=True,
+                position=10,
+                media_item=MagicMock(),
+            )
 
 
 class TestGetResumePosition:

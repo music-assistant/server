@@ -4712,6 +4712,19 @@ async def test_the_duration_of_what_plays_is_told_in_whole_seconds(
     assert type(sent) is int
 
 
+async def test_what_is_not_known_of_what_plays_is_told_as_empty(rig: _Rig) -> None:
+    """A SqueezePlay stops drawing its screen on a null album, artist or cover."""
+    rig.protocol.player_artwork_url = MagicMock(return_value=None)
+    rig.protocol.player.current_media = replace(
+        _media("One"), album=None, artist=None, image_url=None
+    )
+
+    await rig.start_stream()
+
+    sent = rig.client.play_url.await_args.kwargs["metadata"]
+    assert (sent["album"], sent["artist"], sent["image_url"]) == ("", "", "")
+
+
 async def test_a_track_change_reaches_the_player(rig: _Rig) -> None:
     """The stream plays on from track to track: the player is told what it plays now."""
     rig.protocol.player.current_media = _media("One")

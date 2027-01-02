@@ -27,6 +27,7 @@ from .messages import (
     VisualizerColors,
     VisualizerFrame,
     VisualizerMessage,
+    VisualizerTrack,
     VisualizerType,
 )
 from .tap import server_now_us
@@ -65,6 +66,9 @@ def wire_message(message: VisualizerMessage) -> bytes | str:
         return struct.pack(">Bq", FRAME_TAGS[message.type], message.timestamp_us) + message.data
     if isinstance(message, VisualizerColors):
         return dumps({"type": "color", "payload": message.palette}).decode()
+    if isinstance(message, VisualizerTrack):
+        # the curves are bytes, and travel as lists of numbers
+        return dumps({"type": "track", "payload": message}, default=list).decode()
     if message.playing:
         payload = {"sample_rate": message.sample_rate}
         return dumps({"type": "stream/clear", "payload": payload}).decode()

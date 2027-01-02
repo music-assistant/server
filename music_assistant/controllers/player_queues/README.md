@@ -406,6 +406,10 @@ within that play, the queue waits for the player to report the position the seek
 seconds at most, before it takes a report for that count back: until then a report can still be
 from before the seek.
 
+The position of a queue is good to about a second: it counts from the moment the player was asked to
+play, and only follows a report that is more than a second off. What has to match the sound asks for
+where the player itself says it is in the item that plays (`reported_position`).
+
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is
 refilled from its dynamic source when it has one, and marked as ended otherwise. A pause or a
@@ -706,7 +710,8 @@ Two refill paths share the same "running low" trigger:
   (genre-biased, least-played), a chosen playlist, similar artists, or an automatic mode that tries
   similar first and falls back to the library mix. The similar artists mode plays an artist similar
   to the last track's artist that has no track in the queue yet, the same way as playing that
-  artist. The mode is set per queue or follows the global one, and the playlist comes from the
+  artist, with its tracks mixed unless it plays its albums. The mode is set per queue or follows
+  the global one, and the playlist comes from the
   same level as the mode. `autoplay.py` resolves the mode and fetches the library, playlist and
   similar-artist candidates; `queue_loader.py` dispatches on it and fetches the similar tracks. A
   batch of the similar, library, playlist or automatic mode is recency-gated like the pool; the
@@ -874,7 +879,20 @@ and items played on their own):
 - A track the managed pool mixes in records the source it was picked from, pinned by the rules
   above (an album to the copy it lists); a track added as a source has no origin.
 - An audiobook or podcast episode played on its own is pinned to the copy it was started from, so
-  its progress and resume stay on that account. A single track played on its own has no origin.
+  its progress and resume stay on that account. A single track played on its own has no origin,
+  unless the play request asks for its copy.
+
+**A copy the play request asks for.** With `pin_source` on `play_media`, a track, a radio station
+or an album plays from the copy the request names. Without it, a provider uri only says which
+item to play. The copy is read from the request itself (`QueueLoader._played_copy`), as the library
+item the request resolves to names none; a request for a library item therefore asks for no copy.
+The queue item is pinned to it, on the account that serves the playback user, and marked
+`source_pinned` in its `extra_attributes`. That mark makes the pin hold in every source mode and
+against the upgrade threshold, where the pin of a container is a preference. The other copies stay
+behind it, for when its source is unavailable or has no free stream slot. Playlists, artists,
+genres, podcasts and folders ignore the argument. The managed pool does not carry it either: media
+that is only added as a source of a dynamic queue, or that the pool picks up when its queue turns
+dynamic, is mixed in from the automatic choice. A play-next item is inserted literally and keeps it.
 
 A track played from an album, or from the album's own folder, plays as part of that album: it
 uses the album loudness, and it is not crossfaded into the next track played from the same album
@@ -904,7 +922,27 @@ source is chosen and nothing is pinned, and a track outside the library plays th
 of the album's sources lists. The source is chosen at enqueue time, so a changed source mode
 applies to the albums queued after it; only `best_quality_per_track` also reaches the albums
 already queued, as it ignores their pins at playback. The upgrade threshold is applied at
-playback, so it reaches them as well.
+playback, so it reaches them as well. Neither reaches an album whose version was asked for.
+
+**Album version.** A play request that asks for a copy of an album plays that version of it: the
+album mapping with that item id, on the named instance or on another account of the same streaming
+service. One instance can hold several versions of an album, such as a stereo and a 5.1 folder whose
+files are linked to the same library tracks, so the instance alone does not name one. The playback
+listing then holds the album's library tracks and that version's tracklist, with that version as
+its only source (`playback_listing(version=...)`), which makes it the album source in every mode, and
+its entries the only copies to pin. A library track that is not linked to the version's entry, as it
+is linked to another version on the same service, plays from that entry: the queue item is the
+library track with the entry's copy next to its own, which stay behind it for when the version can
+not be played. The item keeps that copy when the library track is loaded again to play it
+(`with_requested_copy`). Nothing of that is stored, the library keeps the two versions apart. The
+entry is that track when its provider id or ISRC says so, else when it has the track's title, at the
+track's position or as the only one of that title. A position alone does not say so, as another
+edition can order its tracks differently. The version plays in its own order: a library track it has
+is listed at the version's disc and track number. Every track the version has is marked
+`source_pinned`; a library track it lacks plays as the album lists it, unpinned and unmarked, and a
+track outside the library that only another source lists is left out. A version with nothing to play
+(its mapping or provider is gone, or the playback user may not use it) is ignored, and the album
+chooses its source as above.
 
 An album with nothing to play whose own sources give it, or every track it lists, as unplayable
 (a catalogue album on a free account, a region-blocked album) is linked to the same album on
@@ -1071,7 +1109,7 @@ the global value.
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade where it uses the analysis of the tracks, else standard | the Streams Controller |
-| `smart_crossfade_style` | global and per queue, only where smart crossfade uses the analysis of the tracks | `automatic` | the Streams Controller |
+| `smart_crossfade_style` | global and per queue | `automatic` | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
@@ -1081,12 +1119,14 @@ its library tracks with the top tracks as fallback (`prefer_library`), or the tr
 albums; an album plays all of its tracks or only its library tracks. Like the artist setting,
 the album setting applies only to an album the user added to the library: any other album, such as
 one stored when it was opened from an artist's discography, plays all of its tracks. An album in
-the library none of whose tracks are in it fails with its own message. An artist plays its tracks
-shuffled, or its library albums in random or release order. An album played on its own goes
+the library none of whose tracks are in it fails with its own message. An artist plays its tracks,
+or its library albums in random or release order. Top tracks are queued in the order the music
+service ranks them, and only the queue's shuffle mixes them, as for a playlist. Tracks from the
+library have no rank, so they are queued in random order. An album played on its own goes
 through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
 Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing
 (`albums.tracks`, following the album selection), and each plays the best copy of that track.
-The album orders leave out singles. They fall back to shuffled tracks for the top tracks selection
+The album orders leave out singles. They fall back to playing tracks for the top tracks selection
 or an artist without library albums. An artist that is not in the library plays its top tracks.
 Playing an artist never lists or expands the albums a provider has of it, as that costs a request
 per release.

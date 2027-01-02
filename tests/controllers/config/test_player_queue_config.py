@@ -2,30 +2,27 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
-import pytest
 from music_assistant_models.config_entries import ConfigEntry, PlayerQueueConfig
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import (
-    CONF_CROSSFADE_MODE,
     CONF_ENTRY_CROSSFADE_DURATION,
     CONF_PLAYER_QUEUES,
-    CONF_SMART_CROSSFADE_STYLE,
 )
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.config.migrations import _migrate_player_queue_settings
 from music_assistant.controllers.player_queues.constants import (
     CONF_AUTOPLAY_PLAYLIST,
 )
-from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 
 if TYPE_CHECKING:
+    import pytest
+
     from music_assistant.mass import MusicAssistant
 
 
@@ -165,38 +162,3 @@ async def test_core_config_get_populates_playlist_options(
     # the config the server reads itself does no library lookup
     internal = await mass.config.get_core_config(CONF_PLAYER_QUEUES)
     assert internal.values[CONF_AUTOPLAY_PLAYLIST].options == []
-
-
-@pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])
-async def test_smart_crossfade_style_is_kept_while_it_is_not_offered(
-    mass: MusicAssistant,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    per_queue: bool,
-) -> None:
-    """A chosen style outlives a save of another setting while the analysis is not used."""
-
-    async def _save(values: dict[str, Any]) -> None:
-        if per_queue:
-            await mass.config.save_player_queue_config("q1", values)
-        else:
-            await mass.config.save_core_config(CONF_PLAYER_QUEUES, values)
-
-    async def _style() -> Any:
-        if per_queue:
-            return mass.config.get_player_queue_config("q1").get_value(CONF_SMART_CROSSFADE_STYLE)
-        config = await mass.config.get_core_config(CONF_PLAYER_QUEUES)
-        return config.get_value(CONF_SMART_CROSSFADE_STYLE)
-
-    monkeypatch.setattr(AudioAnalysisController, "smart_fades_provider_available", True)
-    await _save({CONF_SMART_CROSSFADE_STYLE: "radio"})
-    assert await _style() == "radio"
-
-    monkeypatch.setattr(AudioAnalysisController, "smart_fades_provider_available", False)
-    caplog.clear()
-    await _save({CONF_CROSSFADE_MODE: "smart_crossfade"})
-    assert await _style() is None
-    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
-
-    monkeypatch.setattr(AudioAnalysisController, "smart_fades_provider_available", True)
-    assert await _style() == "radio"

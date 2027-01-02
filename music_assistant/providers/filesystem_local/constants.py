@@ -272,6 +272,8 @@ CACHE_CATEGORY_TRACK_IDENTIFICATIONS: Final[int] = 15
 CACHE_CATEGORY_FILES_TO_NAME: Final[int] = 16
 # the chapter files of an audiobook folder that belong to no book, per folder and signature
 CACHE_CATEGORY_LOOSE_CHAPTERS: Final[int] = 17
+# the length of a file of a library track that has more sources, per file and checksum
+CACHE_CATEGORY_FILE_DURATIONS: Final[int] = 18
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO

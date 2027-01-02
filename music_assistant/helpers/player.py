@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, cast
 
-from music_assistant_models.enums import EventType, PlayerType
+from music_assistant_models.enums import EventType, MediaType, PlayerType
 
-from music_assistant.constants import ATTR_SHOWN_AS
+from music_assistant.constants import ATTR_SHOWN_AS, MASS_LOGO_ONLINE
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 
 if TYPE_CHECKING:
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 _DEFAULT_ICONS_BY_PROVIDER = {
     "airplay": "airplay",
@@ -117,6 +119,44 @@ def served_duration(media: PlayerMedia, stream_url: str) -> int | None:
         duration = media.stream_duration or duration
     # a media item without a length (an endless sound effect) carries 0
     return round(duration) if duration else None
+
+
+def plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
+    """
+    Return whether a queue plays as one continuous (flow) stream rather than one per item.
+
+    The playback method setting of the protocol decides; a radio station or a live source
+    never plays in flow mode.
+
+    :param protocol_player: The protocol that plays the queue, None when none is known.
+    :param media_type: The media type of what starts to play.
+    """
+    return (
+        protocol_player is not None
+        and protocol_player.flow_mode
+        # flow_mode for live/infinite streams is pointless
+        and media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+    )
+
+
+def without_track_info(media: PlayerMedia) -> PlayerMedia:
+    """
+    Return the media as Music Assistant itself, with no track, artist, cover or length.
+
+    For a player that plays the whole queue as one stream: what it is told at the start of that
+    stream stays on its display for every track after it.
+
+    :param media: The media of the queue item the stream starts at.
+    """
+    return replace(
+        media,
+        title="Music Assistant",
+        artist=None,
+        album=None,
+        image_url=MASS_LOGO_ONLINE,
+        duration=None,
+        stream_duration=None,
+    )
 
 
 def get_available_player(mass: MusicAssistant, player_id: str) -> Player | None:

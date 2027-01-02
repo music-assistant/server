@@ -8,8 +8,10 @@ that arbitrary strings from API input are never resolved to types.
 
 from __future__ import annotations
 
+import gc
 import inspect
-from typing import TYPE_CHECKING, get_type_hints
+import weakref
+from typing import TYPE_CHECKING, Any, TypeVar, get_type_hints
 
 import pytest
 
@@ -18,6 +20,9 @@ from music_assistant.helpers.api import APICommandHandler, parse_arguments, pars
 
 if TYPE_CHECKING:
     from music_assistant_models.background_task import BackgroundTask
+
+# parse recognises the TypeVar of the media controllers by this name
+ItemCls = TypeVar("ItemCls")
 
 
 async def _api_method_returning_background_task() -> BackgroundTask:
@@ -91,3 +96,83 @@ def test_get_type_hints_for_api_command_has_retry_guard(
         api_helpers._get_type_hints_for_api_command(_api_method_returning_background_task)
 
     assert attempts == api_helpers._MAX_TYPE_HINT_RESOLVE_ATTEMPTS
+
+
+def test_type_hints_of_a_method_are_resolved_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two instances of a class share the resolved type hints of its methods."""
+    resolved = _count_resolved_type_hints(monkeypatch)
+    controller_class = _create_controller_class()
+
+    first = api_helpers._get_type_hints_for_api_command(controller_class(int).get_items)
+    second = api_helpers._get_type_hints_for_api_command(controller_class(str).get_items)
+
+    assert len(resolved) == 1
+    assert first == second == {"item_id": str, "return": list[ItemCls]}  # type: ignore[valid-type]
+
+
+def test_instances_of_a_method_get_their_own_item_type() -> None:
+    """Each instance gets its own item type in the type hints of a method they share."""
+    controller_class = _create_controller_class()
+    # three, so that one follows an instance that got the kept hints
+    item_classes = (int, str, float)
+
+    handlers = [
+        APICommandHandler.parse("test/get_items", controller_class(item_cls).get_items)
+        for item_cls in item_classes
+    ]
+
+    assert [handler.type_hints["return"] for handler in handlers] == [
+        list[item_cls]  # type: ignore[valid-type]
+        for item_cls in item_classes
+    ]
+
+
+def test_parsed_method_does_not_keep_its_instance_alive() -> None:
+    """An instance is freed once its command handler is gone."""
+    # the class outlives the instance, like that of a controller or provider
+    controller_class = _create_controller_class()
+    controller = controller_class(int)
+    handler = APICommandHandler.parse("test/get_items", controller.get_items)
+    controller_ref = weakref.ref(controller)
+
+    del handler, controller
+    gc.collect()
+
+    assert controller_ref() is None, "the instance is still in memory"
+
+
+def test_type_hints_of_a_plain_function_are_resolved_on_every_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the type hints of methods are kept."""
+    resolved = _count_resolved_type_hints(monkeypatch)
+
+    for _ in range(2):
+        api_helpers._get_type_hints_for_api_command(_example_with_type_param)
+
+    assert len(resolved) == 2
+
+
+def _create_controller_class() -> type[Any]:
+    """Return a new stand-in for the base class of the media controllers."""
+
+    class _Controller:
+        def __init__(self, item_cls: type) -> None:
+            self.item_cls = item_cls
+
+        async def get_items(self, item_id: str) -> list[ItemCls]:
+            raise NotImplementedError  # pragma: no cover
+
+    return _Controller
+
+
+def _count_resolved_type_hints(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Return a list that gets every object whose type hints the API helpers resolve."""
+    resolved: list[object] = []
+
+    def recording_get_type_hints(obj: Any, **kwargs: Any) -> dict[str, Any]:
+        resolved.append(obj)
+        return get_type_hints(obj, **kwargs)
+
+    monkeypatch.setattr(api_helpers, "get_type_hints", recording_get_type_hints)
+    return resolved

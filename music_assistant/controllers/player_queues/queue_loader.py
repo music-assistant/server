@@ -86,6 +86,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_from_album,
     replace_media_item,
     rewind_seconds,
+    with_requested_copy,
 )
 from music_assistant.controllers.player_queues.managed_pool import gate_tracks
 from music_assistant.controllers.players.constants import SwitchedOffAction
@@ -469,7 +470,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     queue_item.media_item.item_id,
                     queue_item.media_item.provider,
                 ):
-                    queue_item.media_item = cast("Track", library_item)
+                    queue_item.media_item = with_requested_copy(
+                        queue_item, cast("Track", library_item)
+                    )
                 elif (
                     listed_as_unplayable(queue_item.media_item.provider_mappings)
                     and (
@@ -965,7 +968,11 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         await self._append_autoplay_items(queue_id, queue_items)
 
     async def _fill_autoplay_similar_artist(self, queue_id: str) -> None:
-        """Append a similar artist's tracks, picked the same way as playing that artist."""
+        """
+        Append a similar artist's tracks, picked the same way as playing that artist.
+
+        Its albums keep their order, any other tracks are added as a mix.
+        """
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
         queue_items: list[QueueItem] = []
@@ -980,10 +987,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             return
         for artist in similar_artists:
             try:
+                artist_tracks = await self._media_resolver.resolve_artist_tracks(artist)
                 tracks = await without_disliked_tracks(
-                    self.mass,
-                    queue_data.userid,
-                    await self._media_resolver.get_artist_tracks(artist),
+                    self.mass, queue_data.userid, artist_tracks.tracks
                 )
             except MusicAssistantError as err:
                 self.logger.warning(
@@ -993,6 +999,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     err,
                 )
                 continue
+            if not artist_tracks.plays_albums:
+                # the queue does not shuffle an Autoplay batch, so ranked tracks are mixed here
+                random.shuffle(tracks)
             queue_items = [
                 build_queue_item(
                     queue_id,
@@ -1042,6 +1051,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         sort_direction: SortDirection | None = None,
         shuffle: bool | None = None,
         start_position: float | None = None,
+        pin_source: bool = False,
     ) -> None:
         """
         Play media under the player's playback lock, without checking the caller's permissions.
@@ -1058,6 +1068,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             the queue's own shuffle setting, as play_media describes.
         :param start_position: Position in seconds to start an audiobook or episode at, instead
             of its resume position.
+        :param pin_source: Play a track or album from the copy the request names, see play_media.
         """
         # media that is only enqueued starts nothing, so a step (next, previous) that has not
         # played yet still plays its item
@@ -1138,11 +1149,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         self.logger.debug("Converted to: %s", type(requested))
                     media_item = await self._resolve_play_media_entry(requested, playback_user)
 
-                    # an audiobook keeps the account it was started from, which the library item
-                    # that can take its place no longer names
+                    # an audiobook keeps the account it was started from, and any other item the
+                    # copy the request asks for, which the library item that can take its place
+                    # no longer names
                     played_copy = (
                         await self._played_copy(requested)
-                        if media_item.media_type == MediaType.AUDIOBOOK
+                        if pin_source or media_item.media_type == MediaType.AUDIOBOOK
                         else None
                     )
 
@@ -1420,6 +1432,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 cast("PlayableMediaItemType", resolved.item),
                 userid=playback_userid,
                 origin=resolved.origin,
+                source_pinned=resolved.source_pinned,
             )
             for resolved in media_items
             if resolved.look_up_when_played or can_be_enqueued(resolved.item)

@@ -42,6 +42,7 @@ from music_assistant.constants import (
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RADIOS,
     DB_TABLE_SETTINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
     MEDIA_ITEM_DB_TABLES,
@@ -378,6 +379,17 @@ class MusicDatabaseSetupMixin:
                 [favorite] BOOLEAN,
                 [timestamp] INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, media_type, item_id));"""
+        )
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_STATISTICS_HIDDEN_TRACKS}(
+                [user_id] TEXT NOT NULL,
+                [media_type] TEXT NOT NULL,
+                [provider] TEXT NOT NULL,
+                [item_id] TEXT NOT NULL,
+                [name] TEXT NOT NULL,
+                [image] json,
+                [hidden_at] INTEGER NOT NULL,
+                UNIQUE(user_id, media_type, provider, item_id));"""
         )
         await self.database.execute(
             f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_BOOKMARKS}(

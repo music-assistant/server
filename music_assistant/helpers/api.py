@@ -12,7 +12,7 @@ from dataclasses import MISSING, dataclass
 from datetime import datetime
 from enum import Enum
 from functools import cache
-from types import NoneType, UnionType
+from types import FunctionType, MethodType, NoneType, UnionType
 from typing import TYPE_CHECKING, Any, Final, TypeVar, Union, get_args, get_origin, get_type_hints
 
 from mashumaro.exceptions import MissingField
@@ -36,6 +36,8 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 _TYPE_ALIAS_CACHE: dict[str, Any] = {}
 _MODEL_TYPE_CACHE: dict[str, Any] = {}
 _MAX_TYPE_HINT_RESOLVE_ATTEMPTS = 32
+# Attribute of a method's function that holds its resolved type hints
+_RESOLVED_TYPE_HINTS_ATTRIBUTE: Final = "_api_command_type_hints"
 
 # the arguments, by name, that hold the id of a player (or of several) in the commands
 # that have them; a client names a queue by the id of its player
@@ -580,11 +582,19 @@ def _get_type_hints_for_api_command(func: Callable[..., Any]) -> dict[str, Any]:
     Without this fallback, get_type_hints() raises NameError when evaluating
     forward refs like "BackgroundTask" at runtime during API registration.
     """
+    # All instances share the function of a method, so its hints are resolved once and kept there.
+    # Each caller gets a copy, because it fills in types that differ per instance.
+    function_attributes: dict[str, Any] | None = None
+    if isinstance(func, MethodType) and isinstance(func.__func__, FunctionType):
+        function_attributes = vars(func.__func__)
+        resolved_hints = function_attributes.get(_RESOLVED_TYPE_HINTS_ATTRIBUTE)
+        if resolved_hints is not None:
+            return dict(resolved_hints)
     globalns = dict(getattr(func, "__globals__", {}))
     localns: dict[str, Any] = {}
     for _attempt in range(_MAX_TYPE_HINT_RESOLVE_ATTEMPTS):
         try:
-            return get_type_hints(func, globalns=globalns, localns=localns)
+            type_hints = get_type_hints(func, globalns=globalns, localns=localns)
         except NameError as err:
             missing_name = _extract_name_error_symbol(err)
             if not missing_name:
@@ -594,6 +604,9 @@ def _get_type_hints_for_api_command(func: Callable[..., Any]) -> dict[str, Any]:
                 raise
             globalns[missing_name] = resolved
             continue
+        if function_attributes is not None:
+            function_attributes[_RESOLVED_TYPE_HINTS_ATTRIBUTE] = type_hints
+        return dict(type_hints)
     msg = f"Exceeded type hint resolution attempts for API command {func.__qualname__}"
     raise RuntimeError(msg)
 

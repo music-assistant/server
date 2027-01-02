@@ -198,7 +198,7 @@ from music_assistant.helpers.ffmpeg import (
     get_layout_stream_channels,
 )
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
-from music_assistant.helpers.player import get_shown_as
+from music_assistant.helpers.player import get_shown_as, plays_as_flow
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -486,8 +486,8 @@ class StreamsController(CoreController):
         Return whether smart crossfade uses the analysis of the tracks on this server.
 
         Requires a large-enough audio buffer (at least balanced) and a loaded
-        smart fades audio analysis provider. Otherwise smart crossfade only follows
-        how a track ends.
+        smart fades audio analysis provider. Otherwise smart crossfade only listens
+        to how a track ends and the next one starts.
         """
         buffer_size = BufferSize(
             self.mass.config.get_raw_core_config_value(
@@ -525,17 +525,25 @@ class StreamsController(CoreController):
         """
         Return whether the smart crossfades of a queue are planned from the analysis of the tracks.
 
-        Otherwise they only follow how a track ends: always without the analysis, and with it on
-        a queue that is set to radio style. Says nothing of the crossfade mode of the queue.
+        They are not without the analysis, nor on a queue that is set to radio style. Says
+        nothing of the crossfade mode of the queue.
 
         :param queue_id: The queue to return it for.
         """
+        return self.smart_fades_use_analysis and not self.plays_radio_style(queue_id)
+
+    def plays_radio_style(self, queue_id: str | None) -> bool:
+        """
+        Return whether the smart crossfades of a queue are in radio style.
+
+        :param queue_id: The queue to return it for, None for audio that plays without one.
+        """
         return (
-            self.smart_fades_use_analysis
+            queue_id is not None
             and self.mass.config.get_effective_player_queue_config_value(
                 queue_id, CONF_SMART_CROSSFADE_STYLE, SmartCrossfadeStyle.AUTOMATIC
             )
-            != SmartCrossfadeStyle.RADIO
+            == SmartCrossfadeStyle.RADIO
         )
 
     def source_normalizes_audio(self, streamdetails: StreamDetails) -> bool:
@@ -4665,24 +4673,6 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending:
         return crossfade_mode
     return None
-
-
-def plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
-    """
-    Return whether a queue plays as one continuous (flow) stream rather than one per item.
-
-    The playback method setting of the protocol decides; a radio station or a live source
-    never plays in flow mode.
-
-    :param protocol_player: The protocol that plays the queue, None when none is known.
-    :param media_type: The media type of what starts to play.
-    """
-    return (
-        protocol_player is not None
-        and protocol_player.flow_mode
-        # flow_mode for live/infinite streams is pointless
-        and media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
-    )
 
 
 def _resolve_queue_request(

@@ -22,7 +22,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
-from music_assistant.constants import ATTR_MIXED_IN, EXTERNAL_ID_PROVIDER
+from music_assistant.constants import ATTR_MIXED_IN, ATTR_SOURCE_PINNED, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
     REWIND_FULL_PAUSE,
@@ -311,6 +311,7 @@ def build_queue_item(
     *,
     userid: str | None,
     origin: QueueItemOrigin | None = None,
+    source_pinned: bool = False,
 ) -> QueueItem:
     """
     Build a QueueItem for enqueueing, keeping its media item slim.
@@ -323,10 +324,15 @@ def build_queue_item(
     :param queue_id: The id of the queue the item is created for.
     :param media_item: The source media item to enqueue.
     :param userid: The user a play of the item counts for; None for anonymous playback.
-    :param origin: Where the item was played from, when it was played from a container.
+    :param origin: Where the item was played from, when it was played from a container, and the
+        copy it is pinned to, if any.
+    :param source_pinned: Whether the play request asked for the copy the origin pins, which
+        then plays whatever the source selection settings say.
     """
     queue_item = QueueItem.from_media_item(queue_id, media_item)
     queue_item.origin = origin
+    if source_pinned:
+        queue_item.extra_attributes[ATTR_SOURCE_PINNED] = True
     queue_item.userid = userid
     if isinstance(queue_item.media_item, Track):
         # the list-row artwork is already captured on QueueItem.image, so dropping the
@@ -376,6 +382,34 @@ def replace_media_item(queue_item: QueueItem, media_item: PlayableMediaItemType)
     queue_item.name = derived.name
     queue_item.duration = derived.duration
     queue_item.image = derived.image
+
+
+def with_requested_copy(queue_item: QueueItem, library_track: Track) -> Track:
+    """
+    Return a library track with the copy the queue item's play request asked for.
+
+    The track is returned as the library holds it, unless the request asked for a copy the
+    library does not link to it: the entry a version of an album has of the track. That copy
+    is only kept on the queue item.
+
+    :param queue_item: The queue item that plays the track.
+    :param library_track: The track as the library holds it.
+    """
+    origin = queue_item.origin
+    if (
+        origin is None
+        or queue_item.media_item is None
+        or not queue_item.extra_attributes.get(ATTR_SOURCE_PINNED)
+    ):
+        return library_track
+    requested = {
+        mapping
+        for mapping in queue_item.media_item.provider_mappings
+        if mapping.item_id == origin.item_id
+    } - library_track.provider_mappings
+    if not requested:
+        return library_track
+    return replace(library_track, provider_mappings=library_track.provider_mappings | requested)
 
 
 def external_track_placeholder(item_id: str) -> Track:
