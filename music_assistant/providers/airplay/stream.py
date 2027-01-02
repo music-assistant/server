@@ -91,11 +91,20 @@ CLI_ERROR_PAIRING_REFUSED: Final[str] = "pairing_refused"
 # of the pairing handshake itself, which no password can satisfy, so it must not
 # be read as a verdict on one.
 CLI_STATUS_REFUSED: Final[int] = 403
+CLI_ERROR_CONNECT_FAILED: Final[str] = "connect_failed"
 CLI_ERROR_START_FAILED: Final[str] = "start_failed"
 CLI_ERROR_FLUSH_FAILED: Final[str] = "flush_failed"
 CLI_ERROR_ANNOUNCE_FAILED: Final[str] = "announce_failed"
 CLI_ERROR_REPLACE_FAILED: Final[str] = "replace_failed"
 CLI_NATIVE_CONTROL_FAILURE: Final[str] = "[ERROR] AirPlay 2 control channel failed"
+
+# The binary reports the same connect_failed for a receiver that resets the connection as
+# for one that is off; only its log line with the socket error tells them apart.
+_CLI_CONNECTION_RESET_MARKERS: Final[tuple[str, ...]] = (
+    "Connection reset by peer",
+    "Connection refused",
+    "Broken pipe",
+)
 
 _CLI_ERROR_CODE_RE = re.compile(r"\bcode=(\S+)")
 _CLI_ERROR_HTTP_RE = re.compile(r"\bhttp=(\d+)")
@@ -190,6 +199,8 @@ class AirPlayStream:
         # Structured fatal failure the binary reported before exiting; stays
         # None when it exited without reporting one.
         self._connect_error: CliError | None = None
+        # Whether the binary logged a reset or refused connection while connecting.
+        self._connection_reset_logged: bool = False
         # Set when the binary answers an in-place FLUSH, either acknowledging it
         # ([STATUS] flushed) or reporting that it rejected the command, which
         # fills _flush_error. Each answer clears the other.
@@ -367,6 +378,22 @@ class AirPlayStream:
     def receiver_closed(self) -> bool:
         """Whether the receiver ended the session itself, e.g. when another sender took over."""
         return self._receiver_closed
+
+    @property
+    def connection_reset(self) -> bool:
+        """
+        Whether the connection failed because the receiver reset or refused it.
+
+        False for a receiver that did not answer, and for one that answered with a refusal
+        (a password, a pairing).
+        """
+        error = self._connect_error
+        return (
+            self._connection_reset_logged
+            and error is not None
+            and error.code == CLI_ERROR_CONNECT_FAILED
+            and error.http_status == 0
+        )
 
     @property
     def audio_bytes_written(self) -> int:
@@ -1820,6 +1847,10 @@ class AirPlayStream:
             if self._handle_status_line(line):
                 self.ended_cleanly = True
                 break
+            if not self.connected and any(
+                marker in line for marker in _CLI_CONNECTION_RESET_MARKERS
+            ):
+                self._connection_reset_logged = True
             # Routine binary output is verbose-only so it never floods a user's log, but
             # its own diagnostics (a failed socket bind, a missing receiver clock) are the
             # first thing needed when triaging silent playback, so those stay visible.
