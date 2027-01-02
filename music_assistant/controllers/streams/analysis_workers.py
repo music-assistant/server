@@ -309,20 +309,21 @@ class AnalysisWorkerPool:
     """The paired analysis workers and their open links, handed out one per session."""
 
     def __init__(
-        self, mass: MusicAssistant, on_worker_connected: Callable[[], None] | None = None
+        self, mass: MusicAssistant, on_provider_gained: Callable[[], None] | None = None
     ) -> None:
         """
         Initialize the pool.
 
         :param mass: The MusicAssistant instance.
-        :param on_worker_connected: Called when a worker that was not connected opens a link.
+        :param on_provider_gained: Called when the connected workers start to run a provider
+            that none of them ran.
         """
         self.mass = mass
         # the workers that ask to be paired: an approval calls add_worker()
         self.pair_requests = PairRequests(mass, self)
         self._workers: dict[str, PairedWorker] = {}
         self._connections: list[WorkerConnection] = []
-        self._on_worker_connected = on_worker_connected
+        self._on_provider_gained = on_provider_gained
         # per id of a connected worker: the analysis_version per provider domain it runs
         self._connected: dict[str, dict[str, int]] = {}
         # set when a link became free or a worker is gone, for who waits in reserve()
@@ -499,11 +500,14 @@ class AnalysisWorkerPool:
         """Take in the link a worker opened: it is connected, and runs what this link says."""
         worker_id = connection.worker.id
         self.mass.cancel_timer(_gone_timer_id(worker_id))
-        was_connected = worker_id in self._connected
+        # a worker says hello again with every provider it has loaded since
+        runs_more = not all(
+            self.runs(domain, version) for domain, version in connection.providers.items()
+        )
         self._connected[worker_id] = connection.providers
         self._wake_waiters()
-        if not was_connected and self._on_worker_connected is not None:
-            self._on_worker_connected()
+        if runs_more and self._on_provider_gained is not None:
+            self._on_provider_gained()
 
     def _worker_gone(self, worker_id: str) -> None:
         """Take a worker that opened no new link in time as no longer connected."""

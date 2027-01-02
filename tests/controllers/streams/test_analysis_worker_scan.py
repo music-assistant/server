@@ -30,7 +30,7 @@ from tests.controllers.streams.analysis_server_rig import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Mapping
 
 # the in-process server that every test here talks to
 rig = analysis_server_rig.rig
@@ -39,6 +39,8 @@ rig = analysis_server_rig.rig
 SETTLE_TIMER = f"{WORKER_SCAN_TASK_ID}_settle"
 # the timer after which the worker of the rig, left without a link, is no longer connected
 GONE_TIMER = analysis_workers._gone_timer_id(WORKER_ID)
+# a second worker, which a test pairs
+SECOND_WORKER_ID = "worker-2"
 
 
 class _Library:
@@ -64,11 +66,9 @@ class _Library:
         self.decoding: list[str] = []
         self._may_go: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
         controller = rig.controller
-        candidates = [
-            {"item_id": f"track-{i}", "provider_instance": "files", "missing_domains": [*missing]}
-            for i in range(tracks)
-        ]
-        self.find_candidates = AsyncMock(return_value=candidates)
+        self._tracks = [f"track-{i}" for i in range(tracks)]
+        self._missing = missing
+        self.find_candidates = AsyncMock(side_effect=self._find_candidates)
         monkeypatch.setattr(controller, "_find_candidates_missing_analysis", self.find_candidates)
         files = MagicMock(available=True)
         files.get_stream_details = AsyncMock(side_effect=self._get_stream_details)
@@ -96,6 +96,16 @@ class _Library:
         :param item_id: The id of the track.
         """
         self._may_go[item_id].set()
+
+    async def _find_candidates(
+        self, versions: Mapping[str, int], limit: int
+    ) -> list[dict[str, Any]]:
+        missing = [domain for domain in self._missing if domain in versions]
+        return [
+            {"item_id": item_id, "provider_instance": "files", "missing_domains": [*missing]}
+            for item_id in self._tracks
+            if missing
+        ]
 
     async def _get_stream_details(self, item_id: str, _media_type: MediaType) -> MagicMock:
         streamdetails = MagicMock()
@@ -282,10 +292,10 @@ async def test_worker_that_connects_starts_one_scan(rig: _Rig) -> None:
     assert SETTLE_TIMER in rig.timers
 
 
-async def test_worker_that_connects_during_a_scan_starts_none(
+async def test_worker_that_connects_during_a_scan_gets_its_scan_after_it(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only one scan runs: a worker that connects while one is underway starts no other."""
+    """Only one scan runs: the scan of a worker that connects during one starts once it ended."""
     run_background_task = cast("MagicMock", rig.controller.mass).tasks.run_background_task
     library = _Library(rig, monkeypatch, tracks=1)
     scan = asyncio.ensure_future(rig.controller._run_nightly_scan())
@@ -299,8 +309,117 @@ async def test_worker_that_connects_during_a_scan_starts_none(
 
     run_background_task.assert_not_called()
     library.find_candidates.assert_awaited_once()
+    assert SETTLE_TIMER in rig.timers
     library.let_go("track-0")
     await scan
+    rig.fire_timer(SETTLE_TIMER)
+    run_background_task.assert_called_once()
+    assert SETTLE_TIMER not in rig.timers
+
+
+async def test_link_of_a_provider_that_a_worker_runs_already_asks_for_no_scan(rig: _Rig) -> None:
+    """The next link of a worker, and a second worker that runs the same, start no scan."""
+    second = rig.pool.add_worker(SECOND_WORKER_ID, "Second")
+    await rig.connect_idle()
+    del rig.timers[SETTLE_TIMER]
+
+    await rig.connect_idle()
+    await rig.connect({DOMAIN: VERSIONS[DOMAIN]}, worker_id=SECOND_WORKER_ID, key=second.key)
+    await _until(lambda: bool(rig.pool.connections_of(SECOND_WORKER_ID)))
+
+    assert SETTLE_TIMER not in rig.timers
+
+
+async def test_provider_that_a_worker_has_loaded_asks_for_a_scan(rig: _Rig) -> None:
+    """A worker that says hello with a provider it did not run before gets a scan for it."""
+    await rig.connect_idle({DOMAIN: VERSIONS[DOMAIN]})
+    del rig.timers[SETTLE_TIMER]
+
+    await rig.connect_idle(VERSIONS)
+
+    assert SETTLE_TIMER in rig.timers
+
+
+async def test_provider_that_a_worker_loads_during_its_scan_gets_a_scan_after_it(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scan for the workers is followed by one for what a worker has loaded meanwhile."""
+    run_background_task = cast("MagicMock", rig.controller.mass).tasks.run_background_task
+    library = _Library(rig, monkeypatch, tracks=1)
+    await rig.connect_idle({DOMAIN: VERSIONS[DOMAIN]})
+    rig.fire_timer(SETTLE_TIMER)
+    scan = asyncio.ensure_future(rig.controller._run_worker_scan())
+    await _turns()
+    assert library.decoding == ["track-0"]
+
+    await rig.connect_idle(VERSIONS)
+    assert SETTLE_TIMER in rig.timers
+    rig.fire_timer(SETTLE_TIMER)
+
+    assert run_background_task.call_count == 1
+    library.let_go("track-0")
+    await scan
+    rig.fire_timer(SETTLE_TIMER)
+    assert run_background_task.call_count == 2
+
+
+async def test_worker_of_a_server_that_cannot_analyze_gets_its_scan_after_the_nightly_one(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A nightly scan without the provider of a worker that connects is followed by its scan."""
+    run_background_task = cast("MagicMock", rig.controller.mass).tasks.run_background_task
+    rig.provider.analyses_locally = False
+    library = _Library(rig, monkeypatch, tracks=1, missing=(DOMAIN, OTHER))
+    nightly_scan = asyncio.ensure_future(rig.controller._run_nightly_scan())
+    await _turns()
+    library.find_candidates.assert_awaited_once_with({OTHER: VERSIONS[OTHER]}, limit=0)
+    assert rig.other.started == ["track-0"]
+
+    await rig.connect_idle({DOMAIN: VERSIONS[DOMAIN]})
+    rig.fire_timer(SETTLE_TIMER)
+    run_background_task.assert_not_called()
+    library.let_go("track-0")
+    await nightly_scan
+    await _until(lambda: library.stored == [("track-0", OTHER)])
+
+    assert SETTLE_TIMER in rig.timers
+    rig.fire_timer(SETTLE_TIMER)
+    await run_background_task.call_args.kwargs["handler"]()
+    await _until(lambda: library.stored == [("track-0", OTHER), ("track-0", DOMAIN)])
+    assert rig.provider.started == []
+
+
+async def test_scan_for_the_workers_analyzes_nothing_here_when_a_worker_left_in_the_wait(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A track that waits for a link is not analyzed here for the provider of a worker that left."""
+    library = _Library(rig, monkeypatch, tracks=1, missing=(DOMAIN, OTHER))
+    second = rig.pool.add_worker(SECOND_WORKER_ID, "Second")
+    await rig.connect_idle({DOMAIN: VERSIONS[DOMAIN]})
+    other_worker = await rig.connect(
+        {OTHER: VERSIONS[OTHER]}, worker_id=SECOND_WORKER_ID, key=second.key
+    )
+    await _until(lambda: bool(rig.pool.connections_of(SECOND_WORKER_ID)))
+    # the link of each worker is taken by a track that plays
+    await _start("playing", rig.provider)
+    await _start("plays as well", rig.other)
+    scan = asyncio.ensure_future(rig.controller._run_worker_scan())
+    await _turns()
+    assert library.decoding == []
+
+    await other_worker.link.close()
+    await _until(lambda: not rig.pool.connections_of(SECOND_WORKER_ID))
+    rig.fire_timer(analysis_workers._gone_timer_id(SECOND_WORKER_ID))
+    await rig.connect_idle({DOMAIN: VERSIONS[DOMAIN]})
+    await _turns()
+
+    assert library.decoding == ["track-0"]
+    assert rig.other.started == []
+    library.let_go("track-0")
+    await scan
+    await _until(lambda: ("track-0", DOMAIN) in library.stored)
+    assert library.stored == [("track-0", DOMAIN)]
+    assert rig.provider.started == []
 
 
 async def test_scan_for_the_workers_ends_when_the_worker_leaves(

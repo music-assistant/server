@@ -91,8 +91,9 @@ TRACK_EXPORT_AA_PRIORITY = (
 BACKGROUND_SCAN_TASK_ID = "audio_analysis_background_scan"
 # The scan that starts when an analysis worker connects, for what the connected workers run.
 WORKER_SCAN_TASK_ID = "audio_analysis_worker_scan"
-# Seconds between an analysis worker that connects and the start of its scan. A worker opens
-# its links again for every provider it loads, so its first link does not tell all it runs.
+# Seconds between a provider that the analysis workers start to run and the scan for them: a
+# worker opens its links again for every provider it loads. A scan that runs is waited for
+# in steps of this long.
 WORKER_SCAN_SETTLE_SECONDS = 30
 BACKGROUND_PER_TRACK_TIMEOUT_SECONDS = 300
 BACKGROUND_PER_TRACK_TIMEOUT_DURATION_MULTIPLIER = 1.5
@@ -515,7 +516,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._radio_analyses: dict[str, _RadioAnalysis] = {}
         # The paired analysis workers: a provider that takes the analysis audio runs a
         # session on a free link of one instead of on this server.
-        self.worker_pool = AnalysisWorkerPool(self.mass, self._on_worker_connected)
+        self.worker_pool = AnalysisWorkerPool(self.mass, self._schedule_worker_scan)
         # Held by the background scan that runs: the nightly one or the one for the workers.
         self._scan_lock = asyncio.Lock()
         # Whether a nightly scan waits for a scan for the workers to make room.
@@ -1829,8 +1830,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         finally:
             self._scan_lock.release()
 
-    def _on_worker_connected(self) -> None:
-        """Start a scan for the analysis workers once the one that connected runs all it loads."""
+    def _schedule_worker_scan(self) -> None:
+        """Start a scan for the analysis workers once the settle time has passed."""
         self.mass.call_later(
             WORKER_SCAN_SETTLE_SECONDS,
             self._start_worker_scan,
@@ -1838,8 +1839,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         )
 
     def _start_worker_scan(self) -> None:
-        """Start a scan for the analysis workers, unless a scan runs."""
+        """Start a scan for the analysis workers, or try again later while a scan runs."""
         if self._scan_lock.locked():
+            self._schedule_worker_scan()
             return
         self.mass.tasks.run_background_task(
             name="Audio analysis — scan of local files on an analysis worker",
@@ -2032,7 +2034,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             await self._run_background_streaming_for_track(
                 streamdetails,
                 providers,
-                on_worker=[p.domain for p in providers if self._runs_on_worker(p)],
+                # a scan for the workers analyzes nothing here, whichever worker is left
+                on_worker=[
+                    p.domain for p in providers if scan.on_workers_only or self._runs_on_worker(p)
+                ],
                 task_id=WORKER_SCAN_TASK_ID if scan.on_workers_only else BACKGROUND_SCAN_TASK_ID,
             )
             scan.processed += 1
