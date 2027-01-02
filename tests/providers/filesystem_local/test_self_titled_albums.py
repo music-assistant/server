@@ -47,6 +47,7 @@ def _tags() -> Any:
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.flac",
+        bit_rate=None,
     )
 
 

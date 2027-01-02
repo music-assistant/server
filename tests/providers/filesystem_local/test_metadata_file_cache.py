@@ -563,6 +563,7 @@ async def test_parse_album_does_not_register_on_malformed_nfo() -> None:
         year=None,
         album_type=None,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(track_path="Artist/Album/t1.mp3", track_tags=tags)
 

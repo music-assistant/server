@@ -4118,6 +4118,23 @@ class LocalFileSystemProvider(MusicProvider):
                 return ContentType.try_parse(codec_name)
         return ContentType.UNKNOWN
 
+    def _audio_format_from_tags(self, tags: AudioTags, ext: str | None) -> AudioFormat:
+        """
+        Return the audio format of a file.
+
+        :param tags: The tags of the file.
+        :param ext: The extension of the file.
+        """
+        return AudioFormat(
+            content_type=ContentType.try_parse(ext or tags.format),
+            codec_type=self._codec_type_from_tags(tags),
+            sample_rate=tags.sample_rate,
+            bit_depth=tags.bits_per_sample,
+            channels=tags.channels,
+            bit_rate=tags.bit_rate,
+            spatial_format=tags.spatial_format,
+        )
+
     async def _parse_track(
         self, file_item: FileSystemItem, tags: AudioTags, full_album_metadata: bool = False
     ) -> Track:
@@ -4159,15 +4176,7 @@ class LocalFileSystemProvider(MusicProvider):
                     item_id=file_item.relative_path,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    audio_format=AudioFormat(
-                        content_type=ContentType.try_parse(file_item.ext or tags.format),
-                        codec_type=self._codec_type_from_tags(tags),
-                        sample_rate=tags.sample_rate,
-                        bit_depth=tags.bits_per_sample,
-                        channels=tags.channels,
-                        bit_rate=tags.bit_rate,
-                        spatial_format=tags.spatial_format,
-                    ),
+                    audio_format=self._audio_format_from_tags(tags, file_item.ext),
                     details=file_item.checksum,
                     in_library=True,
                 )
@@ -4614,15 +4623,7 @@ class LocalFileSystemProvider(MusicProvider):
                     item_id=file_item.relative_path,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    audio_format=AudioFormat(
-                        content_type=ContentType.try_parse(file_item.ext or tags.format),
-                        codec_type=self._codec_type_from_tags(tags),
-                        sample_rate=tags.sample_rate,
-                        bit_depth=tags.bits_per_sample,
-                        channels=tags.channels,
-                        bit_rate=tags.bit_rate,
-                        spatial_format=tags.spatial_format,
-                    ),
+                    audio_format=self._audio_format_from_tags(tags, file_item.ext),
                     details=file_item.checksum if embedded_chapters else None,
                     in_library=True,
                 )
@@ -4732,15 +4733,7 @@ class LocalFileSystemProvider(MusicProvider):
                     item_id=file_item.relative_path,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    audio_format=AudioFormat(
-                        content_type=ContentType.try_parse(file_item.ext or tags.format),
-                        codec_type=self._codec_type_from_tags(tags),
-                        sample_rate=tags.sample_rate,
-                        bit_depth=tags.bits_per_sample,
-                        channels=tags.channels,
-                        bit_rate=tags.bit_rate,
-                        spatial_format=tags.spatial_format,
-                    ),
+                    audio_format=self._audio_format_from_tags(tags, file_item.ext),
                     details=file_item.checksum,
                     in_library=True,
                 )
@@ -4864,15 +4857,7 @@ class LocalFileSystemProvider(MusicProvider):
                     item_id=file_item.relative_path,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    audio_format=AudioFormat(
-                        content_type=ContentType.try_parse(file_item.ext or tags.format),
-                        codec_type=self._codec_type_from_tags(tags),
-                        sample_rate=tags.sample_rate,
-                        bit_depth=tags.bits_per_sample,
-                        channels=tags.channels,
-                        bit_rate=tags.bit_rate,
-                        spatial_format=tags.spatial_format,
-                    ),
+                    audio_format=self._audio_format_from_tags(tags, file_item.ext),
                     details=file_item.checksum,
                     in_library=True,
                 )
@@ -5096,6 +5081,9 @@ class LocalFileSystemProvider(MusicProvider):
                     item_id=item_id,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
+                    audio_format=self._audio_format_from_tags(
+                        track_tags, PurePosixPath(track_path).suffix[1:].lower() or None
+                    ),
                     url=album_dir,
                     in_library=True,
                 )
