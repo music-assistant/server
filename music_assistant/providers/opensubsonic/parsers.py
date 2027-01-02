@@ -567,7 +567,7 @@ def parse_epsiode(
 
     episode = PodcastEpisode(
         item_id=eid,
-        provider=SUBSONIC_DOMAIN,
+        provider=instance_id,
         name=sonic_episode.title,
         position=position,
         podcast=parse_podcast(instance_id, sonic_channel),
