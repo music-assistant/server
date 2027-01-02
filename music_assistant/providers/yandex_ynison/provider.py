@@ -1619,7 +1619,7 @@ class YandexYnisonProvider(PluginProvider):
 
         - ``"ignore"`` — drift at or below ``threshold_ms``; no seek needed.
         - ``"queue_rebuild"`` — Ynison reports near-zero progress while we
-          are past 5s into the track; treat as a RADIO queue-rebuild echo,
+          are beyond the drift threshold; treat as a RADIO queue-rebuild echo,
           not a user seek (otherwise we'd yank playback to the start every
           time the rotor station refills the queue).
         - ``"seek"`` — genuine drift; honor it.
@@ -1631,7 +1631,7 @@ class YandexYnisonProvider(PluginProvider):
         drift = abs(ynison_ms - our_ms)
         if drift <= threshold_ms:
             return "ignore"
-        if ynison_ms < 1000 and our_ms > 5000:
+        if ynison_ms < 1000 and our_ms > threshold_ms:
             return "queue_rebuild"
         return "seek"
 

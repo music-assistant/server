@@ -3832,6 +3832,29 @@ class TestEchoSuppression:
 
         assert not provider._playback.restart_requested()
 
+    async def test_radio_refill_between_grace_and_first_report(self) -> None:
+        """A near-zero update during a radio refill must not restart the current track."""
+        provider = _make_provider()
+        await self._prime_same_track(provider)
+        playback = provider._playback
+        now = 100.0
+        playback._clock = lambda: now
+        playback.request_restart(0, RestartReason.TRACK_CHANGE)
+        playback.consume_restart()
+        playback.progress_ms, _ = playback.take_start()
+        playback.supply_audio(15000)
+        now += 4
+        state = _make_ynison_state(
+            progress_ms=500, playable_list=[{"playable_id": "track1"}, {"playable_id": "track2"}]
+        )
+        state.player_state["player_queue"]["entity_type"] = "RADIO"
+        provider._ynison = _mock_ynison(state)
+
+        await provider._handle_ynison_state(state)
+
+        assert not playback.restart_requested()
+        assert playback.progress_ms == 4000
+
     async def test_buffered_pcm_does_not_trigger_peer_seek(self) -> None:
         """Ordinary peer updates stay in sync even when decoding runs ahead."""
         provider = _make_provider()
