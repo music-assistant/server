@@ -30,7 +30,7 @@ from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalys
 from music_assistant.models.audio_analysis_provider import AnalysisAudio
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Mapping
 
     from music_assistant_models.media_items import AudioFormat
 
@@ -45,6 +45,9 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_analysis.workers")
 
 # The paired workers, stored next to the config values of the streams controller.
 _WORKERS_CONFIG_KEY: Final = f"{CONF_CORE}/streams/analysis_workers"
+# Seconds a worker without a link still counts as connected: it opens a new link after every
+# track, and one that dropped is opened again.
+WORKER_GONE_SECONDS: Final = 10.0
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,11 @@ class WorkerConnection:
         self._started = False
         self._ended = False
         self._closed = False
+
+    @property
+    def joined(self) -> bool:
+        """Return whether a provider joined the session of this link."""
+        return bool(self._answers)
 
     @property
     def started(self) -> bool:
@@ -300,17 +308,25 @@ class WorkerConnection:
 class AnalysisWorkerPool:
     """The paired analysis workers and their open links, handed out one per session."""
 
-    def __init__(self, mass: MusicAssistant) -> None:
+    def __init__(
+        self, mass: MusicAssistant, on_worker_connected: Callable[[], None] | None = None
+    ) -> None:
         """
         Initialize the pool.
 
         :param mass: The MusicAssistant instance.
+        :param on_worker_connected: Called when a worker that was not connected opens a link.
         """
         self.mass = mass
         # the workers that ask to be paired: an approval calls add_worker()
         self.pair_requests = PairRequests(mass, self)
         self._workers: dict[str, PairedWorker] = {}
         self._connections: list[WorkerConnection] = []
+        self._on_worker_connected = on_worker_connected
+        # per id of a connected worker: the analysis_version per provider domain it runs
+        self._connected: dict[str, dict[str, int]] = {}
+        # set when a link became free or a worker is gone, for who waits in reserve()
+        self._links_changed = asyncio.Event()
         self._unregister_route: Callable[[], None] | None = None
 
     def setup(self) -> None:
@@ -397,6 +413,49 @@ class AnalysisWorkerPool:
                 return connection
         return None
 
+    def runs(self, domain: str, analysis_version: int) -> bool:
+        """
+        Return whether a connected worker runs a provider at the given analysis_version.
+
+        A worker is connected from its first link until it has had no link for
+        WORKER_GONE_SECONDS.
+
+        :param domain: Domain of the provider.
+        :param analysis_version: The analysis_version of the provider on this server.
+        """
+        return any(
+            providers.get(domain) == analysis_version for providers in self._connected.values()
+        )
+
+    async def reserve(
+        self, session_id: str, providers: Mapping[str, int]
+    ) -> WorkerConnection | None:
+        """
+        Return a link that is kept for a session, waiting until one is free.
+
+        The providers of the session get the link from take(). Returns None when no connected
+        worker runs any of the providers. A link that no provider joins goes back with release().
+
+        :param session_id: The analysis session ID.
+        :param providers: The analysis_version per domain of the providers of the session.
+        """
+        while any(self.runs(domain, version) for domain, version in providers.items()):
+            for domain, version in providers.items():
+                if (connection := self.take(session_id, domain, version)) is not None:
+                    return connection
+            await self._links_changed.wait()
+        return None
+
+    def release(self, connection: WorkerConnection) -> None:
+        """
+        Free a link from reserve() that no provider joined, for another session.
+
+        :param connection: The link.
+        """
+        if not (connection.joined or connection.closed):
+            connection.session_id = None
+            self._wake_waiters()
+
     async def _handle_link(self, request: web.Request) -> web.WebSocketResponse:
         """Serve the link a worker opens: its handshake, then its one session."""
         websocket = web.WebSocketResponse(
@@ -418,15 +477,43 @@ class AnalysisWorkerPool:
                 connection = WorkerConnection(self.mass, paired, link)
                 self._connections.append(connection)
                 LOGGER.debug("Analysis worker %s opened a link", paired.name)
+                self._link_opened(connection)
                 try:
                     await connection.run()
                 finally:
                     self._connections.remove(connection)
+                    if not self.connections_of(paired.id):
+                        self.mass.call_later(
+                            WORKER_GONE_SECONDS,
+                            self._worker_gone,
+                            paired.id,
+                            task_id=_gone_timer_id(paired.id),
+                        )
         except AnalysisLinkError as err:
             LOGGER.debug("Link of an analysis worker at %s ended: %s", request.remote, err)
         finally:
             await websocket.close()
         return websocket
+
+    def _link_opened(self, connection: WorkerConnection) -> None:
+        """Take in the link a worker opened: it is connected, and runs what this link says."""
+        worker_id = connection.worker.id
+        self.mass.cancel_timer(_gone_timer_id(worker_id))
+        was_connected = worker_id in self._connected
+        self._connected[worker_id] = connection.providers
+        self._wake_waiters()
+        if not was_connected and self._on_worker_connected is not None:
+            self._on_worker_connected()
+
+    def _worker_gone(self, worker_id: str) -> None:
+        """Take a worker that opened no new link in time as no longer connected."""
+        self._connected.pop(worker_id, None)
+        self._wake_waiters()
+
+    def _wake_waiters(self) -> None:
+        """Let who waits in reserve() look again."""
+        self._links_changed.set()
+        self._links_changed = asyncio.Event()
 
     def _load_workers(self) -> dict[str, PairedWorker]:
         """Read the paired workers from the config; a record that cannot be read is skipped."""
@@ -464,6 +551,11 @@ class AnalysisWorkerPool:
             # bring back a worker that was unpaired
             immediate=True,
         )
+
+
+def _gone_timer_id(worker_id: str) -> str:
+    """Return the id of the timer after which a worker without a link is gone."""
+    return f"analysis_worker_gone_{worker_id}"
 
 
 def _parse_answer(kind: MessageType, body: bytes) -> tuple[str, _Answer]:

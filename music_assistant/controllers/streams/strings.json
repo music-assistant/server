@@ -107,7 +107,7 @@
     },
     "analysis_speed": {
       "label": "Analysis speed",
-      "description": "How fast the nightly background scan analyzes your local music files. Playback always comes first: the scan slows down while music plays.",
+      "description": "How fast the background scan analyzes your local music files. Playback always comes first: the scan slows down while music plays.",
       "options": {
         "slow": "Slow",
         "balanced": "Balanced",
@@ -145,7 +145,7 @@
       "description": "The worker no longer analyzes for this server, until you pair it again."
     },
     "analysis_on_worker_only": {
-      "label": "This server cannot analyze tracks for {0} itself. An analysis worker analyzes them for it, as they play. A track that plays while no worker can take it is skipped, and analyzed on a later play when one can."
+      "label": "This server cannot analyze tracks for {0} itself. An analysis worker does that: it analyzes your local music files while it is connected, and other tracks as they play. A track that plays while no worker can take it is skipped, and analyzed on a later play when one can."
     }
   },
   "errors": {
