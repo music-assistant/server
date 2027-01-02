@@ -1206,9 +1206,7 @@ class TestLibrarySyncStoresGenres:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._bulk_scan_unmapped_genres()
             assert await _linked_genre_names(mass, media_type, parent.item_id) == {
@@ -2645,9 +2643,7 @@ class TestPropagateGenreMappings:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._propagate_genre_mappings_to_parents()
 
@@ -2693,9 +2689,7 @@ class TestPropagateGenreMappings:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._propagate_genre_mappings_to_parents()
 
@@ -2757,9 +2751,7 @@ class TestPropagateGenreMappings:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._propagate_genre_mappings_to_parents()
 
@@ -2820,9 +2812,7 @@ class TestPropagateGenreMappings:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._propagate_genre_mappings_to_parents()
 
@@ -2841,9 +2831,7 @@ class TestPropagateGenreMappings:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=False)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=False),
         ):
             await genre_ctrl._propagate_genre_mappings_to_parents()
 
@@ -2910,9 +2898,7 @@ class TestPropagateGenreMappings:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._propagate_genre_mappings_to_parents()
 
@@ -2937,9 +2923,7 @@ class TestPropagateGenreMappings:
                 new_callable=PropertyMock,
                 return_value=[mock_provider],
             ),
-            patch.object(
-                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
-            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
         ):
             await genre_ctrl._bulk_scan_unmapped_genres()
 
@@ -2952,6 +2936,745 @@ class TestPropagateGenreMappings:
         assert len(final_rows) == 1
         assert final_rows[0]["is_derived"] == 0
         assert final_rows[0]["alias"] == "TransitionGenre"
+
+    async def test_propagation_adds_track_genres_when_album_has_own_genres(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """
+        Album with own (e.g. online) genres still inherits majority track genres additively.
+
+        Existing direct album mappings stay direct (is_derived=0) while missing majority
+        track genres are added as derived (is_derived=1).
+        """
+        instance_id = "fs_local_instance_additive"
+        online_genre = await genre_ctrl.add_item_to_library(_make_genre("AdditiveOnlineFolk"))
+        track_genre = await genre_ctrl.add_item_to_library(_make_genre("AdditiveTrackXmas"))
+        artist = await _add_test_artist(mass, "Additive Artist")
+        album = await _add_test_album(mass, "Additive Album")
+        album_id = int(album.item_id)
+        await _set_album_genres(mass, album_id, ["AdditiveOnlineFolk"])
+        await mass.music.database.insert(
+            DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+            {
+                "genre_id": int(online_genre.item_id),
+                "media_id": album_id,
+                "media_type": "album",
+                "alias": "AdditiveOnlineFolk",
+                "is_derived": 0,
+            },
+        )
+        for idx in range(3):
+            track = await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id="0",
+                    provider="library",
+                    name=f"Additive Track {idx}",
+                    provider_mappings=set(),
+                    artists=UniqueList([artist]),
+                )
+            )
+            track_id = int(track.item_id)
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": album_id,
+                    "disc_number": 1,
+                    "track_number": idx + 1,
+                },
+            )
+            await mass.music.database.insert(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": "track",
+                    "item_id": track_id,
+                    "provider_domain": "filesystem_local",
+                    "provider_instance": instance_id,
+                    "provider_item_id": f"additive_track_{track_id}",
+                },
+            )
+            await genre_ctrl.add_media_mapping(
+                track_genre.item_id, MediaType.TRACK, track_id, "AdditiveTrackXmas"
+            )
+        await mass.music.database.commit()
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            await genre_ctrl._propagate_genre_mappings_to_parents()
+
+        rows = {
+            int(row["genre_id"]): row["is_derived"]
+            for row in await mass.music.database.get_rows_from_query(
+                f"SELECT genre_id, is_derived FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+                "WHERE media_id = :mid AND media_type = 'album'",
+                {"mid": album_id},
+                limit=0,
+            )
+        }
+        assert rows == {int(online_genre.item_id): 0, int(track_genre.item_id): 1}
+
+    async def test_propagation_requires_at_least_half_of_album_tracks(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Only genres on at least half of an album's tracks propagate to the album."""
+        instance_id = "fs_local_instance_threshold"
+        majority_genre = await genre_ctrl.add_item_to_library(_make_genre("ThresholdMajority"))
+        half_genre = await genre_ctrl.add_item_to_library(_make_genre("ThresholdHalf"))
+        outlier_genre = await genre_ctrl.add_item_to_library(_make_genre("ThresholdOutlier"))
+        artist = await _add_test_artist(mass, "Threshold Artist")
+        album = await _add_test_album(mass, "Threshold Album")
+        album_id = int(album.item_id)
+
+        for idx in range(4):
+            track = await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id="0",
+                    provider="library",
+                    name=f"Threshold Track {idx}",
+                    provider_mappings=set(),
+                    artists=UniqueList([artist]),
+                )
+            )
+            track_id = int(track.item_id)
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": album_id,
+                    "disc_number": 1,
+                    "track_number": idx + 1,
+                },
+            )
+            await mass.music.database.insert(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": "track",
+                    "item_id": track_id,
+                    "provider_domain": "filesystem_local",
+                    "provider_instance": instance_id,
+                    "provider_item_id": f"threshold_track_{track_id}",
+                },
+            )
+            # 4/4 tracks carry majority_genre, 2/4 carry half_genre, 1/4 carries outlier_genre
+            await genre_ctrl.add_media_mapping(
+                majority_genre.item_id, MediaType.TRACK, track_id, "ThresholdMajority"
+            )
+            if idx < 2:
+                await genre_ctrl.add_media_mapping(
+                    half_genre.item_id, MediaType.TRACK, track_id, "ThresholdHalf"
+                )
+            if idx == 0:
+                await genre_ctrl.add_media_mapping(
+                    outlier_genre.item_id, MediaType.TRACK, track_id, "ThresholdOutlier"
+                )
+        await mass.music.database.commit()
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            await genre_ctrl._propagate_genre_mappings_to_parents()
+
+        derived_ids = {
+            int(row["genre_id"])
+            for row in await mass.music.database.get_rows_from_query(
+                f"SELECT genre_id FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+                "WHERE media_id = :mid AND media_type = 'album' AND is_derived = 1",
+                {"mid": album_id},
+                limit=0,
+            )
+        }
+        assert derived_ids == {int(majority_genre.item_id), int(half_genre.item_id)}
+
+    async def test_has_propagatable_track_genres(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Detects unpropagated local track genres for albums (at >=50%) and artists."""
+        instance_id = "fs_local_instance_propagatable"
+        artist = await _add_test_artist(mass, "Propagatable Artist")
+        album = await _add_test_album(mass, "Propagatable Album")
+        album_id = int(album.item_id)
+        track_ids: list[int] = []
+        for idx in range(3):
+            track = await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id="0",
+                    provider="library",
+                    name=f"Propagatable Track {idx}",
+                    provider_mappings=set(),
+                    artists=UniqueList([artist]),
+                )
+            )
+            track_id = int(track.item_id)
+            track_ids.append(track_id)
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": album_id,
+                    "disc_number": 1,
+                    "track_number": idx + 1,
+                },
+            )
+            await mass.music.database.insert(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": "track",
+                    "item_id": track_id,
+                    "provider_domain": "filesystem_local",
+                    "provider_instance": instance_id,
+                    "provider_item_id": f"prop_check_track_{track_id}",
+                },
+            )
+        await mass.music.database.commit()
+        # Only 1 of 3 tracks tagged: below album threshold, but present for artist
+        await _set_track_genres(mass, track_ids[0], ["Christmas"])
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.TRACK, track_ids[0])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, "not-an-id")
+
+            # Tag a second track (2/3 >= 50%) so album now qualifies
+            await _set_track_genres(mass, track_ids[1], ["Christmas"])
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+        # Disabled propagation returns False
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=False),
+        ):
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+    async def test_has_propagatable_track_genres_checks_per_genre_threshold_and_exclusions(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """
+        Multi-genre compilations without a >=50% genre, blank tags, and exclusions return False.
+
+        Also verifies raw config lookup is used (never permission-checked API config lookup).
+        """
+        instance_id = "fs_local_instance_per_genre"
+        artist = await _add_test_artist(mass, "Compilation Artist")
+        album = await _add_test_album(mass, "Compilation Album")
+        album_id = int(album.item_id)
+        track_ids: list[int] = []
+        for idx, tag in enumerate(("Rock", "Pop", "Jazz", "   ")):
+            track = await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id="0",
+                    provider="library",
+                    name=f"Compilation Track {idx}",
+                    provider_mappings=set(),
+                    artists=UniqueList([artist]),
+                )
+            )
+            track_id = int(track.item_id)
+            track_ids.append(track_id)
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": album_id,
+                    "disc_number": 1,
+                    "track_number": idx + 1,
+                },
+            )
+            await mass.music.database.insert(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": "track",
+                    "item_id": track_id,
+                    "provider_domain": "filesystem_local",
+                    "provider_instance": instance_id,
+                    "provider_item_id": f"comp_track_{track_id}",
+                },
+            )
+            await _set_track_genres(mass, track_id, [tag])
+        await mass.music.database.commit()
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+            patch.object(
+                mass.config,
+                "get_provider_config_value",
+                new=AsyncMock(side_effect=AssertionError("must not call api config helper")),
+            ),
+        ):
+            # 3/4 tracks have non-blank tags, but no single genre reaches 50%
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+            # Exclude the majority mapped genre from the album -> returns False
+            excl_genre = await genre_ctrl.add_item_to_library(_make_genre("ExclCheckGenre"))
+            for track_id in track_ids:
+                await genre_ctrl.add_media_mapping(
+                    excl_genre.item_id, MediaType.TRACK, track_id, "ExclCheckGenre"
+                )
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            await genre_ctrl.exclude_genre_from_media_item(
+                excl_genre.item_id, MediaType.ALBUM, album_id
+            )
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+            # Globally excluded genre with different punctuation/spacing ("Hip-Hop" vs "Hip Hop")
+            # on raw unmapped tracks returns False for both album and artist
+            global_excl = await genre_ctrl.add_item_to_library(_make_genre("Excl-Raw-Tag"))
+            await genre_ctrl.remove_item_from_library(global_excl.item_id, exclude_globally=True)
+            for track_id in track_ids:
+                await mass.music.database.delete(
+                    DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+                    {"media_type": "track", "media_id": track_id},
+                )
+                await _set_track_genres(mass, track_id, ["Excl Raw Tag"])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+            # Individual track-, album-, and artist-level exclusions on unmapped raw tags
+            per_item_genre = await genre_ctrl.add_item_to_library(_make_genre("PerItemRawExcl"))
+            for track_id in track_ids:
+                await _set_track_genres(mass, track_id, ["PerItemRawExcl"])
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+            # Exclude on the album -> album returns False, artist still True
+            await genre_ctrl.exclude_genre_from_media_item(
+                per_item_genre.item_id, MediaType.ALBUM, album_id
+            )
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+            # Exclude on the artist -> artist returns False
+            await genre_ctrl.exclude_genre_from_media_item(
+                per_item_genre.item_id, MediaType.ARTIST, artist.item_id
+            )
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+            # Remove album/artist exclusions and exclude on each track instead -> both return False
+            await genre_ctrl.remove_genre_exclusion(
+                per_item_genre.item_id, MediaType.ALBUM, album_id
+            )
+            await genre_ctrl.remove_genre_exclusion(
+                per_item_genre.item_id, MediaType.ARTIST, artist.item_id
+            )
+            for track_id in track_ids:
+                await genre_ctrl.exclude_genre_from_media_item(
+                    per_item_genre.item_id, MediaType.TRACK, track_id
+                )
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+    async def test_has_propagatable_track_genres_combines_mapped_and_new_tags(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """
+        Counts mapped links and unscanned tags together (once per track) and sees new tags.
+
+        Covers both:
+        - A 4-track album where 1 track is already linked to a genre and 1 other track has
+          an unscanned tag for the same genre (reaches 2/4 = 50%, without double-counting
+          a track that has both).
+        - Tracks already linked to another (excluded) genre that receive a new unscanned tag
+          (for both albums and artists).
+        """
+        instance_id = "fs_local_instance_combined"
+        xmas_genre = await genre_ctrl.add_item_to_library(_make_genre("CombinedXmas"))
+        pop_genre = await genre_ctrl.add_item_to_library(_make_genre("CombinedPop"))
+        artist = await _add_test_artist(mass, "Combined Artist")
+        album = await _add_test_album(mass, "Combined Album")
+        album_id = int(album.item_id)
+        track_ids: list[int] = []
+        for idx in range(4):
+            track = await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id="0",
+                    provider="library",
+                    name=f"Combined Track {idx}",
+                    provider_mappings=set(),
+                    artists=UniqueList([artist]),
+                )
+            )
+            track_id = int(track.item_id)
+            track_ids.append(track_id)
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": album_id,
+                    "disc_number": 1,
+                    "track_number": idx + 1,
+                },
+            )
+            await mass.music.database.insert(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": "track",
+                    "item_id": track_id,
+                    "provider_domain": "filesystem_local",
+                    "provider_instance": instance_id,
+                    "provider_item_id": f"combined_track_{track_id}",
+                },
+            )
+        await mass.music.database.commit()
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            # Case 1a: Track 0 has BOTH an existing link AND raw tag for CombinedXmas -> only 1/4
+            await genre_ctrl.add_media_mapping(
+                xmas_genre.item_id, MediaType.TRACK, track_ids[0], "CombinedXmas"
+            )
+            await _set_track_genres(mass, track_ids[0], ["CombinedXmas"])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+            # Case 1b: Track 1 gets an unscanned CombinedXmas tag -> 1 mapped + 1 raw = 2/4 >= 50%
+            await _set_track_genres(mass, track_ids[1], ["CombinedXmas"])
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+            # Case 2: Tracks already linked to CombinedPop (excluded on album & artist) get a new
+            # unscanned CombinedXmas tag before the next scan -> still detected for both!
+            for track_id in track_ids:
+                await mass.music.database.delete(
+                    DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+                    {"media_type": "track", "media_id": track_id},
+                )
+                await _set_track_genres(mass, track_id, [])
+            await genre_ctrl.exclude_genre_from_media_item(
+                pop_genre.item_id, MediaType.ALBUM, album_id
+            )
+            await genre_ctrl.exclude_genre_from_media_item(
+                pop_genre.item_id, MediaType.ARTIST, artist.item_id
+            )
+            for track_id in track_ids[:2]:
+                await genre_ctrl.add_media_mapping(
+                    pop_genre.item_id, MediaType.TRACK, track_id, "CombinedPop"
+                )
+                await _set_track_genres(mass, track_id, ["CombinedPop"])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+            # Add an unscanned CombinedXmas tag onto those already-linked tracks
+            await _set_track_genres(mass, track_ids[0], ["CombinedPop", "CombinedXmas"])
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+            await _set_track_genres(mass, track_ids[1], ["CombinedPop", "CombinedXmas"])
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+
+    async def test_propagation_deduplicates_multiple_provider_mappings_per_track(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Multiple local provider mappings on one track must not double-count in the threshold."""
+        instance_a = "fs_local_dup_a"
+        instance_b = "fs_local_dup_b"
+        genre = await genre_ctrl.add_item_to_library(_make_genre("DupMappingGenre"))
+        artist = await _add_test_artist(mass, "DupMapping Artist")
+        album = await _add_test_album(mass, "DupMapping Album")
+        album_id = int(album.item_id)
+
+        for idx in range(3):
+            track = await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id="0",
+                    provider="library",
+                    name=f"DupMapping Track {idx}",
+                    provider_mappings=set(),
+                    artists=UniqueList([artist]),
+                )
+            )
+            track_id = int(track.item_id)
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": album_id,
+                    "disc_number": 1,
+                    "track_number": idx + 1,
+                },
+            )
+            for inst in (instance_a, instance_b):
+                await mass.music.database.insert(
+                    DB_TABLE_PROVIDER_MAPPINGS,
+                    {
+                        "media_type": "track",
+                        "item_id": track_id,
+                        "provider_domain": "filesystem_local",
+                        "provider_instance": inst,
+                        "provider_item_id": f"{inst}_track_{track_id}",
+                    },
+                )
+            # Only 1 of 3 tracks carries the genre, even though it has 2 provider mappings
+            if idx == 0:
+                await genre_ctrl.add_media_mapping(
+                    genre.item_id, MediaType.TRACK, track_id, "DupMappingGenre"
+                )
+        await mass.music.database.commit()
+
+        providers = []
+        for inst in (instance_a, instance_b):
+            prov = MagicMock()
+            prov.domain = "filesystem_local"
+            prov.instance_id = inst
+            providers.append(prov)
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=providers,
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            await genre_ctrl._propagate_genre_mappings_to_parents()
+
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT * FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+            "WHERE media_id = :mid AND media_type = 'album' AND is_derived = 1",
+            {"mid": album_id},
+            limit=0,
+        )
+        assert rows == []
+
+    async def test_sync_media_item_genres_preserves_derived_and_promotes_direct(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """
+        Provider genre sync preserves derived album mappings and upgrades matching ones.
+
+        When an album has direct 'SyncDirectPop' and derived 'SyncDerivedXmas':
+        - syncing {'SyncDirectPop'} leaves derived 'SyncDerivedXmas' intact (fast path),
+        - syncing {'SyncDirectPop', 'SyncDerivedXmas'} upgrades 'SyncDerivedXmas' to is_derived=0.
+        """
+        direct_genre = await genre_ctrl.add_item_to_library(_make_genre("SyncDirectPop"))
+        derived_genre = await genre_ctrl.add_item_to_library(_make_genre("SyncDerivedXmas"))
+        album = await _add_test_album(mass, "SyncDerived Album")
+        album_id = int(album.item_id)
+        await mass.music.database.insert(
+            DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+            {
+                "genre_id": int(direct_genre.item_id),
+                "media_id": album_id,
+                "media_type": "album",
+                "alias": "SyncDirectPop",
+                "is_derived": 0,
+            },
+        )
+        await mass.music.database.insert(
+            DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+            {
+                "genre_id": int(derived_genre.item_id),
+                "media_id": album_id,
+                "media_type": "album",
+                "alias": None,
+                "is_derived": 1,
+            },
+        )
+        await mass.music.database.commit()
+
+        added = await genre_ctrl.sync_media_item_genres(
+            MediaType.ALBUM, album_id, {"SyncDirectPop"}
+        )
+        assert added == set()
+        rows = {
+            int(row["genre_id"]): row["is_derived"]
+            for row in await mass.music.database.get_rows_from_query(
+                f"SELECT genre_id, is_derived FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+                "WHERE media_id = :mid AND media_type = 'album'",
+                {"mid": album_id},
+                limit=0,
+            )
+        }
+        assert rows == {int(direct_genre.item_id): 0, int(derived_genre.item_id): 1}
+
+        promoted = await genre_ctrl.sync_media_item_genres(
+            MediaType.ALBUM, album_id, {"SyncDirectPop", "SyncDerivedXmas"}
+        )
+        assert promoted == {"SyncDerivedXmas"}
+        rows_after = {
+            int(row["genre_id"]): row["is_derived"]
+            for row in await mass.music.database.get_rows_from_query(
+                f"SELECT genre_id, is_derived FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+                "WHERE media_id = :mid AND media_type = 'album'",
+                {"mid": album_id},
+                limit=0,
+            )
+        }
+        assert rows_after == {int(direct_genre.item_id): 0, int(derived_genre.item_id): 0}
+
+    async def test_propagation_query_plans_use_provider_mappings_indexes(
+        self,
+        mass: MusicAssistant,
+        genre_ctrl: GenreController,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        Actual propagation and pre-scan probe queries for albums and artists use indexes.
+
+        Captures the queries executed by ``_propagate_genre_mappings_to_parents`` and
+        ``has_propagatable_track_genres`` (following ``test_scanner_searches_genre_lookup_by_index``)
+        and verifies every query plan against SQLite.
+        """
+        instance_id = "fs_local_plan_check"
+        database = mass.music.database
+        pm = DB_TABLE_PROVIDER_MAPPINGS
+        artist = await _add_test_artist(mass, "PlanCheck Artist")
+        album = await _add_test_album(mass, "PlanCheck Album")
+        track = await mass.music.tracks.add_item_to_library(
+            Track(
+                item_id="0",
+                provider="library",
+                name="PlanCheck Track",
+                provider_mappings=set(),
+                artists=UniqueList([artist]),
+            )
+        )
+        track_id, album_id = int(track.item_id), int(album.item_id)
+        await database.insert(
+            DB_TABLE_ALBUM_TRACKS,
+            {"track_id": track_id, "album_id": album_id, "disc_number": 1, "track_number": 1},
+        )
+        await database.insert(
+            pm,
+            {
+                "media_type": "track",
+                "item_id": track_id,
+                "provider_domain": "filesystem_local",
+                "provider_instance": instance_id,
+                "provider_item_id": f"plan_track_{track_id}",
+            },
+        )
+        await database.commit()
+        # Give the track an unscanned raw tag so the album's existing_mapped merge query runs too
+        await _set_track_genres(mass, track_id, ["PlanCheckUnscanned"])
+
+        prop_plans: list[tuple[str, list[str]]] = []
+        probe_plans: list[tuple[str, list[str]]] = []
+        orig_execute = database.execute
+        orig_get_rows = database.get_rows_from_query
+
+        async def _explain_execute(query: str, values: dict[str, Any] | None = None) -> Any:
+            if pm in query and "INSERT OR IGNORE" in query:
+                rows = await orig_get_rows(f"EXPLAIN QUERY PLAN {query}", values, limit=0)
+                prop_plans.append((query, [row["detail"] for row in rows]))
+            return await orig_execute(query, values)
+
+        async def _explain_get_rows(
+            query: str,
+            params: dict[str, Any] | None = None,
+            limit: int = 500,
+            offset: int = 0,
+        ) -> Any:
+            if pm in query and not query.lstrip().startswith("EXPLAIN"):
+                rows = await orig_get_rows(f"EXPLAIN QUERY PLAN {query}", params, limit=0)
+                probe_plans.append((query, [row["detail"] for row in rows]))
+            return await orig_get_rows(query, params, limit=limit, offset=offset)
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        monkeypatch.setattr(database, "execute", _explain_execute)
+        monkeypatch.setattr(database, "get_rows_from_query", _explain_get_rows)
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            await genre_ctrl._propagate_genre_mappings_to_parents()
+            # Unmapped tagged track exercises mapped, raw, and existing_mapped probe queries
+            await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+        # Both album and artist propagation statements must drive from provider_mappings index
+        assert len(prop_plans) == 2
+        assert any("'album'" in query for query, _ in prop_plans)
+        assert any("'artist'" in query for query, _ in prop_plans)
+        for _query, details in prop_plans:
+            joined = " | ".join(details)
+            assert f"{pm}_media_type_provider_instance_idx" in joined, details
+            assert "SCAN provider_mappings" not in joined, details
+
+        # All 5 probe queries (album mapped+raw+existing_mapped, artist mapped+raw) must drive
+        # from album_id / artist_id and probe provider_mappings by (media_type=? AND item_id=?)
+        assert len(probe_plans) == 5
+        album_probes = [(q, d) for q, d in probe_plans if DB_TABLE_ALBUM_TRACKS in q]
+        artist_probes = [(q, d) for q, d in probe_plans if "track_artists" in q]
+        assert len(album_probes) == 3
+        assert len(artist_probes) == 2
+        for _query, details in album_probes:
+            joined = " | ".join(details)
+            assert f"{DB_TABLE_ALBUM_TRACKS}_album_id_idx (album_id=?)" in joined, details
+            assert f"{pm}_media_type_item_id_idx (media_type=? AND item_id=?)" in joined, details
+        for _query, details in artist_probes:
+            joined = " | ".join(details)
+            assert "track_artists_artist_id_idx (artist_id=?)" in joined, details
+            assert f"{pm}_media_type_item_id_idx (media_type=? AND item_id=?)" in joined, details
 
 
 # ===================================================================

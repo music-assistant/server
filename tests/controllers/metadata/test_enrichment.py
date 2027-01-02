@@ -123,6 +123,8 @@ def _enrichment(musicbrainz: MagicMock | None = None) -> MetadataEnrichmentMixin
     music.tracks.get_library_track_albums = AsyncMock(return_value=[])
     music.albums.get_library_album_tracks = AsyncMock(return_value=[])
     music.albums.link_album_tracks = AsyncMock()
+    music.genres.has_derived_genre_mappings = AsyncMock(return_value=False)
+    music.genres.has_propagatable_track_genres = AsyncMock(return_value=False)
     return enrichment
 
 
@@ -917,7 +919,6 @@ async def test_local_artist_genres_are_kept_when_local_genres_are_preferred() ->
 async def test_local_artist_genres_keep_online_genres_out_of_an_artist_without_genres() -> None:
     """Genres from a local provider count as local genres for the providers after it."""
     enrichment = _enrichment()
-    _mass(enrichment).music.genres.has_derived_genre_mappings = AsyncMock(return_value=False)
     online = _metadata_provider("online", ProviderFeature.ARTIST_METADATA)
     online.get_artist_metadata = AsyncMock(return_value=MediaItemMetadata(genres={"Pop"}))
     local = _local_provider(MediaItemMetadata(genres={"Rock"}))
@@ -928,6 +929,50 @@ async def test_local_artist_genres_keep_online_genres_out_of_an_artist_without_g
         await enrichment._update_artist_metadata(artist, force_refresh=True)
 
     assert artist.metadata.genres == {"Rock"}
+
+
+@pytest.mark.asyncio
+async def test_propagatable_track_genres_keep_online_genres_out_of_album() -> None:
+    """Unpropagated local track genres block online album genres when prefer_local_genres is on."""
+    enrichment = _enrichment()
+    _mass(enrichment).music.genres.has_propagatable_track_genres = AsyncMock(return_value=True)
+    online = _metadata_provider("online", ProviderFeature.ALBUM_METADATA)
+    online.get_album_metadata = AsyncMock(
+        return_value=MediaItemMetadata(genres={"Pop"}, label="Test Label")
+    )
+    enrichment.providers = [online]  # type: ignore[misc]
+    album = Album(
+        item_id="1",
+        provider="library",
+        name="Christmas Album",
+        provider_mappings=set(),
+        metadata=MediaItemMetadata(),
+    )
+
+    with patch.object(enrichment.config, "get_value", return_value=True):
+        await enrichment._update_album_metadata(album, force_refresh=True)
+
+    assert not album.metadata.genres
+    assert album.metadata.label == "Test Label"
+
+
+@pytest.mark.asyncio
+async def test_propagatable_track_genres_keep_online_genres_out_of_artist() -> None:
+    """Unpropagated local track genres block online artist genres when prefer_local_genres is on."""
+    enrichment = _enrichment()
+    _mass(enrichment).music.genres.has_propagatable_track_genres = AsyncMock(return_value=True)
+    online = _metadata_provider("online", ProviderFeature.ARTIST_METADATA)
+    online.get_artist_metadata = AsyncMock(
+        return_value=MediaItemMetadata(genres={"Pop"}, style="Folk")
+    )
+    enrichment.providers = [online]  # type: ignore[misc]
+    artist = _library_artist(MediaItemMetadata())
+
+    with patch.object(enrichment.config, "get_value", return_value=True):
+        await enrichment._update_artist_metadata(artist, force_refresh=True)
+
+    assert not artist.metadata.genres
+    assert artist.metadata.style == "Folk"
 
 
 def _local_provider(

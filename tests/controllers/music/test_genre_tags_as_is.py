@@ -363,7 +363,7 @@ async def test_derived_mappings_come_back_after_the_rebuild(
         patch.object(
             type(mass.music), "providers", new_callable=PropertyMock, return_value=[provider]
         ),
-        patch.object(mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)),
+        patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
     ):
         await genres._bulk_scan_media_genres()
         assert await _genre_names(genres, album_id) == {CATALOG_HIP_HOP}

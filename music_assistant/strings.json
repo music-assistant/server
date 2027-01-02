@@ -119,7 +119,7 @@
     },
     "propagate_track_genres": {
       "label": "Propagate track genres to albums and artists",
-      "description": "Derive album and artist genres from their tracks when the album/artist has no genre metadata of its own. Useful when your files only have genres tagged at track level."
+      "description": "Derive album genres from genres shared by at least half of their tracks, and derive artist genres from their tracks when the artist has no genre metadata of its own. Useful when your files only have genres tagged at track level."
     },
     "reread_all_files": {
       "label": "Read all files again",
