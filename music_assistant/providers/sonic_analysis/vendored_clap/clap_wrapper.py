@@ -140,7 +140,11 @@ class CLAPWrapper:
             # non-tensor metadata (the original args namespace). Source is trusted
             # (microsoft/msclap on HuggingFace Hub) so the unsafe-deserialization
             # risk that motivated CVE-2026-1839 doesn't apply here.
-            model_state_dict = torch.load(self.model_fp, map_location=torch.device("cpu"))["model"]
+            # MA MOD: mmap=True leaves the checkpoint on disk and reads only the weights the
+            # model takes, so those of a skipped text model never enter memory.
+            model_state_dict = torch.load(
+                self.model_fp, map_location=torch.device("cpu"), mmap=True
+            )["model"]
 
             # We unwrap the DDP model and save. If the model is not unwrapped and saved, then the model needs to unwrapped before `load_state_dict`:
             # Reference link: https://discuss.pytorch.org/t/how-to-load-dataparallel-model-which-trained-using-multiple-gpus/146005
