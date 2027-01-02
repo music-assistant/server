@@ -877,14 +877,14 @@ class TestGetStreamDetailsForCueTrack:
 
     @pytest.mark.asyncio
     async def test_builds_streamdetails_with_offset_and_duration(self, tmp_path: Path) -> None:
-        """Builds streamdetails with offset and duration."""
+        """A track followed by another one gets its offset and length from the sheet."""
         audio_file = tmp_path / "album.flac"
         audio_file.write_bytes(b"")
         cue_item = _make_cue_item(tmp_path, SAMPLE_CUE)
         provider = _make_provider(base_path=str(tmp_path))
         provider.resolve = AsyncMock(return_value=cue_item)  # type: ignore[method-assign]
         item_id = make_cue_track_id(cue_item.relative_path, 2)
-        _stub_library_track(provider, item_id, duration=228)
+        _stub_library_track(provider, item_id, duration=300)
 
         details = await provider._cue.get_stream_details(item_id)
 
@@ -893,12 +893,55 @@ class TestGetStreamDetailsForCueTrack:
         assert details.can_seek is True
         assert details.allow_seek is True
         assert details.audio_format.content_type == ContentType.PCM_F32LE
-        assert details.duration == 228
+        # Track 3 starts at 07:58:05, track 2 at 04:10:40
+        assert details.duration == pytest.approx(227 + 40 / 75)
         assert details.data is not None
         assert details.data["audio_relative_path"] == "album.flac"
         # Track 2 starts at 04:10:40 = 250.533...
         expected_start = 4 * 60 + 10 + 40 / 75
         assert abs(details.data["start_seconds"] - expected_start) < 0.001
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("file_duration", "expected"),
+        # Track 3 starts at 07:58:05
+        [(900.0, 900 - (7 * 60 + 58 + 5 / 75)), (None, 300)],
+        ids=["length of the file", "unreadable file"],
+    )
+    async def test_last_track_of_a_merged_library_track(
+        self, tmp_path: Path, file_duration: float | None, expected: float
+    ) -> None:
+        """The last track of a merged library track runs to the end of the audio file."""
+        (tmp_path / "album.flac").write_bytes(b"")
+        cue_item = _make_cue_item(tmp_path, SAMPLE_CUE)
+        provider = _make_provider(base_path=str(tmp_path))
+        provider.resolve = AsyncMock(return_value=cue_item)  # type: ignore[method-assign]
+        provider._get_file_duration = AsyncMock(return_value=file_duration)  # type: ignore[method-assign]
+        item_id = make_cue_track_id(cue_item.relative_path, 3)
+        _stub_library_track(provider, item_id, duration=300)
+        library_lookup = cast("AsyncMock", provider.mass.music.tracks.get_library_item_by_prov_id)
+        library_lookup.return_value.provider_mappings.append(MagicMock(item_id="other.flac"))
+
+        details = await provider._cue.get_stream_details(item_id)
+
+        assert details.duration == pytest.approx(expected)
+        provider.resolve.assert_awaited_with("album.flac")
+
+    @pytest.mark.asyncio
+    async def test_last_track_with_one_source_keeps_the_stored_length(self, tmp_path: Path) -> None:
+        """The last track of a library track with one source is streamed without reading the file."""
+        (tmp_path / "album.flac").write_bytes(b"")
+        cue_item = _make_cue_item(tmp_path, SAMPLE_CUE)
+        provider = _make_provider(base_path=str(tmp_path))
+        provider.resolve = AsyncMock(return_value=cue_item)  # type: ignore[method-assign]
+        provider._get_file_duration = AsyncMock(return_value=900.0)  # type: ignore[method-assign]
+        item_id = make_cue_track_id(cue_item.relative_path, 3)
+        _stub_library_track(provider, item_id, duration=300)
+
+        details = await provider._cue.get_stream_details(item_id)
+
+        assert details.duration == 300
+        provider._get_file_duration.assert_not_awaited()
 
 
 class TestProcessDeletionsCueBranch:
