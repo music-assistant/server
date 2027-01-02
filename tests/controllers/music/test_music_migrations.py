@@ -18,6 +18,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -1584,6 +1585,69 @@ async def test_migration_of_audible_descriptions_survives_missing_columns(
         MagicMock(), database, logger, prev_version=77, create_tables=AsyncMock()
     )
     logger.warning.assert_called_once()
+
+
+async def test_migration_moves_opensubsonic_episodes_to_their_instance(
+    database: DatabaseConnection,
+) -> None:
+    """Episodes stored under the domain move to the one instance that holds their podcast."""
+    tables = (DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY, DB_TABLE_LISTENING_SESSIONS)
+    for table in tables:
+        await database.execute(
+            f"CREATE TABLE {table} (item_id TEXT, provider TEXT, media_type TEXT, userid TEXT, "
+            "UNIQUE(item_id, provider, media_type, userid))"
+        )
+    await database.execute(
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS} (media_type TEXT, item_id INTEGER, "
+        "provider_domain TEXT, provider_instance TEXT, provider_item_id TEXT)"
+    )
+    for domain, instance, podcast_id in (
+        ("opensubsonic", "opensubsonic--a", "pd-1"),
+        ("opensubsonic", "opensubsonic--a", "pd-shared"),
+        ("opensubsonic", "opensubsonic--b", "pd-shared"),
+        ("other", "other--a", "pd-other"),
+    ):
+        await database.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "media_type": "podcast",
+                "item_id": 1,
+                "provider_domain": domain,
+                "provider_instance": instance,
+                "provider_item_id": podcast_id,
+            },
+        )
+    # (item id, provider, media type) -> provider after the migration
+    expected = {
+        ("pd-1$!$pe-1", "opensubsonic", "podcast_episode"): "opensubsonic--a",
+        ("pd-shared$!$pe-2", "opensubsonic", "podcast_episode"): "opensubsonic",
+        ("pd-other$!$pe-3", "opensubsonic", "podcast_episode"): "opensubsonic",
+        ("pd-1", "opensubsonic", "track"): "opensubsonic",
+        ("pd-1$!$pe-4", "other", "podcast_episode"): "other",
+    }
+    for table in tables:
+        for item_id, provider, media_type in expected:
+            await database.insert(
+                table,
+                {
+                    "item_id": item_id,
+                    "provider": provider,
+                    "media_type": media_type,
+                    "userid": "user_1",
+                },
+            )
+    logger = MagicMock()
+
+    for _ in range(2):
+        await migrate_database(
+            MagicMock(), database, logger, prev_version=79, create_tables=AsyncMock()
+        )
+        for table in tables:
+            rows = await database.get_rows_from_query(
+                f"SELECT provider FROM {table} ORDER BY rowid"
+            )
+            assert [row["provider"] for row in rows] == list(expected.values())
+    logger.warning.assert_not_called()
 
 
 async def test_migration_drops_the_token_from_audiobookshelf_image_urls(
