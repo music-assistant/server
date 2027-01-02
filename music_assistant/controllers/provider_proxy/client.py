@@ -234,7 +234,7 @@ class ProxyClient:
         delay = max(retry_after, REGISTRATION_RETRY) + _jitter(REGISTRATION_RETRY_SPREAD)
         if status == 429:
             self._logger.info(
-                "The provider proxy has no room for this server yet, trying again in %s minutes",
+                "The provider proxy asked to register later, trying again in %s minutes",
                 round(delay / 60),
             )
         else:
