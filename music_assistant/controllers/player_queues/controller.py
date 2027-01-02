@@ -1566,6 +1566,8 @@ class PlayerQueuesController(
             resume_pos = 0
         else:
             resume_pos = queue.resume_pos or self._last_played_position(queue)
+            if resume_item is not None:
+                resume_pos = await self._rewind_on_resume(resume_item, int(resume_pos))
 
         if queue.ended and len(queue_items) > 0:
             # the queue played to its end and is parked on its last item,
@@ -2166,6 +2168,17 @@ class PlayerQueuesController(
             if idx >= _NEXT_ITEM_LOOKAHEAD:
                 # we only allow so many retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
+            # carry playback_speed forward across consecutive audiobook/podcast items,
+            # before the resume position, whose rewind depends on it
+            current_item = self.get_item(queue_id, current_item_id)
+            if (
+                current_item
+                and current_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
+                and queue_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
+            ):
+                queue_item.extra_attributes["playback_speed"] = current_item.extra_attributes.get(
+                    "playback_speed", 1.0
+                )
             try:
                 # a repeat plays the item over from the start, not from where it was left off
                 seek_position = (
@@ -2207,17 +2220,6 @@ class PlayerQueuesController(
             # a player that fetches ahead has the item already, with a part of it in the end of
             # the item before
             next_item.streamdetails.seek_position = start
-
-        # carry playback_speed forward across consecutive audiobook/podcast items
-        current_item = self.get_item(queue_id, current_item_id)
-        if (
-            current_item
-            and current_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
-            and next_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
-        ):
-            next_item.extra_attributes["playback_speed"] = current_item.extra_attributes.get(
-                "playback_speed", 1.0
-            )
 
         return next_item
 
@@ -3484,6 +3486,7 @@ class PlayerQueuesController(
         play_start = self.current_play_start(queue.queue_id)
         if queue.state == PlaybackState.PAUSED:
             queue.resume_pos = position
+            self._forget_pause(queue_data, queue.current_item)
         # a seek within the item must not keep its position from before
         self._move_position_in_item(queue_data, position)
         # a seek back in the play is no start of its next play, nor is a report from before it
@@ -3863,14 +3866,6 @@ class PlayerQueuesController(
                     f"Player {self.player_id_for(queue_id)} is not available"
                 )
             session_id = self._open_session(queue_id, queue_data)
-            # handle resume point of audiobook(chapter) or podcast(episode)
-            if seek_position is None:
-                seek_position = (
-                    await self._get_resume_position(queue_item)
-                    if not restarting_ended_queue and (queue_item := self.get_item(queue_id, index))
-                    else 0
-                )
-
             # restore the persisted playback speed for a freshly queued audiobook/episode
             # (an in-session item already carries its speed in extra_attributes)
             if (
@@ -3885,6 +3880,14 @@ class PlayerQueuesController(
                 )
                 if stored_speed != 1.0:
                     queue_item.extra_attributes["playback_speed"] = stored_speed
+
+            # handle resume point of audiobook(chapter) or podcast(episode)
+            if seek_position is None:
+                seek_position = (
+                    await self._get_resume_position(queue_item)
+                    if not restarting_ended_queue and (queue_item := self.get_item(queue_id, index))
+                    else 0
+                )
 
             # try to load the item, retry with next item if it fails
             requested_index = index
@@ -4113,6 +4116,17 @@ class PlayerQueuesController(
         self._repin_sleep_timer(queue_id)
         # a seek within the item must not keep its position from before
         self._move_position_in_item(queue_data, int(queue.elapsed_time))
+        self._forget_pause(queue_data, queue_item)
+
+    @staticmethod
+    def _forget_pause(queue_data: PlayerQueueData, queue_item: QueueItem | None) -> None:
+        """Let an audiobook or episode resume at the position just set, without a rewind."""
+        media_item = queue_item.media_item if queue_item else None
+        if not isinstance(media_item, Audiobook | PodcastEpisode):
+            return
+        if media_item.resume_position_timestamp is not None:
+            media_item.resume_position_timestamp = None
+            queue_data.items_cache_dirty = True
 
     async def _only_enqueues_by_default(
         self,

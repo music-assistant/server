@@ -25,6 +25,9 @@ from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant.constants import ATTR_MIXED_IN, ATTR_SOURCE_PINNED, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
+    REWIND_FULL_PAUSE,
+    REWIND_MIN_PAUSE,
+    REWIND_MIN_SECONDS,
     RUNNING_LOW_ITEMS,
     ArtistOrder,
 )
@@ -284,6 +287,22 @@ def find_dynamic_source(queue_data: PlayerQueueData) -> MediaItemType | None:
 def has_dynamic_source(source_items: list[MediaItemType]) -> bool:
     """Return True if any source supplies its own on-demand track feed (the queue is dynamic)."""
     return any(is_dynamic_source(item) for item in source_items)
+
+
+def rewind_seconds(paused_for: float, max_rewind: int, grows_with_pause: bool) -> float:
+    """
+    Return how many seconds to rewind on resume.
+
+    :param paused_for: The length of the pause in seconds.
+    :param max_rewind: The seconds to rewind; 0 never rewinds.
+    :param grows_with_pause: Rewind less after a pause of under an hour.
+    """
+    if max_rewind <= 0 or paused_for < REWIND_MIN_PAUSE:
+        return 0
+    if not grows_with_pause:
+        return max_rewind
+    min_rewind = min(REWIND_MIN_SECONDS, max_rewind)
+    return min_rewind + (max_rewind - min_rewind) * min(1, paused_for / REWIND_FULL_PAUSE)
 
 
 def build_queue_item(

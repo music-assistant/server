@@ -996,6 +996,18 @@ playing. A gap between two player updates counts for at most the report interval
 so an offline player or a clock set back adds no time. The session moves with the queue to another
 player.
 
+A user can let their audiobooks and episodes rewind a little when they resume (the
+`rewind_on_resume` preference, in seconds). A pause of under a minute does not rewind. With the
+`rewind_grows_with_pause` preference the rewind grows from 5 seconds after a minute to the full
+amount after an hour, without it every longer pause rewinds by the full amount. Both are scaled by
+the playback speed. The pause counts from `resume_position_timestamp` of the media item: the time
+of the stored progress, or of the last pause or stop in the queue. That time is cleared once the
+item starts or plays, so neither a second try after a refused start nor a stream that restarts
+after an announcement rewinds again. A seek while paused clears it too, and it is not set for an
+explicit start position or chapter. A player that is still paused plays on without a rewind,
+which only shows when the pause timeout is raised to over a minute. The stored progress itself
+does not change.
+
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.
 

@@ -111,6 +111,7 @@ async def test_resume_uses_the_visible_library_copy(
     resume = await music_mass.music.get_resume_position(book, userid=user.user_id, pinned=pinned)
 
     assert resume == (False, expected)
+    assert book.resume_position_timestamp == NEW
     selected, skipped = (second, first) if expected == 50_000 else (first, second)
     accounts[selected.provider_instance].get_resume_position.assert_awaited_once_with(
         selected.item_id, MediaType.AUDIOBOOK

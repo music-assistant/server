@@ -76,6 +76,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_impersonated_user,
 )
 from music_assistant.helpers.compare import compare_item_ids
+from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import serialize_to_json
 from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.provider_access import exact_provider
@@ -1361,6 +1362,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         )
 
         is_playing = is_current_item and queue.state == PlaybackState.PLAYING
+        if is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
+            # one rewind per pause: a stream that restarts from here on is not a resume
+            media_item.resume_position_timestamp = None
 
         if record_play and self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
             self.logger.debug(
@@ -1573,10 +1577,12 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 else None,
             )
         )
-        if not is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
+        if isinstance(media_item, Audiobook | PodcastEpisode) and not is_playing:
             # a later pass over the queue resumes from this, not from the enqueue-time bookmark
             media_item.fully_played = fully_played
             media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
+            media_item.resume_position_timestamp = utc()
+            queue_data.items_cache_dirty = True
         if fully_played and not is_playing:
             if credit_album := self._claim_album_credit(queue_data, item_to_report):
                 self.mass.create_task(
