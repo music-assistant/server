@@ -24,10 +24,12 @@ are subclasses that replace how a folder is listed and how a file is read.
 A sync walks the whole folder and reads only the files that are new or changed since the last
 sync, by the checksum stored on the track's provider mapping. The tags of a music file make the
 track, its album and its artists; the file path is the track's id. An album is identified by its
-folder when a folder matches the album name, otherwise by its album artist and name. An artist is
-matched to a folder of the same name where there is one. `album.nfo`, `artist.nfo` and the images
-in those folders add metadata, and a change to one of them reads its album again. The album of a
-changed file is written to the library once per album, after the sync has read all its files.
+folder when a folder matches the album name, otherwise by its album artist and name. The album
+carries the audio format of the file it was parsed from, which tells two folders of one album
+apart (a stereo and a 5.1 copy). An artist is matched to a folder of the same name where there is
+one. `album.nfo`, `artist.nfo` and the images in those folders add metadata, and a change to one
+of them reads its album again. The album of a changed file is written to the library once per
+album, after the sync has read all its files.
 
 A track whose file is not found when it plays is marked unavailable. The next sync that finds the
 file marks it available again, also when the file itself did not change.

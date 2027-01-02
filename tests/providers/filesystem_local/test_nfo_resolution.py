@@ -1622,6 +1622,7 @@ async def test_parse_album_scans_folder_once_when_track_dir_equals_album_dir() -
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     await provider._parse_album(track_path="Artist/CAT-1234/t1.mp3", track_tags=tags)
 
@@ -1676,6 +1677,7 @@ async def test_parse_album_never_enriches_from_the_losing_candidate_folders_own_
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(track_path="Artist/CAT-1234/t1.mp3", track_tags=tags)
 
@@ -1727,6 +1729,7 @@ async def test_parse_album_artist_resolves_from_ancestor_nfo_while_album_stays_s
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(track_path="Artist/CAT-1234/t1.mp3", track_tags=tags)
 
@@ -1763,6 +1766,7 @@ async def test_parse_album_artist_resolves_from_ancestor_name_while_album_stays_
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(
         track_path="Music/The Artist/CAT-1234/t1.mp3", track_tags=tags
@@ -1803,6 +1807,7 @@ async def test_parse_album_exact_folder_match_skips_nfo_resolution() -> None:
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(track_path="Artist/My Album/t1.mp3", track_tags=tags)
 
@@ -1849,6 +1854,7 @@ async def test_parse_album_validated_nfo_outranks_a_relaxed_date_prefix_match() 
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(
         track_path="Artist/RealAlbumFolder/2025-03-14 My Album/t1.mp3", track_tags=tags
@@ -1892,6 +1898,7 @@ async def test_parse_album_malformed_nfo_falls_through_to_relaxed_date_prefix_ma
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(
         track_path="Artist/2025-03-14 My Album/t1.mp3", track_tags=tags
@@ -1935,6 +1942,7 @@ async def test_parse_album_relaxed_match_never_trusts_a_folder_the_nfo_tier_reje
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        bit_rate=None,
     )
     album = await provider._parse_album(
         track_path="Artist/2025-03-14 My Album/t1.mp3", track_tags=tags
@@ -1984,6 +1992,7 @@ def _missing_album_artist_tags() -> Any:
         disc=None,
         track=None,
         is_compilation=False,
+        bit_rate=None,
     )
 
 
