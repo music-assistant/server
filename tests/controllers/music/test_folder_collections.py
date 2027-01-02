@@ -514,6 +514,58 @@ async def test_playing_a_series_finishes_a_nested_one_first(
     assert by_author.item.name == "Book 4"
 
 
+async def test_playing_an_author_follows_the_nested_order(mass: MusicAssistant) -> None:
+    """The books of a nested series play at its place in the larger one."""
+    arc = MediaItemCollection(
+        title="Arc",
+        parents=["Saga"],
+        provider_instance=ACCOUNT_A,
+        sequence="1",
+        parent_sequences=["2"],
+    )
+    # by name, the nested book is listed first
+    for name, entry in (
+        ("Arc book", arc),
+        (
+            "First book",
+            MediaItemCollection(title="Saga", provider_instance=ACCOUNT_A, sequence="1"),
+        ),
+        ("Last book", MediaItemCollection(title="Saga", provider_instance=ACCOUNT_A, sequence="3")),
+    ):
+        await mass.music.audiobooks.add_item_to_library(_item(Audiobook, name, [entry]))
+    books = await mass.music.audiobooks.library_items(summary=False)
+    resolver = MediaResolver(MagicMock(mass=mass))
+
+    with patch.object(mass.music.artists, "audiobooks", AsyncMock(return_value=books)):
+        played = await resolver.get_author_narrator_audiobooks(MagicMock(), None)
+
+    assert [x.name for x in books] == ["Arc book", "First book", "Last book"]
+    assert [x.name for x in played] == ["First book", "Arc book", "Last book"]
+
+
+async def test_nested_series_sorts_like_a_flat_one(mass: MusicAssistant) -> None:
+    """A nested series orders its numbers and texts the way the database orders a series."""
+    for sequence in ("10a", "01", "1-3", "2", "b", "1e1", "9", None):
+        entries = [
+            MediaItemCollection(title="Flat", sequence=sequence),
+            MediaItemCollection(
+                title="Arc",
+                parents=["Saga"],
+                provider_instance=ACCOUNT_A,
+                sequence=sequence,
+                parent_sequences=["1"],
+            ),
+        ]
+        await mass.music.audiobooks.add_item_to_library(
+            _item(Audiobook, f"Book {sequence}", entries)
+        )
+
+    flat = await mass.music.audiobooks.get_collection("audiobook___Flat")
+    saga = await mass.music.audiobooks.get_collection(f"audiobook___{ACCOUNT_A}___Saga")
+
+    assert [x.name for x in flatten_collection(saga.items)] == [x.name for x in flat.items]
+
+
 async def test_collection_stored_without_a_type_is_a_series(mass: MusicAssistant) -> None:
     """An entry an older server stored is shown as the series it is."""
     await mass.music.audiobooks.add_item_to_library(
