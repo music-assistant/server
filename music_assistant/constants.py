@@ -1091,6 +1091,8 @@ ATTR_PLAY_ACTION_IN_PROGRESS: Final[str] = "play_action_in_progress"
 ATTR_IDLE_SINCE: Final[str] = "idle_since"
 # a queue item the managed pool mixed into a dynamic queue
 ATTR_MIXED_IN: Final[str] = "mixed_in"
+# a queue item whose play request asked for the copy its origin pins it to
+ATTR_SOURCE_PINNED: Final[str] = "source_pinned"
 # the title a queue item shows on displays instead of its own details
 ATTR_SHOWN_AS: Final[str] = "shown_as"
 

@@ -255,7 +255,7 @@ A live source (`MediaType.AUDIO_SOURCE`) is audio a plugin delivers as it happen
 
 A library track often has several copies: a local file, the same track on one or more streaming services, another account of the same service. `_get_stream_details` builds the candidates in `SourceSelection.get_streamdetail_candidates` (`source_selection.py`): each available mapping is expanded to the instances that can serve it (the mapped instance, then the other accounts of the same streaming catalog) and narrowed to the music sources the playback user may use. Of a streaming service those are the accounts closest to the user (`helpers/provider_access.py`): their own, else the ones shared with them by name, else the ones shared with all. `rank_stream_sources` (`stream_sources.py`, pure, no provider calls) then orders them, and `request_streamdetails` tries them in that order:
 
-1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from.
+1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from, and so does an item whose copy the play request asked for (marked `source_pinned`).
 2. **Local first**: in the `prefer_local` mode, a non-streaming source (files, Plex, Subsonic, ...) before a streaming service.
 3. **Own accounts**: the playback user's own music sources before shared ones.
 4. **Channels**: a copy whose channels fit the playback target before one that does not. On a target that plays more than two channels that is a copy with more than two, on any other target a copy with at most two. So a lossy 5.1 copy plays before a lossless stereo one on a 5.1 player, and the stereo copy plays on a stereo player even when the 5.1 one is of a better quality. A copy whose channel count its provider does not report counts as stereo.
@@ -270,7 +270,7 @@ What the target plays is read from the player of the queue at each selection (`S
 - A copy whose channels do not fit the playback target is no upgrade while another copy does fit.
 - A copy of unknown format is not taken to be below the threshold, and its format is learned when it streams.
 - It is the only setting that relaxes the pin, local first and the own-account preference; a source the playback user may not use never serves them.
-- Audiobooks and podcast episodes are left out.
+- Audiobooks and podcast episodes are left out, and so is an item whose copy the play request asked for.
 - When the first copy of a library track is still below the threshold after that pass, the other streaming services are searched for a match, at most once per queue item and within one `STREAM_SLOT_MATCH_TIMEOUT` for the whole search, and the candidates are ranked again.
   - The search runs when an item's stream details are resolved, in practice the first time: for the item playback starts on that delays its start, for the items after it that is the next-track preparation, while the item before it plays.
   - A reselection around a source at its stream limit does not search for a better copy.
