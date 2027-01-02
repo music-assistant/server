@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.media_items import AudioFormat, MediaItemPalette
 
 from music_assistant.controllers.player_queues.state import ReportedPosition
@@ -28,6 +28,7 @@ from music_assistant.controllers.streams.visualizer import (
     VisualizerMessage,
     VisualizerReset,
     VisualizerSource,
+    VisualizerTrack,
     VisualizerType,
 )
 from music_assistant.controllers.streams.visualizer.tap import (
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
 PCM_FORMAT = AudioFormat(sample_rate=44100, bit_depth=16, channels=2)
 FRAMES_PER_SECOND = 44100 // WAVE_SAMPLES
 IDLE_POLL_SECONDS = "music_assistant.controllers.streams.visualizer.tap.IDLE_POLL_SECONDS"
+ANALYSIS_RETRY_SECONDS = "music_assistant.controllers.streams.visualizer.tap.ANALYSIS_RETRY_SECONDS"
 SERVER_NOW_US = "music_assistant.controllers.streams.visualizer.tap.server_now_us"
 
 
@@ -90,9 +92,9 @@ def _stereo_pcm(mono_values: list[int], *, dangling_sample: bool = False) -> byt
 
 
 def _source() -> VisualizerSource:
-    """Return a source in an inert server, that schedules no beats."""
+    """Return a source in an inert server, that looks for no analysis."""
     source = VisualizerSource(Mock(), Mock())
-    source._schedule_beats = Mock()  # type: ignore[method-assign]
+    source._schedule_analysis = Mock()  # type: ignore[method-assign]
     # no player, so a palette sync has nothing to fan out
     source.mass.players.get_player = Mock(return_value=None)  # type: ignore[method-assign]
     source.mass.player_queues.reported_position = Mock(return_value=None)  # type: ignore[method-assign]
@@ -102,9 +104,10 @@ def _source() -> VisualizerSource:
     return source
 
 
-def _item(loudness: float | None = None) -> Mock:
-    """Return a queue item, with its loudness in LUFS when that is known."""
-    return Mock(queue_item_id="item-1", streamdetails=Mock(loudness=loudness))
+def _item(loudness: float | None = None, item_id: str = "item-1") -> Mock:
+    """Return a track of 200 seconds in a queue, with its loudness in LUFS when that is known."""
+    streamdetails = Mock(loudness=loudness, media_type=MediaType.TRACK)
+    return Mock(queue_item_id=item_id, duration=200, streamdetails=streamdetails)
 
 
 def _buffer(**fields: Any) -> Mock:
@@ -559,8 +562,10 @@ def test_a_player_that_started_later_moves_all_that_is_scheduled(clock: Mock) ->
     cursor = source._align(tap, None, item, 5.0, _buffer())
     wave = _wave(clock.return_value + 1_000_000)
     beat = VisualizerFrame(VisualizerType.BEAT, clock.return_value + 9_000_000, b"\x01")
+    track = VisualizerTrack(start_us=clock.return_value - 5_000_000, bpm=128.0)
     tap.release([wave])
     tap.beats.append(beat)
+    tap.track = track
     tap.held.append((10, _audio()))
     messages = _watch(tap)
     # asked to play 5 seconds ago, and heard since 4.4 seconds
@@ -569,6 +574,7 @@ def test_a_player_that_started_later_moves_all_that_is_scheduled(clock: Mock) ->
     assert cursor.playhead() == pytest.approx(4.4)
     assert messages == [
         VisualizerReset(playing=True, sample_rate=44100),
+        replace(track, start_us=clock.return_value - 4_400_000),
         replace(wave, timestamp_us=wave.timestamp_us + 600_000),
         replace(beat, timestamp_us=beat.timestamp_us + 600_000),
     ]
@@ -747,13 +753,13 @@ async def test_the_start_of_a_track_is_seen_when_its_player_starts_late(clock: M
     assert len(heard_at) >= 4 * FRAMES_PER_SECOND
 
 
-def test_schedule_beats_rebuilds_from_cached_analysis() -> None:
+def test_schedule_analysis_rebuilds_from_cached_analysis() -> None:
     """A re-anchor of an item whose analysis is cached reschedules in place, without a task."""
     source = VisualizerSource(Mock(), Mock())
     tap = Tap("player-1")
-    tap.beats_analysis = ("item-1", AudioAnalysisData(beats=[1.0, 2.0], downbeats=[1.0]))
+    tap.analysis = ("item-1", AudioAnalysisData(beats=[1.0, 2.0], downbeats=[1.0]))
     anchor_us = server_now_us()
-    source._schedule_beats(tap, Mock(queue_item_id="item-1"), _cursor(anchor_us=anchor_us))
+    source._schedule_analysis(tap, _item(), _cursor(anchor_us=anchor_us))
     source.mass.create_task.assert_not_called()  # type: ignore[attr-defined]
     # the downbeat flag survives the rebuild
     assert tap.beats == [
@@ -762,13 +768,13 @@ def test_schedule_beats_rebuilds_from_cached_analysis() -> None:
     ]
 
 
-def test_fan_out_beats_scales_media_time_by_speed() -> None:
+def test_beats_scale_media_time_by_speed() -> None:
     """At 2x a beat at media second 2 sounds one wall-clock second after the anchor."""
     source = VisualizerSource(Mock(), Mock())
     tap = Tap("player-1")
     anchor_us = server_now_us()
     cursor = _cursor(anchor_us=anchor_us, speed=2.0)
-    source._fan_out_beats(tap, AudioAnalysisData(beats=[2.0]), cursor)
+    source._fan_out_analysis(tap, _item(), AudioAnalysisData(beats=[2.0]), cursor)
     assert [beat.timestamp_us for beat in tap.beats] == [anchor_us + 1_000_000]
 
 
@@ -778,9 +784,9 @@ def test_a_beat_that_seemed_past_is_due_again_when_the_timeline_moves_later() ->
     source = _source()
     tap = Tap("player-1")
     messages = _watch(tap, VisualizerType.BEAT)
-    item = Mock(queue_item_id="item-1")
+    item = _item()
     cursor = source._align(tap, None, item, 2.0, _buffer())
-    source._fan_out_beats(tap, AudioAnalysisData(beats=[0.5, 1.5, 2.5]), cursor)
+    source._fan_out_analysis(tap, item, AudioAnalysisData(beats=[0.5, 1.5, 2.5]), cursor)
     assert len(_frames(messages, VisualizerType.BEAT)) == 1
     messages.clear()
     source._align(tap, cursor, item, 2.0, _buffer(), reported=ReportedPosition(1.0, 0))
@@ -788,28 +794,28 @@ def test_a_beat_that_seemed_past_is_due_again_when_the_timeline_moves_later() ->
     assert [f.timestamp_us for f in _frames(messages, VisualizerType.BEAT)] == expected
 
 
-def test_reset_cancels_an_in_flight_beat_hydration() -> None:
+def test_reset_cancels_an_in_flight_hydration() -> None:
     """A timeline reset stops a pending hydration from landing beats for a dead track."""
     tap = Tap("player-1")
     task = Mock()
-    tap.beats_task = task
+    tap.analysis_task = task
     tap.reset(VisualizerReset(playing=False, sample_rate=None))
     task.cancel.assert_called_once()
-    assert tap.beats_task is None
+    assert tap.analysis_task is None
 
 
-def test_schedule_beats_does_not_serve_another_item_from_cache() -> None:
+def test_schedule_analysis_does_not_serve_another_item_from_cache() -> None:
     """A cached analysis belongs to one item; any other item hydrates freshly."""
     source = VisualizerSource(Mock(), Mock())
-    source._hydrate_beats = Mock()  # type: ignore[method-assign]
+    source._hydrate_analysis = Mock()  # type: ignore[method-assign]
     tap = Tap("player-1")
-    tap.beats_analysis = ("item-1", AudioAnalysisData(beats=[1.0]))
-    source._schedule_beats(tap, Mock(queue_item_id="item-2"), _cursor())
+    tap.analysis = ("item-1", AudioAnalysisData(beats=[1.0]))
+    source._schedule_analysis(tap, _item(item_id="item-2"), _cursor())
     source.mass.create_task.assert_called_once()  # type: ignore[attr-defined]
     assert not tap.beats
 
 
-async def test_hydrate_beats_caches_the_fetched_analysis() -> None:
+async def test_hydrate_analysis_caches_the_fetched_analysis() -> None:
     """The fetched analysis is kept on the tap so the next re-anchor skips the query."""
     source = VisualizerSource(Mock(), Mock())
     analysis = AudioAnalysisData(beats=[1.0])
@@ -817,10 +823,49 @@ async def test_hydrate_beats_caches_the_fetched_analysis() -> None:
         return_value=analysis
     )
     tap = Tap("player-1")
+    _watch(tap, VisualizerType.BEAT)
     cursor = _cursor(anchor_us=server_now_us())
-    await source._hydrate_beats(tap, Mock(queue_item_id="item-1"), cursor)
-    assert tap.beats_analysis == ("item-1", analysis)
+    await source._hydrate_analysis(tap, _item(), cursor)
+    assert tap.analysis == ("item-1", analysis)
     assert len(tap.beats) == 1
+
+
+async def test_an_analysis_is_waited_for_until_it_is_there() -> None:
+    """It needs all audio of the track, which takes minutes when that outgrows the buffer."""
+    source = VisualizerSource(Mock(), Mock())
+    analysis = AudioAnalysisData(rms_energy=[1.0])
+    fetch = AsyncMock(side_effect=[*[None] * 200, analysis])
+    source.mass.streams.audio_analysis.get_audio_analysis = fetch  # type: ignore[method-assign]
+    tap = Tap("player-1")
+    messages = _watch(tap, VisualizerType.TRACK)
+    with patch(ANALYSIS_RETRY_SECONDS, 0):
+        await source._hydrate_analysis(tap, _item(), _cursor(anchor_us=5))
+    assert messages == [VisualizerTrack(start_us=5, duration=200, energy=b"\xff")]
+
+
+@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.PODCAST_EPISODE])
+async def test_only_a_track_waits_for_an_analysis(media_type: MediaType) -> None:
+    """Anything else never gets one, and a station plays for hours."""
+    source = VisualizerSource(Mock(), Mock())
+    fetch = AsyncMock(return_value=None)
+    source.mass.streams.audio_analysis.get_audio_analysis = fetch  # type: ignore[method-assign]
+    tap = Tap("player-1")
+    _watch(tap, VisualizerType.TRACK)
+    item = _item()
+    item.streamdetails.media_type = media_type
+    async with asyncio.timeout(1):
+        await source._hydrate_analysis(tap, item, _cursor())
+    fetch.assert_not_awaited()
+
+
+async def test_nothing_waits_for_an_analysis_once_nobody_is_left() -> None:
+    """The last subscriber can drop out on the very message that starts a timeline."""
+    source = VisualizerSource(Mock(), Mock())
+    fetch = AsyncMock(return_value=None)
+    source.mass.streams.audio_analysis.get_audio_analysis = fetch  # type: ignore[method-assign]
+    async with asyncio.timeout(1):
+        await source._hydrate_analysis(Tap("player-1"), _item(), _cursor())
+    fetch.assert_not_awaited()
 
 
 async def test_beats_that_come_after_a_move_are_on_the_moved_timeline(clock: Mock) -> None:
@@ -834,14 +879,80 @@ async def test_beats_that_come_after_a_move_are_on_the_moved_timeline(clock: Moc
     source = _source()
     source.mass.streams.audio_analysis.get_audio_analysis = analyse  # type: ignore[method-assign]
     tap = Tap("player-1")
-    item = Mock(queue_item_id="item-1")
+    _watch(tap, VisualizerType.BEAT)
+    item = _item()
     cursor = source._align(tap, None, item, 5.0, _buffer())
-    hydrating = asyncio.create_task(source._hydrate_beats(tap, item, cursor))
+    hydrating = asyncio.create_task(source._hydrate_analysis(tap, item, cursor))
     await asyncio.sleep(0)
     source._align(tap, cursor, item, 5.0, _buffer(), reported=ReportedPosition(4.0, 0))
     analysed.set()
     await hydrating
     assert [beat.timestamp_us for beat in tap.beats] == [clock.return_value + 5_000_000]
+
+
+def test_what_is_known_of_a_track_comes_with_the_moment_it_started(clock: Mock) -> None:
+    """The curves are brought to bytes, and the analysis knows the length best."""
+    source = VisualizerSource(Mock(), Mock())
+    tap = Tap("player-1")
+    tap.analysis = (
+        "item-1",
+        AudioAnalysisData(
+            duration=215.3,
+            bpm=128.0,
+            beats_per_bar=3,
+            key="F#",
+            mode="minor",
+            rms_energy=[0.0, 0.5, 1.0],
+            band_rms_low=[0.0, 0.1, 0.2],
+            vocal_activity=[1.0, 0.0, 0.75],
+        ),
+    )
+    messages = _watch(tap)
+    source._align(tap, None, _item(), 5.0, _buffer())
+    assert messages == [
+        VisualizerReset(playing=True, sample_rate=44100),
+        VisualizerTrack(
+            start_us=clock.return_value - 5_000_000,
+            duration=215.3,
+            bpm=128.0,
+            beats_per_bar=3,
+            key="F#",
+            mode="minor",
+            energy=bytes([0, 128, 255]),
+            bass=bytes([0, 26, 51]),
+            vocals=bytes([255, 0, 191]),
+        ),
+    ]
+
+
+@pytest.mark.parametrize("speed", [1.0, 2.0])
+def test_what_was_known_ends_where_another_item_starts(clock: Mock, speed: float) -> None:
+    """Until its analysis is there, only the length of an item is known, at any speed."""
+    source = VisualizerSource(Mock(), Mock())
+    source._hydrate_analysis = Mock()  # type: ignore[method-assign]
+    tap = Tap("player-1")
+    tap.analysis = ("item-1", AudioAnalysisData(bpm=128.0))
+    messages = _watch(tap, VisualizerType.TRACK)
+    source._align(tap, None, _item(item_id="item-2"), 10.0, _buffer(), speed)
+    started_us = clock.return_value - int(10_000_000 / speed)
+    assert messages == [
+        VisualizerReset(playing=True, sample_rate=44100),
+        VisualizerTrack(start_us=started_us, duration=200 / speed),
+    ]
+
+
+@pytest.mark.usefixtures("clock")
+def test_nothing_is_known_of_a_station() -> None:
+    """A live stream has no start and no length, also when its timeline moves."""
+    source = VisualizerSource(Mock(), Mock())
+    source._hydrate_analysis = Mock()  # type: ignore[method-assign]
+    tap = Tap("player-1")
+    messages = _watch(tap, VisualizerType.TRACK)
+    station = _buffer(is_live_stream=True, reader_start=98)
+    cursor = source._align(tap, None, _item(), 5.0, station)
+    source._align(tap, cursor, _item(), 5.0, station, reported=ReportedPosition(4.0, 0))
+    timeline = [VisualizerReset(playing=True, sample_rate=44100), VisualizerTrack()]
+    assert messages == timeline * 2
 
 
 async def test_a_second_is_rendered_once_all_of_it_is_within_the_lead() -> None:
@@ -1071,7 +1182,7 @@ async def test_subscribers_share_one_reader_that_stops_with_the_last() -> None:
 
 
 async def test_a_subscriber_that_joins_gets_what_is_still_ahead() -> None:
-    """The timeline comes first, then the frames and beats of the asked types and the colors."""
+    """The timeline comes first, then all of the asked types that is still of use."""
     source = _source()
     source.mass.create_task = Mock()  # type: ignore[method-assign]
     source.subscribe("player-1", set(VisualizerType), Mock())
@@ -1083,14 +1194,16 @@ async def test_a_subscriber_that_joins_gets_what_is_still_ahead() -> None:
     beat = VisualizerFrame(VisualizerType.BEAT, now_us + 60_000_000, b"\x01")
     peak = VisualizerFrame(VisualizerType.PEAK, now_us + 1_000_000, b"\x01")
     colors = VisualizerColors({"primary": [1, 2, 3]})
+    track = VisualizerTrack(start_us=now_us, bpm=128.0)
     tap.reset(clear)
     tap.ring.extend((wave, peak))
     tap.beats.extend((heard, beat))
     tap.colors = colors
+    tap.track = track
 
     everything: list[VisualizerMessage] = []
     source.subscribe("player-1", set(VisualizerType), everything.append)
-    assert everything == [clear, wave, peak, beat, colors]
+    assert everything == [clear, track, wave, peak, beat, colors]
     some: list[VisualizerMessage] = []
     source.subscribe("player-1", {VisualizerType.PEAK}, some.append)
     assert some == [clear, peak]
@@ -1141,6 +1254,7 @@ async def test_the_tap_tells_when_the_player_stops() -> None:
     messages = _watch(tap)
     _play(source, _buffer(), 0.0)
     cursor = await source._read_once(tap, None)
+    tap.track = VisualizerTrack(bpm=128.0)
     source.mass.player_queues.get_active_queue = Mock(  # type: ignore[method-assign]
         return_value=Mock(state=PlaybackState.PAUSED)
     )
@@ -1152,7 +1266,7 @@ async def test_the_tap_tells_when_the_player_stops() -> None:
         VisualizerReset(playing=True, sample_rate=44100),
         VisualizerReset(playing=False, sample_rate=None),
     ]
-    assert tap.timeline is None
+    assert not tap.scheduled()
     assert not tap.held
 
 
