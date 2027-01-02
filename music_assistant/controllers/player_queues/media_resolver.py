@@ -695,11 +695,11 @@ class MediaResolver:
         books_with_collection: dict[str, set[str]] = {}  # book_item_id: {collection_ids}
         for book in audiobooks:
             for media_item_collection in book.metadata.collections or []:
+                # the outermost series has the order of all those nested in it
                 collection_item_id = get_collection_item_id(
-                    media_item_collection.title,
+                    [*media_item_collection.parents, media_item_collection.title][0],
                     MediaType.AUDIOBOOK,
                     media_item_collection.provider_instance,
-                    media_item_collection.parents,
                 )
                 if collection_item_id not in collection_item_ids:
                     collection_item_ids.append(collection_item_id)
