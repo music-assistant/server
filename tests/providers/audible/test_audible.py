@@ -3,7 +3,7 @@
 import json
 import logging
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -25,6 +25,7 @@ from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.audible import Audibleprovider
 from music_assistant.providers.audible.audible_helper import (
+    CACHE_CATEGORY_FINISHED,
     AudibleHelper,
     cached_authenticator_from_file,
     evict_cached_authenticator,
@@ -37,6 +38,7 @@ def mass_mock() -> AsyncMock:
     mass = AsyncMock()
     mass.http_session = AsyncMock()
     mass.cache.get = AsyncMock(return_value=None)
+    mass.cache.get_all = AsyncMock(return_value={})
     mass.cache.set = AsyncMock()
     return mass
 
@@ -53,13 +55,15 @@ def audible_client_mock() -> AsyncMock:
 @pytest.fixture
 def helper(mass_mock: AsyncMock, audible_client_mock: AsyncMock) -> AudibleHelper:
     """Return an AudibleHelper instance."""
-    return AudibleHelper(
+    audible_helper = AudibleHelper(
         mass=mass_mock,
         client=audible_client_mock,
         provider_domain="audible",
         provider_instance="audible_test",
         provider=MagicMock(),
     )
+    audible_helper.throttler.throttler.rate_limit = 1000
+    return audible_helper
 
 
 @pytest.fixture
@@ -154,6 +158,324 @@ async def test_series_are_parsed_from_the_library_listing(helper: AudibleHelper)
     ]
     assert standalone is not None
     assert standalone.metadata.collections == []
+
+
+def _audible_get(
+    library: list[dict[str, Any]], positions: dict[str, tuple[int, datetime | None]]
+) -> AsyncMock:
+    """Return a mock of the Audible client's get for a library and its last heard positions."""
+
+    async def get(path: str, **kwargs: Any) -> dict[str, Any]:
+        if path == "library":
+            return {"items": library if kwargs["page"] == 1 else []}
+        return {
+            "asin_last_position_heard_annots": [
+                {
+                    "asin": asin,
+                    "last_position_heard": {
+                        "position_ms": positions[asin][0] * 1000,
+                        "last_updated": str(positions[asin][1]) if positions[asin][1] else None,
+                    },
+                }
+                for asin in kwargs["asins"].split(",")
+                if asin in positions
+            ]
+        }
+
+    return AsyncMock(side_effect=get)
+
+
+def _library_item(asin: str, **progress: Any) -> dict[str, Any]:
+    """Return an Audible library item of a book that runs for 100 minutes."""
+    return {
+        "asin": asin,
+        "title": asin,
+        "content_delivery_type": "SinglePartBook",
+        "runtime_length_min": 100,
+        **progress,
+    }
+
+
+@pytest.mark.parametrize(
+    ("progress", "position", "known", "finished_hour", "expected"),
+    [
+        ({}, 600, False, None, (None, None)),
+        ({"percent_complete": 10}, 600, False, None, (False, 600000)),
+        ({"percent_complete": 99}, 5950, False, None, (True, None)),
+        ({"percent_complete": 10}, None, False, None, (None, None)),
+        ({"percent_complete": 0}, 0, True, None, (False, 0)),
+        ({"is_finished": True}, 5800, True, 9, (True, None)),
+        ({"is_finished": True}, 600, True, None, (True, None)),
+        ({"is_finished": True}, 600, True, 10, (True, None)),
+        ({"is_finished": True}, 600, True, 9, (False, 600000)),
+    ],
+    ids=[
+        "not-started",
+        "started",
+        "at-the-end",
+        "position-not-answered",
+        "reset-in-the-app",
+        "finished",
+        "marked-finished-in-the-app",
+        "not-heard-since-finished",
+        "second-listen",
+    ],
+)
+async def test_library_carries_the_listening_progress(
+    helper: AudibleHelper,
+    mass_mock: AsyncMock,
+    audible_client_mock: AsyncMock,
+    progress: dict[str, Any],
+    position: int | None,
+    known: bool,
+    finished_hour: int | None,
+    expected: tuple[bool | None, int | None],
+) -> None:
+    """The library lists what was started, finished or reset in the Audible app."""
+    heard_at = datetime(2027, 1, 1, 10, tzinfo=UTC)
+    mass_mock.music.get_playlog_provider_item_ids.return_value = (
+        [(MediaType.AUDIOBOOK, "book_1")] if known else []
+    )
+    finish_times = (
+        {"book_1": heard_at.replace(hour=finished_hour).timestamp()} if finished_hour else {}
+    )
+    mass_mock.cache.get_all.side_effect = lambda **kwargs: (
+        finish_times if kwargs["category"] == CACHE_CATEGORY_FINISHED else {}
+    )
+    audible_client_mock.get = _audible_get(
+        [_library_item("book_1", **progress)],
+        {} if position is None else {"book_1": (position, heard_at)},
+    )
+
+    (book,) = [book async for book in helper.get_library()]
+
+    assert (book.fully_played, book.resume_position_ms) == expected
+    assert book.resume_position_timestamp == (None if expected == (None, None) else heard_at)
+
+
+async def test_positions_are_looked_up_in_batches_until_one_fails(
+    helper: AudibleHelper, mass_mock: AsyncMock, audible_client_mock: AsyncMock
+) -> None:
+    """A failed lookup keeps the books and the positions already known."""
+    mass_mock.music.get_playlog_provider_item_ids.return_value = []
+    asins = [f"book_{number}" for number in range(5)]
+    answer = _audible_get(
+        [_library_item(asin, percent_complete=10) for asin in asins],
+        dict.fromkeys(asins, (600, None)),
+    )
+    lookups: list[str] = []
+
+    async def get(path: str, **kwargs: Any) -> Any:
+        if path != "library":
+            lookups.append(kwargs["asins"])
+            if len(lookups) == 2:
+                raise audible.exceptions.NotResponding
+        return await answer(path, **kwargs)
+
+    audible_client_mock.get.side_effect = get
+    with patch("music_assistant.providers.audible.audible_helper.LAST_POSITIONS_BATCH_SIZE", 2):
+        books = [book async for book in helper.get_library()]
+
+    assert lookups == ["book_0,book_1", "book_2,book_3"]
+    assert [(book.item_id, book.resume_position_ms) for book in books] == [
+        ("book_0", 600000),
+        ("book_1", 600000),
+        ("book_2", None),
+        ("book_3", None),
+        ("book_4", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("finished", "first_position", "first_progress"),
+    [(False, 600, (False, 600)), (True, 5990, (True, 0)), (True, 600, (True, 0))],
+    ids=["started", "finished", "marked-finished-in-the-app"],
+)
+async def test_sync_and_music_assistant_keep_the_newest_progress(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    music_mass: MusicAssistant,
+    finished: bool,
+    first_position: int,
+    first_progress: tuple[bool, int],
+) -> None:
+    """Progress moves both ways by its time, and an unplayed book stays unplayed."""
+    await music_mass.cache._setup_database()
+    provider.mass = helper.mass = music_mass
+    provider.helper = helper
+    helper._acr_cache[("book_1", MediaType.AUDIOBOOK)] = "acr"
+    listener = User(user_id="listener", username="listener", role=UserRole.USER)
+    now = datetime.now(UTC)
+    positions: dict[str, tuple[int, datetime | None]] = {}
+    audible_client_mock.get = _audible_get(
+        [_library_item("book_1", is_finished=finished, percent_complete=10)], positions
+    )
+
+    async def sync(position: int, heard_at: datetime) -> tuple[bool, int] | None:
+        """Sync with the given position on Audible, and return the stored progress."""
+        positions["book_1"] = (position, heard_at)
+        await provider._sync_library_audiobooks()
+        rows = await music_mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS)
+        assert len(rows) <= 1
+        return (rows[0]["fully_played"], rows[0]["seconds_played"]) if rows else None
+
+    auth = music_mass.webserver.auth
+    with (
+        patch.object(auth, "list_users", AsyncMock(return_value=[listener])),
+        patch.object(auth, "get_user", AsyncMock(return_value=listener)),
+    ):
+        heard_at = now - timedelta(hours=3)
+        assert await sync(first_position, heard_at) == first_progress
+        assert await sync(first_position, heard_at) == first_progress
+
+        book = await music_mass.music.audiobooks.get_library_item_by_prov_id(
+            "book_1", provider.instance_id
+        )
+        assert book
+        with patch(
+            "music_assistant.controllers.music.controller.exact_provider", return_value=provider
+        ):
+            # a finished book starts over, although Audible still holds a position
+            assert await music_mass.music.get_resume_position(book, userid=listener.user_id) == (
+                finished,
+                first_progress[1] * 1000,
+            )
+        await music_mass.music.mark_item_played(
+            book,
+            fully_played=False,
+            seconds_played=1200,
+            userid=listener.user_id,
+            progress_timestamp=int((now - timedelta(hours=2)).timestamp()),
+        )
+        assert await sync(first_position, heard_at) == (False, 1200)
+        # Music Assistant's own position, as reported to Audible
+        assert await sync(1200, now - timedelta(hours=2)) == (False, 1200)
+        # listened on in the Audible app
+        heard_at = now - timedelta(hours=1)
+        assert await sync(1800, heard_at) == (False, 1800)
+
+        await music_mass.music.mark_item_unplayed(book, userid=listener.user_id)
+        await provider.on_played(MediaType.AUDIOBOOK, "book_1", False, 0, book)
+        assert await sync(1800, heard_at) is None
+        with pytest.raises(NotImplementedError):
+            await provider.get_resume_position("book_1", MediaType.AUDIOBOOK)
+        # Audible took over the reset
+        assert await sync(0, datetime.now(UTC)) is None
+        assert await sync(300, datetime.now(UTC)) == (False, 300)
+
+
+async def test_sync_tells_a_first_finish_from_a_second_listen(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    music_mass: MusicAssistant,
+) -> None:
+    """A started book is in progress until it is finished, and again when it is heard later."""
+    await music_mass.cache._setup_database()
+    provider.mass = helper.mass = music_mass
+    provider.helper = helper
+    listener = User(user_id="listener", username="listener", role=UserRole.USER)
+    now = datetime.now(UTC)
+    item = _library_item("book_1", percent_complete=10)
+    positions: dict[str, tuple[int, datetime | None]] = {}
+    audible_client_mock.get = _audible_get([item], positions)
+
+    async def sync(position: int, heard_at: datetime, *, finished: bool) -> list[str]:
+        """Sync with the given state on Audible, and return the books in progress."""
+        positions["book_1"] = (position, heard_at)
+        item["is_finished"] = finished
+        await provider._sync_library_audiobooks()
+        return [book.name for book in await music_mass.music.in_progress_items(all_users=True)]
+
+    auth = music_mass.webserver.auth
+    with (
+        patch.object(auth, "list_users", AsyncMock(return_value=[listener])),
+        patch.object(auth, "get_user", AsyncMock(return_value=listener)),
+        patch.object(
+            music_mass.music, "get_active_provider_instances", return_value=[provider.instance_id]
+        ),
+    ):
+        heard_at = now - timedelta(hours=4)
+        assert await sync(600, heard_at, finished=False) == ["book_1"]
+        # a newer position keeps it listed
+        heard_at = now - timedelta(hours=3)
+        assert await sync(900, heard_at, finished=False) == ["book_1"]
+        # marked as finished in the app, which leaves the position as it is
+        assert await sync(900, heard_at, finished=True) == []
+        assert await sync(900, heard_at, finished=True) == []
+        # listened to again
+        heard_at = now - timedelta(hours=2)
+        assert await sync(1200, heard_at, finished=True) == ["book_1"]
+        # no longer finished in the app, and then finished for the first time again
+        heard_at = now - timedelta(hours=1)
+        assert await sync(1500, heard_at, finished=False) == ["book_1"]
+        assert await sync(1500, heard_at, finished=True) == []
+
+
+async def test_second_listen_after_finishing_in_music_assistant(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    music_mass: MusicAssistant,
+) -> None:
+    """A book finished in Music Assistant can be started again before the next sync."""
+    await music_mass.cache._setup_database()
+    provider.mass = helper.mass = music_mass
+    provider.helper = helper
+    helper._acr_cache[("book_1", MediaType.AUDIOBOOK)] = "acr"
+    item = _library_item("book_1", is_finished=True)
+    await provider.on_played(
+        MediaType.AUDIOBOOK, "book_1", True, 6000, helper._parse_audiobook(item)
+    )
+    heard_at = datetime.now(UTC) + timedelta(minutes=10)
+    audible_client_mock.get = _audible_get([item], {"book_1": (600, heard_at)})
+
+    (book,) = [book async for book in helper.get_library()]
+
+    assert (book.fully_played, book.resume_position_ms) == (False, 600000)
+
+
+async def test_listening_to_a_book_that_was_marked_as_finished_unheard(
+    helper: AudibleHelper, audible_client_mock: AsyncMock, music_mass: MusicAssistant
+) -> None:
+    """A book marked as finished without a position is in progress once it is heard."""
+    await music_mass.cache._setup_database()
+    helper.mass = music_mass
+    positions: dict[str, tuple[int, datetime | None]] = {}
+    audible_client_mock.get = _audible_get([_library_item("book_1", is_finished=True)], positions)
+    assert [book.fully_played async for book in helper.get_library()] == [None]
+
+    positions["book_1"] = (600, datetime.now(UTC) + timedelta(minutes=10))
+    (book,) = [book async for book in helper.get_library()]
+
+    assert (book.fully_played, book.resume_position_ms) == (False, 600000)
+
+
+@pytest.mark.parametrize(
+    ("fully_played", "is_playing", "expected_positions"),
+    [(False, False, [0]), (True, False, []), (False, True, [])],
+    ids=["marked-unplayed", "finished-without-duration", "just-started"],
+)
+async def test_only_an_unplayed_book_is_reset_on_audible(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    mass_mock: AsyncMock,
+    audible_client_mock: AsyncMock,
+    fully_played: bool,
+    is_playing: bool,
+    expected_positions: list[int],
+) -> None:
+    """Position 0 reaches Audible only when the book was marked as unplayed."""
+    provider.helper = helper
+    helper._acr_cache[("book_1", MediaType.AUDIOBOOK)] = "acr"
+    book = helper._parse_audiobook(_library_item("book_1"))
+
+    await provider.on_played(MediaType.AUDIOBOOK, "book_1", fully_played, 0, book, is_playing)
+
+    sent = [call.kwargs["body"]["position_ms"] for call in audible_client_mock.put.await_args_list]
+    assert sent == expected_positions
+    assert mass_mock.cache.set.await_count == len(expected_positions)
 
 
 async def test_sync_adds_series_to_an_existing_book(
