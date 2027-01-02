@@ -49,6 +49,7 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    Audiobook,
     AudioFormat,
     BrowseFolder,
     Genre,
@@ -218,7 +219,7 @@ if TYPE_CHECKING:
     from music_assistant_models.api import SortOptionInfo
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
-    from music_assistant_models.media_items import Audiobook, AudioSource
+    from music_assistant_models.media_items import AudioSource
 
     from music_assistant import MusicAssistant
     from music_assistant.controllers.music.media.base import MediaControllerBase
@@ -2219,6 +2220,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self.mass.metadata.update_metadata(library_item, force_refresh=True)
         if isinstance(library_item, Artist):
             library_item = await self.artists.get_merged_library_item(library_item)
+        elif isinstance(library_item, Audiobook):
+            # the metadata update puts the folders of all accounts on it, also hidden ones
+            library_item = await self.audiobooks.get_library_item(library_item.item_id)
         # the item's listings (album tracks, ...) are assembled anew from here on, after
         # every change the refresh made
         await invalidate_listings(self.mass, library_item)

@@ -4,7 +4,7 @@ from collections import defaultdict
 from collections.abc import Container, Iterable, Iterator, Sequence
 from contextlib import suppress
 from operator import itemgetter
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 from urllib.parse import quote, unquote
 
 from music_assistant_models.enums import MediaType
@@ -12,6 +12,7 @@ from music_assistant_models.media_items import (
     MediaCollection,
     MediaItem,
     MediaItemCollection,
+    Playlist,
     UniqueList,
 )
 
@@ -70,6 +71,14 @@ def get_collection_path_from_item_id(
 def get_collection_item_media_type_from_item_id(collection_item_id: str) -> MediaType:
     """Get media_type of items in a collection."""
     return MediaType(collection_item_id.split(COLLECTION_ITEM_ID_SEPARATOR, maxsplit=1)[0].lower())
+
+
+def is_playlist_folder(item: object) -> TypeGuard[MediaCollection[Playlist]]:
+    """Return whether an item is a folder of playlists."""
+    return (
+        isinstance(item, MediaCollection)
+        and get_collection_item_media_type_from_item_id(item.item_id) == MediaType.PLAYLIST
+    )
 
 
 def merge_collections(
