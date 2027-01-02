@@ -948,6 +948,7 @@ class MetadataEnrichmentMixin:
         unique_keys: set[str] = set()
         prov_images: UniqueList[MediaItemImage] | None = None
         series_source: Audiobook | None = None
+        series_found = False
         source_missing = False
         for prov_mapping in sorted(
             audiobook.provider_mappings, key=lambda x: x.priority, reverse=True
@@ -973,10 +974,14 @@ class MetadataEnrichmentMixin:
                 # a provider miss hands back the stored library item, which is not fresh
                 if (
                     prov_item.provider != "library"
-                    and not (series_source and series_source.metadata.collections)
+                    and not series_found
                     and prov_item.metadata.collections is not None
                 ):
                     series_source = prov_item
+                    # the folders of an account say nothing about the series
+                    series_found = any(
+                        x.provider_instance is None for x in prov_item.metadata.collections
+                    )
                 audiobook.metadata.update(prov_item.metadata)
                 if audiobook.publisher is None and prov_item.publisher:
                     audiobook.publisher = prov_item.publisher

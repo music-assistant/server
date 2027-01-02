@@ -39,7 +39,6 @@ from music_assistant_models.media_items import (
     Audiobook,
     BrowseFolder,
     ItemMapping,
-    MediaCollection,
     MediaItemType,
     PlayableMediaItemType,
     Playlist,
@@ -97,7 +96,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from music_assistant.helpers.audio import get_probed_duration, store_probed_duration
 from music_assistant.helpers.collections import (
     flatten_collection,
-    get_collection_item_media_type_from_item_id,
+    is_playlist_folder,
 )
 from music_assistant.helpers.provider_access import (
     playback_sources,
@@ -1125,11 +1124,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         requested = media_from_dict(requested)
                         self.logger.debug("Converted to: %s", type(requested))
                     media_item = await self._resolve_play_media_entry(requested, playback_user)
-                    if (
-                        isinstance(media_item, MediaCollection)
-                        and get_collection_item_media_type_from_item_id(media_item.item_id)
-                        == MediaType.PLAYLIST
-                    ):
+                    if is_playlist_folder(media_item):
                         # a folder plays as if each of its playlists was requested
                         entries[:0] = dict.fromkeys(flatten_collection(media_item.items))
                         continue
