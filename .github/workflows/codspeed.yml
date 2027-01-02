@@ -63,7 +63,7 @@ jobs:
         run: uv pip install --system --index-strategy unsafe-best-match . .[test] -r requirements_all.txt
 
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c  # v5.8.0
+        uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16  # v5.8.3
         with:
           mode: simulation
           # tests/benchmarks/ holds only deterministic pure-function benchmarks, so their
