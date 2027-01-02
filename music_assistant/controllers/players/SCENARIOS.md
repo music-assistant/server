@@ -1694,7 +1694,8 @@ stopped group plays as well when the group is played while that track is looked 
 Next or a Previous goes to is not left behind for a track that is added either. The end of a long
 pause, which stops a speaker, waits for a track that loads, but not longer for a track that is only
 added. The next track that the server starts by itself waits as well: it never takes the place of
-what a user picked.
+what a user picked. A track that took the only stream of its service over from another speaker, which
+stopped for it, is not ended by a command on that speaker.
 
 - End-to-end: **possible with** a music provider in the lab that holds a track back for a while.
 - Proven by:
@@ -1703,6 +1704,7 @@ what a user picked.
   - `test_loading_start.py::test_a_request_that_adds_its_tracks_leaves_a_next_alone`
   - `test_loading_start.py::test_the_end_of_a_long_pause_leaves_a_track_alone_that_loads`
   - `test_loading_start.py::test_a_track_that_is_added_does_not_make_a_pause_last_longer`
+  - `test_loading_start.py::test_a_command_on_a_speaker_that_gave_up_its_stream_leaves_the_track_that_took_it_alone`
 
 ### BUSY-24 · A command ends a play request that still looks up its tracks
 

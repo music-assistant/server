@@ -3394,15 +3394,20 @@ class PlayerQueuesController(
         return [action for _, action in earlier if player_id in action.player_ids]
 
     @contextmanager
-    def _as_play_action(self, player_id: str) -> Iterator[PlayAction]:
-        """Let later commands drop what the block starts, also before it has its turn."""
+    def _as_play_action(self, player_id: str | None) -> Iterator[PlayAction]:
+        """
+        Let later commands drop what the block starts, also before it has its turn.
+
+        :param player_id: The player the block can start playback on, None when it starts nothing.
+        """
         task = asyncio.current_task()
+        player_ids = set() if player_id is None else {player_id}
         if (action := self._play_actions.get(task)) is not None:
             # a part of the command that runs in this task
-            action.player_ids.add(player_id)
+            action.player_ids |= player_ids
             yield action
             return
-        action = self._play_actions[task] = PlayAction({player_id})
+        action = self._play_actions[task] = PlayAction(player_ids)
         try:
             yield action
         finally:

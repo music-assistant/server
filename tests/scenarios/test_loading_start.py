@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
     from music_assistant_models.player_queue import PlayerQueue
+    from music_assistant_models.queue_item import QueueItem
 
     from .harness import FakeProtocol, Scenario
 
@@ -865,6 +866,49 @@ async def test_a_play_on_the_leader_leaves_a_pick_on_a_member_alone(
     await pick
     assert _played(den)[-1] == THIRD_TRACK_URI
     assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
+
+
+@pytest.mark.parametrize("command", ["stop", "pause", "play index"])
+async def test_a_command_on_a_speaker_that_gave_up_its_stream_leaves_the_track_that_took_it_alone(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """Kitchen's track loads on once it took the only stream of its service from the paused Den."""
+    _den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    scenario.expect_log("does not support enqueueing")
+    await scenario.play(den_id)
+    await scenario.idle()
+    await players.cmd_pause(den_id)
+    await scenario.idle()
+    den_queue_id = queues.queue_id_for(den_id)
+    load = queues._load_item
+
+    async def _take_over_and_load(queue_item: QueueItem, **kwargs: Any) -> None:
+        if queue_item.queue_id != den_queue_id:
+            await queues.take_over_stream_slot("test", queue_item.queue_id)
+            await asyncio.sleep(LOAD_TIME)
+        await load(queue_item, **kwargs)
+
+    monkeypatch.setattr(queues, "_stream_slot_to_take_over", lambda *_: den_queue_id)
+    monkeypatch.setattr(queues, "_load_item", _take_over_and_load)
+    kitchen.commands.clear()
+    pick = await scenario.command(
+        queues.play_media(kitchen_id, THIRD_TRACK_URI, QueueOption.REPLACE)
+    )
+    await scenario.advance(5)
+    assert not pick.done()
+    assert _plays(scenario, den_id)[0] == PlaybackState.IDLE
+    sent = await scenario.command(
+        {
+            "stop": lambda: players.cmd_stop(den_id),
+            "pause": lambda: players.cmd_pause(den_id),
+            "play index": lambda: queues.play_index(den_id, 0),
+        }[command]()
+    )
+    await scenario.advance(LOAD_TIME)
+    await sent
+    await pick
+    assert _played(kitchen) == [THIRD_TRACK_URI]
 
 
 @pytest.mark.parametrize("step", ["request", "track"])

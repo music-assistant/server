@@ -92,7 +92,7 @@ class _PlayActionHost(Protocol):
 
     def _in_place_of_step(self, queue_id: str) -> AbstractContextManager[None]: ...
 
-    def _as_play_action(self, player_id: str) -> AbstractContextManager[PlayAction]: ...
+    def _as_play_action(self, player_id: str | None) -> AbstractContextManager[PlayAction]: ...
 
     def _show_play_action(
         self, queue_id: str, *, while_playing: bool = False
@@ -176,7 +176,11 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             # the action shows on a queue that does not play from the start of its wait for
             # players to start up; once it holds the locks it shows by itself
             with (
-                self._as_play_action(player_id) as play_action,
+                # what runs as is starts nothing by itself: a stop, also of another player for
+                # the action it is a part of, or the loading of a play request
+                self._as_play_action(
+                    None if switched_off == SwitchedOffAction.RUN else player_id
+                ) as play_action,
                 ExitStack() as in_place_of_step,
                 ExitStack() as waiting,
             ):

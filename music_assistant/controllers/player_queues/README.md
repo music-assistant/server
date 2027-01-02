@@ -377,19 +377,20 @@ to go to waits for a request that adds items and goes to those. It does nothing 
 plays, as it is not meant for the new items. A play, a resume and a seek wait for the start, as they
 play the same item, and so does what the server plays on by itself.
 
-A command that can start playback (`PlayAction`) is known from its arrival, by the players it is
-for, so it also gives way while it still looks something up or waits for its turn. A command takes
-the place of those that arrived before it, never of a later one: of two picks the last one plays,
-however long their lookups take. Only a play, a resume, a seek, a next and a previous leave a start
-that still waits in place. A request that only enqueues its media starts nothing and is never
-dropped. One without an option does what the default for its media type says. Its media names that
-type, so it is known from its arrival as well whether it starts something, and on which queue. The
-player is only powered on, and the access to a group only asked for, once an item is found. Only a
-request that mixes types or plays a plain url has to wait for the lookup of its first item. Until
-then it gives way like one that plays (`RequestDropped`), and when it turns out to only enqueue, its
-media still goes in, behind the command that took its place. Filling the managed pool of a queue
-that becomes dynamic is not broken off, as the queue has its new sources by then: the request goes
-on to the end of that, and then starts nothing.
+A command that can start playback (`PlayAction`) is known from its arrival, by the players it can
+start playback on, so it also gives way while it still looks something up or waits for its turn.
+Another player that it only stops, such as the one whose stream slot it takes over, is none of
+those. A command takes the place of those that arrived before it, never of a later one: of two picks
+the last one plays, however long their lookups take. Only a play, a resume, a seek, a next and a
+previous leave a start that still waits in place. A request that only enqueues its media starts
+nothing and is never dropped. One without an option does what the default for its media type says.
+Its media names that type, so it is known from its arrival as well whether it starts something, and
+on which queue. The player is only powered on, and the access to a group only asked for, once an
+item is found. Only a request that mixes types or plays a plain url has to wait for the lookup of
+its first item. Until then it gives way like one that plays (`RequestDropped`), and when it turns
+out to only enqueue, its media still goes in, behind the command that took its place. Filling the
+managed pool of a queue that becomes dynamic is not broken off, as the queue has its new sources by
+then: the request goes on to the end of that, and then starts nothing.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
