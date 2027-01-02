@@ -64,6 +64,12 @@ divergence point.
   lifetime.  Replaced with a `with warnings.catch_warnings(): warnings.filterwarnings("ignore")`
   block inside `load_clap()`, which restores the original filter state when the method returns.
 
+**Checkpoint loaded memory-mapped:**
+- `clap_wrapper.py::load_clap` — `torch.load(..., mmap=True)`. Reason: the checkpoint
+  file holds the text branch (530 MB) next to the audio branch (128 MB). Read whole, all
+  of it sits in memory for the moment of loading, also when the text encoder is skipped.
+  Memory-mapped, only the weights the model takes are read from disk.
+
 **transformers v5 compatibility:**
 - `clap_wrapper.py::preprocess_text` — `tokenizer.encode_plus(text=ttext, ...)`
   → `tokenizer(ttext, ...)`. Reason: `encode_plus()` was *removed* (not just
