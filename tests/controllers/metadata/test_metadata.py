@@ -11,6 +11,8 @@ from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ProviderFeature, ProviderSharing, ProviderType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
+    MediaItemLyrics,
+    MediaItemLyricsLine,
     MediaItemMetadata,
     MediaItemPalette,
     ProviderMapping,
@@ -356,6 +358,43 @@ async def test_track_lyrics_returns_lrc_in_plain_field_immediately(
         result = await metadata_controller.get_track_lyrics(track)
 
     assert result == ("[00:01.00]sync", "[00:01.00]sync")
+    first.get_track_metadata.assert_awaited_once()
+    second.get_track_metadata.assert_not_awaited()
+
+
+async def test_track_lyrics_answers_two_items_when_word_lyrics_exist(
+    metadata_controller: MetaDataController,
+    mass_minimal: MusicAssistant,
+) -> None:
+    """The answer stays a (lyrics, lrc_lyrics) pair for a track that has word-level lyrics."""
+    mass_minimal.music = MusicController(mass_minimal)
+    document = MediaItemLyrics(lines=[MediaItemLyricsLine(text="line", start=1.0)])
+    provider = _lyrics_provider(
+        MediaItemMetadata(lyrics="line", lrc_lyrics="[00:01.00]line", word_lyrics=[document])
+    )
+    track = create_track("spotify", "t1")
+
+    with patch.object(mass_minimal, "get_providers", return_value=[provider]):
+        result = await metadata_controller.get_track_lyrics(track)
+
+    assert result == ("line", "[00:01.00]line")
+
+
+async def test_track_word_lyrics_returns_the_word_lyrics_of_a_provider(
+    metadata_controller: MetaDataController,
+    mass_minimal: MusicAssistant,
+) -> None:
+    """Word-level lyrics from a provider end the lookup and are returned as-is."""
+    mass_minimal.music = MusicController(mass_minimal)
+    document = MediaItemLyrics(lines=[MediaItemLyricsLine(text="line", start=1.0)])
+    first = _lyrics_provider(MediaItemMetadata(word_lyrics=[document]))
+    second = _lyrics_provider(MediaItemMetadata(lrc_lyrics="[00:01.00]line"))
+    track = create_track("spotify", "t1")
+
+    with patch.object(mass_minimal, "get_providers", return_value=[first, second]):
+        result = await metadata_controller.get_track_word_lyrics(track)
+
+    assert result == [document]
     first.get_track_metadata.assert_awaited_once()
     second.get_track_metadata.assert_not_awaited()
 

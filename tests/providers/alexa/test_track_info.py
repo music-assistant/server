@@ -156,3 +156,63 @@ async def test_same_metadata_for_a_new_queue_item_is_uploaded_again(
     assert skill_api.await_count == 1
     await _upload(player, PlayerMedia(uri="y", title="Same", queue_item_id="item-3"))
     assert skill_api.await_count == 2
+
+
+async def test_a_track_that_did_not_reach_the_skill_is_uploaded_again(
+    alexa: tuple[AlexaPlayer, AsyncMock, MagicMock],
+) -> None:
+    """A failed upload does not count as sent: the next update of the same track sends it."""
+    player, skill_api, _queue = alexa
+    player._last_stream_url = "http://ma/flow/1.mp3"
+    track = PlayerMedia(uri="y", title="Track", queue_item_id="item-2")
+    skill_api.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await _upload(player, track)
+    skill_api.side_effect = None
+    await _upload(player, track)
+    assert skill_api.await_count == 2
+
+
+async def test_a_failed_upload_leaves_a_newer_track_as_sent(
+    alexa: tuple[AlexaPlayer, AsyncMock, MagicMock],
+) -> None:
+    """An upload that fails after the next track went out does not make that one go out again."""
+    player, skill_api, _queue = alexa
+    player._last_stream_url = "http://ma/flow/1.mp3"
+    newer = PlayerMedia(uri="z", title="Newer", queue_item_id="item-3")
+
+    async def _fail_after_the_newer(*_args: Any, **_kwargs: Any) -> None:
+        skill_api.side_effect = None
+        await _upload(player, newer)
+        raise TimeoutError
+
+    skill_api.side_effect = _fail_after_the_newer
+    with pytest.raises(TimeoutError):
+        await _upload(player, PlayerMedia(uri="y", title="Track", queue_item_id="item-2"))
+    await _upload(player, newer)
+    assert skill_api.await_count == 2
+
+
+@pytest.mark.parametrize("stream", ["flow", "single"])
+async def test_the_track_follows_the_start_of_a_continuous_stream(
+    alexa: tuple[AlexaPlayer, AsyncMock, MagicMock], stream: str
+) -> None:
+    """The skill gets the track of a continuous stream, also when it is the one before a seek."""
+    player, skill_api, _queue = alexa
+    track = PlayerMedia(uri="x", title="Track", queue_item_id="item-2", duration=225)
+    call_later = cast("MagicMock", player.mass.call_later)
+    for start in range(2):
+        url = f"http://ma/{stream}/{start}.mp3"
+        cast("MagicMock", player.mass.streams).resolve_stream_url.return_value = url
+        await player.play_media(PlayerMedia(uri="x", title="Told", queue_item_id="item-2"))
+        assert _last_payload(skill_api)["title"] == "Told"
+        timers = [
+            x for x in call_later.call_args_list if x.args[1] == player.on_player_media_updated
+        ]
+        if stream == "single":
+            assert timers == []
+            continue
+        assert len(timers) == start + 1
+        await _upload(player, track)
+        payload = _last_payload(skill_api)
+        assert (payload["title"], payload["streamUrl"]) == ("Track", url)

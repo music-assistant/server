@@ -27,6 +27,8 @@ from music_assistant.controllers.statistics.base import (
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
+    PLAY_HISTORY_EXCLUDED_CTE,
+    PLAY_HISTORY_HIDDEN_FILTER,
     PLAYED_ITEM_KEY_COLUMNS,
     PLAYED_ITEM_MAPPING_JOIN,
     PROVIDER_MAPPING_JOIN,
@@ -50,6 +52,7 @@ class RankingsMixin(_StatisticsBase):
         timezone: str = "UTC",
         users: list[str] | None = None,
         all_users: bool = False,
+        latest_first: bool = False,
     ) -> list[TopItemResult]:
         """
         Get most played items in a time period.
@@ -60,13 +63,15 @@ class RankingsMixin(_StatisticsBase):
         :param timezone: IANA timezone for calendar boundaries; defaults to UTC.
         :param users: User ids or usernames whose plays are combined; defaults to the current user.
         :param all_users: Combine the plays of every user, instead of the given users.
+        :param latest_first: Order by the latest play instead of the number of plays; ignored for
+            albums and artists.
         """
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
         limit = validate_statistics_limit(limit)
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
         return await self._get_top_items(
-            media_type, user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, limit
+            media_type, user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, limit, latest_first
         )
 
     @api_command("statistics/genre_distribution", required_scope=Scope.LIBRARY_READ)
@@ -196,6 +201,7 @@ class RankingsMixin(_StatisticsBase):
                         AND play_history.item_id = candidate_keys.item_id
                     WHERE play_history.userid IN :user_ids
                         AND play_history.media_type = :media_type
+                        AND {PLAY_HISTORY_HIDDEN_FILTER}
                     GROUP BY play_history.provider, play_history.item_id, play_history.media_type
                 ), normalized_history AS (
                     SELECT
@@ -231,7 +237,8 @@ class RankingsMixin(_StatisticsBase):
         # Resolve the request as well as history so a provider URI and the library
         # item shown in rankings have the same count.
         query = f"""
-            WITH requested_item AS (
+            WITH {PLAY_HISTORY_EXCLUDED_CTE},
+            requested_item AS (
                 SELECT
                     COALESCE(CAST(provider_mappings.item_id AS TEXT), :item_id) AS item_id,
                     CASE
@@ -276,11 +283,12 @@ class RankingsMixin(_StatisticsBase):
         cutoff_timestamp: float,
         end_timestamp: float,
         limit: int,
+        latest_first: bool = False,
     ) -> list[TopItemResult]:
         """Return the most played items of the given users in [cutoff, end)."""
         if media_type == MediaType.ARTIST:
             query = f"""
-                WITH {TRACK_ARTISTS_CTE}
+                WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}
                 SELECT
                     item_id,
                     provider,
@@ -299,7 +307,7 @@ class RankingsMixin(_StatisticsBase):
             }
         elif media_type == MediaType.ALBUM:
             query = f"""
-                WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}
+                WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}
                 SELECT
                     CAST(item_id AS TEXT) AS item_id,
                     'library' AS provider,
@@ -319,12 +327,14 @@ class RankingsMixin(_StatisticsBase):
             }
         else:
             query = f"""
-                WITH played_pairs AS (
+                WITH {PLAY_HISTORY_EXCLUDED_CTE},
+                played_pairs AS (
                     SELECT
                         provider,
                         item_id,
                         media_type,
                         COUNT(*) AS play_count,
+                        MAX(timestamp) AS last_played,
                         MAX(name) AS name,
                         MAX(image) AS image
                     FROM {DB_TABLE_PLAY_HISTORY}
@@ -332,12 +342,14 @@ class RankingsMixin(_StatisticsBase):
                         AND media_type = :media_type
                         AND timestamp >= :cutoff_timestamp
                         AND timestamp < :end_timestamp
+                        AND {PLAY_HISTORY_HIDDEN_FILTER}
                     GROUP BY provider, item_id, media_type
                 ), normalized_history AS (
                     SELECT
                         {PLAYED_ITEM_KEY_COLUMNS},
                         played_pairs.media_type,
                         played_pairs.play_count,
+                        played_pairs.last_played,
                         played_pairs.name,
                         played_pairs.image
                     FROM played_pairs
@@ -352,7 +364,8 @@ class RankingsMixin(_StatisticsBase):
                     SUM(play_count) AS play_count
                 FROM normalized_history
                 GROUP BY item_id, provider, media_type
-                ORDER BY play_count DESC, provider, item_id
+                ORDER BY {"MAX(last_played)" if latest_first else "play_count"} DESC,
+                    provider, item_id
             """
             params = {
                 "user_ids": user_ids,
@@ -390,7 +403,7 @@ class RankingsMixin(_StatisticsBase):
     ) -> list[DistributionItem]:
         """Return the plays per genre of the given users in [cutoff, end)."""
         query = f"""
-            WITH {TRACK_HISTORY_CTE}
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_HISTORY_CTE}
             SELECT
                 genres.item_id,
                 genres.name,
@@ -429,7 +442,7 @@ class RankingsMixin(_StatisticsBase):
     ) -> list[DistributionItem]:
         """Return the plays per release decade of the given users in [cutoff, end)."""
         query = f"""
-            WITH {TRACK_HISTORY_CTE}, track_decades AS (
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_HISTORY_CTE}, track_decades AS (
                 SELECT album_tracks.track_id, MIN(albums.year) AS year
                 FROM {DB_TABLE_ALBUM_TRACKS} as album_tracks
                 INNER JOIN {DB_TABLE_ALBUMS} as albums

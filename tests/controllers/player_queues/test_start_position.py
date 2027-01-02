@@ -83,4 +83,5 @@ async def test_a_start_position_needs_one_item_it_can_start(
         )
 
     played = ctrl._handle_play_media.await_args
-    assert (played.args[-1] if played else None) == played_at
+    # followed by whether the request pins the source
+    assert (played.args[-2] if played else None) == played_at

@@ -374,11 +374,14 @@ The SyncGroupPlayer has limited base features but inherits additional capabiliti
 - `POWER` - Only when the user assigns the Fake power control (the group forms on play and dissolves on stop, so an explicit power toggle is opt-in)
 
 ### Features from Sync Leader (when active)
+- `ACCURATE_TIME` - Playback position accurate enough for word-by-word lyrics
 - `ENQUEUE` - Queue next track
 - `GAPLESS_PLAYBACK` - Seamless track transitions
 - `MULTI_DEVICE_DSP` - DSP processing
 
-These commands are only ever forwarded to the sync leader, so a member cannot add them.
+`ACCURATE_TIME` is a capability the group reports only while its active sync leader does, never
+when the group is dormant. The remaining features are capabilities of the sync leader, and the
+commands behind them are only ever forwarded to it, so a member cannot add them.
 
 ### Features from Members
 - `VOLUME_SET` - Volume control

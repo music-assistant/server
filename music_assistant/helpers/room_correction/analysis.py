@@ -160,19 +160,22 @@ def analyze_spot(
     :param faded_before: The pilots faded before the sweeps at the last attempt of this spot.
     """
     spec = schedule.spec
-    rec: FloatArray = np.asarray(recording, dtype=np.float64).reshape(-1)
-    if (issue := unusable_recording(rec, 0)) is not None:
+    samples = np.asarray(recording).reshape(-1)
+    if (issue := unusable_recording(samples, 0)) is not None:
         return _refused(spec, [issue])
-    if fs != spec.fs:
-        rec = sig.resample_poly(rec, spec.fs, fs)
-    result = _analyze_recording(rec, schedule, faded_before=faded_before)
+    # Each pass converts the recording itself, so no copy is held here for the rare second pass.
+    result = _analyze_recording(
+        _at_schedule_rate(samples, fs, spec), schedule, faded_before=faded_before
+    )
     rate_unsteady = result.pilot_gate.rate_spread_ppm > PILOT_RATE_SPREAD_MAX_PPM
     hiccup = any(i.code == "recording_hiccup" for i in result.issues)
     if not spec.pilots or not result.channels or not (rate_unsteady or hiccup):
         return result
     # Pilot levels that followed the steering stay unreadable after the warp, so that gate stands.
     warped = _analyze_recording(
-        _without_rate_steering(rec, schedule, list(result.channels)),
+        _without_rate_steering(
+            _at_schedule_rate(samples, fs, spec), schedule, list(result.channels)
+        ),
         schedule,
         result.pilot_gate if rate_unsteady else None,
         faded_before,
@@ -299,7 +302,15 @@ def _fdw_kernels(fs: int) -> tuple[FloatArray, ...]:
     return tuple(kernels)
 
 
-def _analyze_recording(
+def _at_schedule_rate(samples: npt.ArrayLike, fs: int, spec: ScheduleSpec) -> FloatArray:
+    """Return the `samples` recorded at `fs` as float64 at the schedule's sample rate."""
+    rec: FloatArray = np.asarray(samples, dtype=np.float64)
+    if fs != spec.fs:
+        rec = sig.resample_poly(rec, spec.fs, fs)
+    return rec
+
+
+def _analyze_recording(  # noqa: PLR0915
     rec: FloatArray, schedule: Schedule, gate: PilotGate | None = None, faded_before: bool = False
 ) -> SpotResult:
     """Analyze `rec` on the schedule's sample rate, with `gate` in place of the pilots' own."""
@@ -320,6 +331,8 @@ def _analyze_recording(
             )
         )
     hits = _detect_markers(rec, schedule, env=None if drops else env)
+    # as long as the recording, and of no use once the markers are found
+    del env
     skipped = _sweeps_to_skip(schedule, hits, drops, unplaced)
     # judged first, as a recording that ends early misses markers of speakers that did play
     if _ends_early(rec, schedule, hits):
@@ -367,18 +380,19 @@ def _analyze_recording(
         if gate is not None:
             pilot_gate, gain_db = gate, None
     gain = 1.0 if gain_db is None else 10 ** (gain_db / 20)
-    undone = rec / gain
+    # without a gain to undo the recording serves as it is, which saves a copy of it each time
+    undone = rec if gain_db is None else rec / gain
     if spec.pilots and (player := spec.channels[0]) in heard:
         # The band the pilots were taken out with also took the room's decay around them.
         first = _analyze_channels(undone, schedule, [player], clock, skipped)[0][player]
         undone = without_pilot_response(
-            recorded / gain,
+            recorded if gain_db is None else recorded / gain,
             schedule,
             first.arrival - round(IR_ONSET_S * spec.fs),
             clock.slope,
             first.decay_ir,
         )
-        rec = undone * gain
+        rec = undone if gain_db is None else undone * gain
     raw, channel_issues, phase_usable = _analyze_channels(undone, schedule, heard, clock, skipped)
     if gain_db is not None and any(i.code == "speaker_changed" for i in channel_issues):
         # The pilots traced the speaker's own change, which the other speaker never saw.

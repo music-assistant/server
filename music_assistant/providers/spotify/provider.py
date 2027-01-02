@@ -1296,9 +1296,7 @@ class SpotifyProvider(MusicProvider):
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return content details for the given track/episode/audiobook when it will be streamed."""
         if media_type == MediaType.AUDIOBOOK and self.audiobooks_supported:
-            chapters_data = await self._get_audiobook_chapters_data(item_id)
-            if not chapters_data:
-                raise MediaNotFoundError(f"No chapters found for audiobook {item_id}")
+            chapters_data = await self._get_playable_audiobook_chapters(item_id)
 
             # Calculate total duration and convert to seconds for StreamDetails
             total_duration_ms = sum(chapter.get("duration_ms", 0) for chapter in chapters_data)
@@ -2313,6 +2311,32 @@ class SpotifyProvider(MusicProvider):
         episode.fully_played = fully_played or None
         episode.resume_position_ms = position_ms if position_ms > 0 else None
 
+    async def _get_playable_audiobook_chapters(
+        self, prov_audiobook_id: str
+    ) -> list[dict[str, Any]]:
+        """
+        Get the raw chapter data of an audiobook this account may play.
+
+        :param prov_audiobook_id: Spotify audiobook ID.
+        :raises MediaNotFoundError: If Spotify lists no chapters for the audiobook.
+        :raises AudioError: If Spotify does not let this account play any of the chapters.
+        """
+        chapters_data = await self._get_audiobook_chapters_data(prov_audiobook_id)
+        if chapters_data and not _has_playable_chapter(chapters_data):
+            # the chapters are cached for long and the account may have gained access since
+            async with self.mass.cache.handle_refresh(True):
+                chapters_data = await self._get_audiobook_chapters_data(prov_audiobook_id)
+        if not chapters_data:
+            raise MediaNotFoundError(f"No chapters found for audiobook {prov_audiobook_id}")
+        if not _has_playable_chapter(chapters_data):
+            raise AudioError(
+                f"Audiobook {prov_audiobook_id} is not available with {self.name}",
+                translation_key="audiobook_not_playable",
+                translation_owner="provider.spotify",
+                translation_args=[self.name],
+            )
+        return chapters_data
+
     @use_cache()
     async def _get_audiobook_chapters_data(self, prov_audiobook_id: str) -> list[dict[str, Any]]:
         """
@@ -2849,6 +2873,11 @@ def _spotify_uri(streamdetails: StreamDetails) -> str:
     """Return the canonical Spotify URI of a track or podcast episode."""
     media_type = "episode" if streamdetails.media_type == MediaType.PODCAST_EPISODE else "track"
     return f"spotify:{media_type}:{streamdetails.item_id}"
+
+
+def _has_playable_chapter(chapters_data: list[dict[str, Any]]) -> bool:
+    """Return whether the account may play at least one of the given audiobook chapters."""
+    return any(chapter.get("is_playable", True) for chapter in chapters_data)
 
 
 def _count_added_on_top(

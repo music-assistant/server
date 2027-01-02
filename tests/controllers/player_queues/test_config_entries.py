@@ -279,13 +279,13 @@ def test_queue_config_smart_crossfade_with_analysis() -> None:
 
 
 @pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])
-def test_smart_crossfade_style_is_offered_where_the_analysis_is_used(per_queue: bool) -> None:
-    """Without analysis smart crossfade has one style only, so there is nothing to choose."""
+@pytest.mark.parametrize("smart_fades", [False, True])
+def test_smart_crossfade_style_is_offered_on_every_server(
+    per_queue: bool, smart_fades: bool
+) -> None:
+    """A style can be chosen with and without the analysis, for a queue and for all of them."""
     build = queue_config_entries if per_queue else core_config_entries
-    assert CONF_SMART_CROSSFADE_STYLE not in _by_key(
-        build(_mass(similar_tracks=True, smart_fades=False))
-    )
-    entries = build(_mass(similar_tracks=True, smart_fades=True))
+    entries = build(_mass(similar_tracks=True, smart_fades=smart_fades))
     keys = [entry.key for entry in entries]
     assert keys.index(CONF_SMART_CROSSFADE_STYLE) == keys.index(CONF_CROSSFADE_MODE) + 1
 

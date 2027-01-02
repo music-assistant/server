@@ -30,6 +30,7 @@ import music_assistant.controllers.streams.smart_fades.mixer as mixer_module
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.controllers.streams.smart_fades.fades import (
     CrossfadeTimingInfo,
+    FittedCrossFade,
     SmartCrossFade,
     SmartFade,
     SmartFadeNotApplicable,
@@ -40,6 +41,7 @@ from music_assistant.controllers.streams.smart_fades.filters import (
     GradualTimeStretchFilter,
     StreamingCrossfadeFilter,
 )
+from music_assistant.controllers.streams.smart_fades.fitting import FITTED_SECONDS
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.smart_fades.mixer import SmartFadesMixer
 from music_assistant.models.audio_analysis import AudioAnalysisData
@@ -56,6 +58,11 @@ SAMPLE_SIZE = PCM.pcm_sample_size  # bytes per second
 def _seconds(seconds: float) -> int:
     """Return the number of bytes that represent ``seconds`` of PCM audio."""
     return int(seconds * SAMPLE_SIZE)
+
+
+def _music(seconds: float, silence: float = 0) -> bytes:
+    """Return PCM audio at a constant level, with silence after it."""
+    return b"\x00\x10" * (_seconds(seconds) // 2) + bytes(_seconds(silence))
 
 
 def _streamdetails(item_id: str = "test", provider: str = "test") -> StreamDetails:
@@ -80,6 +87,7 @@ def _make_mixer(analysis_for: dict[str, AudioAnalysisData] | None = None) -> Sma
         return analysis_for.get(item_id)
 
     streams.audio_analysis.get_audio_analysis = AsyncMock(side_effect=_get_analysis)
+    streams.audio_analysis.get_running_loudness.return_value = None
     return SmartFadesMixer(streams)
 
 
@@ -519,15 +527,8 @@ class TestMixerBuild:
         )
 
     @pytest.mark.asyncio
-    async def test_smart_mode_falls_back_when_no_analysis(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """No audio analysis -> build() falls back to StandardCrossFade."""
-
-        async def identity_strip(audio_data: bytes, **_kwargs: object) -> bytes:
-            return audio_data  # no stripping — test pure timing math
-
-        monkeypatch.setattr(mixer_module, "strip_silence", identity_strip)
+    async def test_smart_mode_falls_back_when_no_analysis(self) -> None:
+        """No audio analysis -> build() falls back to a crossfade with a length of its own."""
         mixer = _make_mixer()
         fade = await mixer.build(
             fade_in_streamdetails=_streamdetails("in"),
@@ -536,26 +537,19 @@ class TestMixerBuild:
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
             with_analysis=True,
-            fade_out_data=b"\x00" * _seconds(45),
+            fade_out_data=_music(45),
             fade_in_bytes_len=_seconds(45),
         )
-        assert isinstance(fade, StandardCrossFade)
+        assert isinstance(fade, FittedCrossFade)
         timing = fade.timing_info
-        assert timing.crossfade_duration == pytest.approx(10.0)
+        assert timing.crossfade_duration == pytest.approx(FITTED_SECONDS)
         assert timing.fadein_trimmed_duration == 0.0
-        assert timing.pre_crossfade_duration == pytest.approx(35.0)
-        assert timing.post_crossfade_duration == pytest.approx(35.0)
+        assert timing.pre_crossfade_duration == pytest.approx(45 - FITTED_SECONDS)
+        assert timing.post_crossfade_duration == pytest.approx(45 - FITTED_SECONDS)
 
     @pytest.mark.asyncio
-    async def test_smart_mode_falls_back_when_analysis_missing_bpm(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Analysis present but missing bpm/beats -> falls back to standard."""
-
-        async def identity_strip(audio_data: bytes, **_kwargs: object) -> bytes:
-            return audio_data
-
-        monkeypatch.setattr(mixer_module, "strip_silence", identity_strip)
+    async def test_smart_mode_falls_back_when_analysis_missing_bpm(self) -> None:
+        """Analysis present but missing bpm/beats -> falls back to the fitted crossfade."""
         incomplete = AudioAnalysisData(duration=180.0, bpm=None, beats=None)
         mixer = _make_mixer({"out": incomplete, "in": incomplete})
         fade = await mixer.build(
@@ -565,10 +559,10 @@ class TestMixerBuild:
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
             with_analysis=True,
-            fade_out_data=b"\x00" * _seconds(30),
+            fade_out_data=_music(30),
             fade_in_bytes_len=_seconds(30),
         )
-        assert isinstance(fade, StandardCrossFade)
+        assert isinstance(fade, FittedCrossFade)
         assert fade.timing_info.fadein_trimmed_duration == 0.0
 
     @pytest.mark.asyncio
@@ -620,7 +614,7 @@ class TestMixerBuild:
             fade_in_bytes_len=_seconds(45),
         )
         assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == _seconds(3)
+        assert smart_fade.tail_trim_bytes == _seconds(3)
         timing = smart_fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(42.0)
 
@@ -647,13 +641,8 @@ class TestMixerBuild:
         assert isinstance(smart_fade, SmartCrossFade)
 
     @pytest.mark.asyncio
-    async def test_smart_fallback_to_standard_strips(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Smart mode without analysis falls back to standard — which must measure silence."""
-
-        async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
-            return audio_data[: -_seconds(5)]
-
-        monkeypatch.setattr(mixer_module, "strip_silence", fake_strip)
+    async def test_smart_fallback_leaves_out_trailing_silence(self) -> None:
+        """Smart mode without analysis falls back to a crossfade that ends where the music does."""
         mixer = _make_mixer(analysis_for={})  # no analysis available
         smart_fade = await mixer.build(
             fade_in_streamdetails=_streamdetails("b"),
@@ -662,11 +651,11 @@ class TestMixerBuild:
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
             with_analysis=True,
-            fade_out_data=b"\x00" * _seconds(45),
+            fade_out_data=_music(40, silence=5),
             fade_in_bytes_len=_seconds(45),
         )
-        assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == _seconds(5)
+        assert isinstance(smart_fade, FittedCrossFade)
+        assert smart_fade.tail_trim_bytes / SAMPLE_SIZE == pytest.approx(5, abs=0.05)
 
     @pytest.mark.asyncio
     async def test_smart_fallback_retains_an_audible_outgoing_vocal(
@@ -674,13 +663,9 @@ class TestMixerBuild:
     ) -> None:
         """Validated FireRed activity extends a fallback trim only within audible RMS energy."""
 
-        async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
-            return audio_data[: _seconds(30)]
-
         def fail_smart_build(*_args: object, **_kwargs: object) -> None:
             raise SmartFadeNotApplicable("forced fallback")
 
-        monkeypatch.setattr(mixer_module, "strip_silence", fake_strip)
         monkeypatch.setattr(SmartCrossFade, "build", fail_smart_build)
         outgoing = _with_vocal_activity(
             _analysis(
@@ -699,27 +684,23 @@ class TestMixerBuild:
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
             with_analysis=True,
-            fade_out_data=b"\x00" * _seconds(45),
+            fade_out_data=_music(30, silence=15),
             fade_in_bytes_len=_seconds(45),
         )
 
-        assert isinstance(fade, StandardCrossFade)
-        retained_seconds = (_seconds(45) - fade.trailing_silence_bytes) / SAMPLE_SIZE
+        assert isinstance(fade, FittedCrossFade)
+        retained_seconds = (_seconds(45) - fade.tail_trim_bytes) / SAMPLE_SIZE
         assert retained_seconds == pytest.approx(37.75, abs=1 / PCM.sample_rate)
 
     @pytest.mark.asyncio
     async def test_smart_fallback_invalid_vocal_data_matches_missing_data(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Missing and stale vocal metadata keep the exact standard silence trim."""
-
-        async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
-            return audio_data[: _seconds(30)]
+        """Missing and stale vocal metadata leave the end of the music where it is."""
 
         def fail_smart_build(*_args: object, **_kwargs: object) -> None:
             raise SmartFadeNotApplicable("forced fallback")
 
-        monkeypatch.setattr(mixer_module, "strip_silence", fake_strip)
         monkeypatch.setattr(SmartCrossFade, "build", fail_smart_build)
         missing = _analysis(120.0, duration=240.0, rms_energy=_rms_with_silent_tail(240.0, 5.0))
         stale = _analysis(120.0, duration=240.0, rms_energy=_rms_with_silent_tail(240.0, 5.0))
@@ -739,13 +720,14 @@ class TestMixerBuild:
                 standard_crossfade_duration=10,
                 mode=CrossfadeMode.SMART_CROSSFADE,
                 with_analysis=True,
-                fade_out_data=b"\x00" * _seconds(45),
+                fade_out_data=_music(30, silence=15),
                 fade_in_bytes_len=_seconds(45),
             )
-            assert isinstance(fade, StandardCrossFade)
-            trims.append(fade.trailing_silence_bytes)
+            assert isinstance(fade, FittedCrossFade)
+            trims.append(fade.tail_trim_bytes)
 
-        assert trims == [_seconds(15), _seconds(15)]
+        assert trims[0] == trims[1]
+        assert trims[0] / SAMPLE_SIZE == pytest.approx(15, abs=0.05)
 
     @pytest.mark.asyncio
     async def test_smart_fallback_caps_vocal_retention_at_the_rms_boundary(
@@ -753,13 +735,9 @@ class TestMixerBuild:
     ) -> None:
         """FireRed cannot restore a long low-energy tail beyond the audible RMS boundary."""
 
-        async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
-            return audio_data[: _seconds(20)]
-
         def fail_smart_build(*_args: object, **_kwargs: object) -> None:
             raise SmartFadeNotApplicable("forced fallback")
 
-        monkeypatch.setattr(mixer_module, "strip_silence", fake_strip)
         monkeypatch.setattr(SmartCrossFade, "build", fail_smart_build)
         outgoing = _with_vocal_activity(
             _analysis(
@@ -778,17 +756,17 @@ class TestMixerBuild:
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
             with_analysis=True,
-            fade_out_data=b"\x00" * _seconds(45),
+            fade_out_data=_music(20, silence=25),
             fade_in_bytes_len=_seconds(45),
         )
 
-        assert isinstance(fade, StandardCrossFade)
-        retained_seconds = (_seconds(45) - fade.trailing_silence_bytes) / SAMPLE_SIZE
-        assert retained_seconds == pytest.approx(20.0)
+        assert isinstance(fade, FittedCrossFade)
+        retained_seconds = (_seconds(45) - fade.tail_trim_bytes) / SAMPLE_SIZE
+        assert retained_seconds == pytest.approx(20.0, abs=0.05)
 
     @pytest.mark.asyncio
     async def test_standard_mode_fully_silent_tail(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A fully silent tail — timing collapses to zero; trailing_silence_bytes is the full input."""
+        """A fully silent tail — timing collapses to zero; tail_trim_bytes is the full input."""
 
         async def fake_strip(_audio_data: bytes, **_kwargs: object) -> bytes:
             return b""
@@ -806,7 +784,7 @@ class TestMixerBuild:
             fade_in_bytes_len=_seconds(45),
         )
         assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == _seconds(45)
+        assert smart_fade.tail_trim_bytes == _seconds(45)
         timing = smart_fade.timing_info
         assert timing.pre_crossfade_duration == 0.0
         assert timing.crossfade_duration == 0.0
@@ -815,7 +793,7 @@ class TestMixerBuild:
     async def test_standard_mode_measurement_failure_degrades_gracefully(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A strip_silence failure must not propagate — build degrades with trailing_silence_bytes=0."""
+        """A strip_silence failure must not propagate — build degrades with tail_trim_bytes=0."""
 
         async def broken_strip(*_args: object, **_kwargs: object) -> bytes:
             raise OSError("ffmpeg spawn failed")
@@ -834,13 +812,13 @@ class TestMixerBuild:
             fade_in_bytes_len=_seconds(45),
         )
         assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == 0
+        assert smart_fade.tail_trim_bytes == 0
         timing = smart_fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(45.0)
 
     @pytest.mark.asyncio
     async def test_apply_executes_silence_trim_plan(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """apply() must slice out trailing_silence_bytes before crossfading."""
+        """apply() must slice out tail_trim_bytes before crossfading."""
 
         async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
             return audio_data[: -_seconds(3)]  # pretend 3s of trailing silence

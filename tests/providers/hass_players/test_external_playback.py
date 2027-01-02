@@ -38,6 +38,7 @@ def _push_change(
     """
     provider = HomeAssistantPlayerProvider.__new__(HomeAssistantPlayerProvider)
     provider._entity_players = {PLAYER_ID: player}
+    provider._updates_in_setup = {}
     diff: dict[str, Any] = {"+": added}
     if removed:
         diff["-"] = {"a": removed}

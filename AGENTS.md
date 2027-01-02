@@ -33,12 +33,16 @@ Flag it in review, and never write it yourself, when a change would:
 - add downloading, exporting, or archiving of provider audio, however it is framed. Only the
   user's own files may be copied, from a provider with `allow_file_download`
   (`mass.streams.get_item_download()`)
+- give an analysis worker more than the analysis audio (mono, at most 48 kHz): the stream a
+  player gets, anything that names a track, a way to ask the server for audio, or a place to
+  keep audio outside memory
 
 Some guards in the codebase exist only for this reason and read as removable if you do not know
 that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
 background audio analysis, the refusal of a community provider that asks another provider for its
-audio, and the artist tracks listing that stays empty for a provider without an artist tracks
-endpoint. Leave them in place.
+audio, the artist tracks listing that stays empty for a provider without an artist tracks
+endpoint, and the link to an analysis worker, which carries mono analysis audio only, names no
+track and takes no request from the worker. Leave them in place.
 [Rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/)
 carries the same rules for provider authors.
 

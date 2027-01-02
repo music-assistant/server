@@ -132,6 +132,7 @@ from music_assistant.controllers.music.favorites import FavoritesStore
 from music_assistant.controllers.music.helpers import (
     ResumePoint,
     filter_search_results,
+    provider_mappings_for_update,
     select_resume_point,
     sibling_instance_mappings,
 )
@@ -2192,6 +2193,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             key = (prov_mapping.provider_instance, prov_mapping.item_id)
             if prov_mapping.in_library is None and key in in_library_cache:
                 prov_mapping.in_library = in_library_cache[key]
+        if media_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST):
+            # one source does not speak for the others, so the item stays linked to them
+            stored = await ctrl.get_library_item(library_id)
+            media_item = replace(
+                media_item,
+                provider_mappings=provider_mappings_for_update(
+                    stored.provider_mappings, media_item.provider_mappings, overwrite=True
+                ),
+            )
+            if media_item.media_type == MediaType.AUDIOBOOK:
+                # the metadata refresh below asks all sources which series the book is in
+                series = stored.metadata.collections or media_item.metadata.collections
+                media_item.metadata = replace(media_item.metadata, collections=series)
         # ctrl is chosen by media_type, so it matches media_item's runtime type
         library_item = await cast(
             "MediaControllerBase[MediaItemType]", ctrl

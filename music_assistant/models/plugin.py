@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from music_assistant_models.enums import ProviderFeature
 from music_assistant_models.errors import UnsupportedFeaturedException
@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 # separator between the owning provider's instance_id and the provider-scoped engine id;
 # occurs in neither MA instance_ids nor Home Assistant entity_ids
 ENGINE_UID_SEPARATOR = "/"
+
+# whether an AI query may ("allow") or must ("force") be answered with a web search
+type WebSearchMode = Literal["disabled", "allow", "force"]
 
 
 @dataclass(kw_only=True)
@@ -174,6 +177,27 @@ class PluginProvider(
         :raises ResourceTemporarilyUnavailable: When the engine asks to be left alone for a while.
         """
         raise NotImplementedError
+
+    async def ai_query_with_web_search(
+        self,
+        query: str,
+        engine_id: str | None = None,
+        *,
+        web_search: WebSearchMode = "disabled",
+    ) -> str:
+        """
+        Handle an AI query that may or must be answered with a web search.
+
+        A plugin that can run a web search itself overrides this. Any other plugin answers
+        through ``ai_query``, where the query text is all that asks for current information.
+
+        :param query: The query/prompt to send.
+        :param engine_id: The provider-scoped id of the engine to use (``AIEngine.id``,
+            not its ``uid``). Omit or pass None to use the plugin's own default engine.
+        :param web_search: Whether the engine may ("allow") or must ("force") search the web.
+        :return: The AI response as a string.
+        """
+        return await self.ai_query(query, engine_id=engine_id)
 
     async def get_image_engines(self) -> list[ImageEngine]:
         """

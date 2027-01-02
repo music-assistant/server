@@ -1968,6 +1968,8 @@ class MusicAssistant:
                     await self.music.on_provider_loaded(provider)
                 if isinstance(provider, PlayerProvider):
                     await self.players.on_provider_loaded(provider)
+                if isinstance(provider, AudioAnalysisProvider):
+                    await self.streams.audio_analysis.on_provider_loaded(provider)
         except Exception:
             # a provider that did not finish loading must not stay registered: it would
             # report status LOADED while an error is recorded against it, which leaves the

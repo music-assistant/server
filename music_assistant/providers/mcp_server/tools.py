@@ -269,6 +269,34 @@ async def remove_favorite(mass: MusicAssistant, uri: str) -> dict[str, Any]:
     return {"favorite": False, "uri": uri}
 
 
+@mcp_tool("hide_from_statistics", Scope.LIBRARY_WRITE)
+async def hide_from_statistics(mass: MusicAssistant, uri: str) -> dict[str, Any]:
+    """
+    Hide a track from the current user's statistics.
+
+    :param uri: The URI of the track to hide (must be a track).
+    """
+    item = await mass.music.get_item_by_uri(uri)
+    if item.media_type != MediaType.TRACK:
+        raise ToolError("Only tracks can be hidden from statistics")
+    await mass.statistics.hide_track(item.item_id, item.provider, item.name)
+    return {"hidden": True, "uri": uri}
+
+
+@mcp_tool("show_in_statistics", Scope.LIBRARY_WRITE)
+async def show_in_statistics(mass: MusicAssistant, uri: str) -> dict[str, Any]:
+    """
+    Restore a track to the current user's statistics (undo a hide).
+
+    :param uri: The URI of the track to restore (must be a track).
+    """
+    item = await mass.music.get_item_by_uri(uri)
+    if item.media_type != MediaType.TRACK:
+        raise ToolError("Only tracks can be shown in statistics")
+    await mass.statistics.show_track(item.item_id, item.provider)
+    return {"hidden": False, "uri": uri}
+
+
 @mcp_tool("get_playlists", Scope.LIBRARY_READ)
 async def get_playlists(mass: MusicAssistant) -> dict[str, Any]:
     """List the playlists in the library, with whether items can be added to them."""
