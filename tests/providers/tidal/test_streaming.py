@@ -304,13 +304,32 @@ async def test_get_stream_details_with_dash_manifest(
     assert "base64" not in stream_details.path
     # Verify the route was registered
     provider_mock.mass.streams.register_dynamic_route.assert_called_once()
-    # Verify cleanup was scheduled with duration-based TTL (180s track + 300s buffer = 480s)
+    # Verify cleanup was scheduled with duration-based TTL (180s track + 660s buffer = 840s)
     provider_mock.mass.call_later.assert_called_with(
-        480,
+        840,
         streaming_manager._remove_dash_route,
         f"/tidal-dash/{manifest_hash}/*",
         task_id=f"tidal-dash-cleanup-{manifest_hash}",
     )
+
+
+async def test_dash_route_of_a_short_track_outlives_its_stream_details(
+    streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock
+) -> None:
+    """Test a short track still has its DASH route for as long as its details are reused."""
+    mock_track.duration = 170
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.return_value = {
+        "manifestMimeType": "application/dash+xml",
+        "manifest": _dash_manifest(),
+        "audioQuality": "LOSSLESS",
+    }
+    provider_mock.mass.streams.base_url = "http://localhost:8097"
+
+    stream_details = await streaming_manager.get_stream_details("123")
+
+    route_lifetime = provider_mock.mass.call_later.call_args.args[0]
+    assert route_lifetime > stream_details.expiration
 
 
 async def test_get_stream_details_with_dash_manifest_handler(

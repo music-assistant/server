@@ -593,10 +593,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             # audiobooks have no image picker, so keep the cover in sync with the
             # provider instead of accumulating merged entries
             metadata.images = update.metadata.images
-        # a metadata refresh passes the book itself, with the series to keep
-        refreshed = update.provider == "library" and int(update.item_id) == db_id
         metadata = await self._metadata_with_merged_collections(
-            db_id, metadata, update, replace_series=overwrite or sole_provider or refreshed
+            db_id, metadata, update, replace_series=overwrite or sole_provider
         )
         cur_item.external_ids.update(update.external_ids)
         name = update.name if overwrite else cur_item.name

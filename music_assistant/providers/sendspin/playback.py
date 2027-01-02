@@ -39,7 +39,6 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
-from music_assistant.controllers.streams.controller import plays_as_flow
 from music_assistant.helpers.audio import (
     arriving_audio_format,
     decoded_channels,
@@ -59,6 +58,7 @@ from music_assistant.helpers.ffmpeg import (
 )
 from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
 from music_assistant.helpers.live_timeline import DriftResampler, LiveTimeline, Placement
+from music_assistant.helpers.player import plays_as_flow
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError

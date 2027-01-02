@@ -7,6 +7,7 @@ import datetime
 import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -106,6 +107,8 @@ def _create_ai_plugin(instance_id: str, *engine_ids: str) -> MagicMock:
             AIEngine(id=engine_id, name=engine_id, provider=provider) for engine_id in engine_ids
         ]
     )
+    # a plugin that can not search the web itself, as in the base class
+    provider.ai_query_with_web_search = partial(PluginProvider.ai_query_with_web_search, provider)
     return provider
 
 
@@ -620,8 +623,15 @@ async def test_generate_text_fails_the_section_when_the_engine_stalls(
     assert error.value.translation_key == "text_engine_timeout"
 
 
-async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() -> None:
-    """The configured engine is asked, with the deadline of a clip and not in the background."""
+@pytest.mark.parametrize("web_mode", ["disabled", "allow", "force"])
+async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits(
+    web_mode: str,
+) -> None:
+    """
+    The configured engine is asked, with the deadline of a clip and not in the background.
+
+    It is told whether the section may or must be answered with a web search.
+    """
     plugin = _create_ai_plugin("hass_1", "ai_task.default", "ai_task.other")
     runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.other"})
     query = AsyncMock(return_value="section text")
@@ -635,10 +645,10 @@ async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() 
         ),
     )
 
-    await runtime._generate_text(instructions="test", prompt="prompt", web_mode="disabled")
+    await runtime._generate_text(instructions="test", prompt="prompt", web_mode=web_mode)
 
     _, engine = plugin.get_ai_engines.return_value
-    query.assert_awaited_once_with(ANY, timeout=180, engine=engine)
+    query.assert_awaited_once_with(ANY, timeout=180, engine=engine, web_search=web_mode)
 
 
 async def test_generate_text_asks_for_the_system_locale_language() -> None:

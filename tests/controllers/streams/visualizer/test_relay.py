@@ -24,6 +24,7 @@ from music_assistant.controllers.streams.visualizer import (
     VisualizerRelay,
     VisualizerReset,
     VisualizerSource,
+    VisualizerTrack,
     VisualizerType,
 )
 from music_assistant.controllers.streams.visualizer.relay import (
@@ -272,6 +273,7 @@ async def test_a_wish_that_is_not_of_the_right_kind_is_rejected(wanted: dict[str
     [
         ("", None, {"types": ["waveform", "beat", "color"]}),
         ("&types=beat,laser", ["loudness"], {"types": ["beat"]}),
+        ("&types=track,beat", None, {"types": ["beat", "track"]}),
         ("", ["peak", "nonsense", 3], {"types": ["peak"]}),
         ("", ["loudness"], {"types": ["loudness"], "rate_max": 30}),
         (
@@ -298,7 +300,7 @@ async def test_a_server_without_aiosendspin_offers_what_it_can_make() -> None:
     relay = _relay([_player("player1")])
     with patch.dict(sys.modules, {"aiosendspin": None}):
         async with _viewer(relay, player="player1", types=[*VisualizerType]) as ws:
-            assert await _started(ws) == {"types": ["waveform", "beat", "color"]}
+            assert await _started(ws) == {"types": ["waveform", "beat", "color", "track"]}
 
 
 async def test_a_viewer_gets_the_messages_of_the_source() -> None:
@@ -310,6 +312,7 @@ async def test_a_viewer_gets_the_messages_of_the_source() -> None:
         callback(VisualizerReset(playing=True, sample_rate=48000))
         callback(VisualizerFrame(VisualizerType.WAVEFORM, 1_234_567, b"\x80" * 1024))
         callback(VisualizerColors({"primary": [1, 2, 3], "accent": None}))
+        callback(VisualizerTrack(start_us=5, duration=215.3, key="F#", energy=b"\x00\xff"))
         callback(VisualizerReset(playing=False, sample_rate=None))
         clear = await ws.receive_json(timeout=5)
         assert clear == {"type": "stream/clear", "payload": {"sample_rate": 48000}}
@@ -318,6 +321,19 @@ async def test_a_viewer_gets_the_messages_of_the_source() -> None:
         assert frame[9:] == b"\x80" * 1024
         color = await ws.receive_json(timeout=5)
         assert color == {"type": "color", "payload": {"primary": [1, 2, 3], "accent": None}}
+        track = await ws.receive_json(timeout=5)
+        assert track["type"] == "track"
+        assert track["payload"] == {
+            "start_us": 5,
+            "duration": 215.3,
+            "bpm": None,
+            "beats_per_bar": None,
+            "key": "F#",
+            "mode": None,
+            "energy": [0, 255],
+            "bass": None,
+            "vocals": None,
+        }
         assert await ws.receive_json(timeout=5) == {"type": "stream/end"}
 
 

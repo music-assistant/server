@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from music_assistant_models.enums import MediaType
 
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.plugin import AIEngine
+    from music_assistant.models.plugin import AIEngine, WebSearchMode
 
 # per engine
 MAX_TEXT_ENGINE_CALLS_PER_MINUTE: Final[int] = 10
@@ -117,6 +117,7 @@ class AIController(CoreController):
         timeout: float,
         engine: AIEngine | None = None,
         background: bool = False,
+        web_search: WebSearchMode = "disabled",
     ) -> str:
         """
         Return the reply of a text engine to a prompt.
@@ -126,6 +127,8 @@ class AIController(CoreController):
         :param engine: The engine to ask, None for the default text engine.
         :param background: Whether no person waits for the reply. Such a call waits for its turn
             when the engine was called too often in the last minute, on top of the timeout.
+        :param web_search: Whether the engine may ("allow") or must ("force") search the web for
+            the reply. An engine that can not search the web replies without a search.
         :raises ActionUnavailable: When no engine is given and there is no default text engine,
             or when the engine is gone by the time a background call gets its turn.
         :raises ResourceBusyError: When the engine is not called, because it keeps failing
@@ -152,7 +155,12 @@ class AIController(CoreController):
         deadline = asyncio.timeout(timeout)
         try:
             async with deadline:
-                reply = await engine.provider.ai_query(prompt, engine_id=engine.id)
+                if web_search == "disabled":
+                    reply = await engine.provider.ai_query(prompt, engine_id=engine.id)
+                else:
+                    reply = await engine.provider.ai_query_with_web_search(
+                        prompt, engine_id=engine.id, web_search=web_search
+                    )
         # the engine is a plugin, it can fail in any way
         except (Exception, asyncio.CancelledError) as err:
             # an engine that loses its connection can cancel the reply it waits for, which is no
