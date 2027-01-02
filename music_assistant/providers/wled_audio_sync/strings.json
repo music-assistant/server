@@ -20,6 +20,13 @@
         "linear": "Punchy",
         "logarithmic": "Smooth"
       }
+    },
+    "interface": {
+      "label": "Network interface",
+      "description": "Network interface the sync packets are sent from, shown with its current IP address. Pick the one on the same network as your WLED devices if the lights do not react.",
+      "options": {
+        "auto": "Automatic"
+      }
     }
   },
   "setup_flow": {
@@ -32,6 +39,7 @@
     "description": "Drive WLED's built-in audio-reactive effects from music played by Music Assistant."
   },
   "errors": {
-    "port_in_use": "This zone port is already used by another WLED instance. Choose a different port."
+    "port_in_use": "This zone port is already used by another WLED instance. Choose a different port.",
+    "interface_unavailable": "The selected network interface is missing or has no IPv4 address. Choose a different one in the settings."
   }
 }

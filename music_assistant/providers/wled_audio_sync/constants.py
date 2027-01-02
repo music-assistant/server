@@ -17,6 +17,7 @@ class ScalingMode(StrEnum):
 CONF_LATENCY_MS: Final[str] = "latency_ms"
 CONF_GAIN_DB: Final[str] = "gain_db"
 CONF_SCALING_MODE: Final[str] = "scaling_mode"
+CONF_INTERFACE: Final[str] = "interface"
 
 DEFAULT_PORT: Final[int] = 11988
 DEFAULT_LATENCY_MS: Final[int] = 100

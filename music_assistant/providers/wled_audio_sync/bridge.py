@@ -51,6 +51,7 @@ class WledBridge(SendspinLightBridge):
         gain_db: float,
         scaling_mode: ScalingMode,
         latency_ms: int,
+        source_ip: str | None = None,
     ) -> None:
         """
         Initialize the bridge.
@@ -61,6 +62,7 @@ class WledBridge(SendspinLightBridge):
         :param gain_db: Gain boost applied before converting to WLED's scale.
         :param scaling_mode: Perceptual curve to apply.
         :param latency_ms: Send-ahead offset compensating for the speaker's output latency.
+        :param source_ip: Local IPv4 address to send from, or None to let the OS pick the interface.
         """
         super().__init__(
             provider,
@@ -83,6 +85,7 @@ class WledBridge(SendspinLightBridge):
             render_rate_hz=SEND_RATE_HZ,
         )
         self.port = port
+        self._source_ip = source_ip
         self._latency_us = latency_ms * 1000
         self._gain_db = gain_db
         self._scaling_mode = scaling_mode
@@ -98,7 +101,9 @@ class WledBridge(SendspinLightBridge):
         """Open the UDP transport and register with Sendspin."""
         # Multicast sends don't require joining the group, only receivers do.
         self._transport, _ = await self.mass.loop.create_datagram_endpoint(
-            asyncio.DatagramProtocol, remote_addr=(WLED_MULTICAST_GROUP, self.port)
+            asyncio.DatagramProtocol,
+            local_addr=(self._source_ip, 0) if self._source_ip else None,
+            remote_addr=(WLED_MULTICAST_GROUP, self.port),
         )
         self.register_client()
         self.logger.info("WLED sync zone started on port %d", self.port)
